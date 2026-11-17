@@ -4,8 +4,11 @@ request effort (preset) -> cost/context/score filters -> highest-ranked eligible
 
 Context management is part of routing: the prompt is estimated from the request
 body, an output reserve and safety headroom are added, and models whose effective
-context window is smaller are rejected.  Auxiliary/compaction requests use the
-same rule, so a large conversation is never compacted by a tiny-context model.
+context window is smaller are rejected.  The context floor is dynamic: policy
+`context_tiers` maps prompt size to the smallest usable window, so small prompts
+can take small-context models while large ones keep the preset minimum.  Aux/
+compaction requests use the same rule, so a large conversation is never compacted
+by a tiny-context model.
 
 Ranks come from state/ranks.json (Artificial Analysis + opencode.ai/data, via
 refresh.py); public benchmark snapshots from state/benchmarks.json enrich the
@@ -22,6 +25,29 @@ from typing import Any
 
 from catalog import Catalog, Model
 from state import State
+
+
+# Dynamic context floor: `policy.context_tiers` maps an upper bound on the estimated
+# prompt size to the smallest context window a request may use, so small prompts can
+# take small-context models while large prompts still require large windows.
+def _effective_context_floor(preset: Mapping, policy: Mapping, prompt_tokens: int) -> int:
+    tiers = policy.get("context_tiers") or []
+    bounded = sorted(
+        (t for t in tiers if t.get("max_prompt") is not None),
+        key=lambda t: int(t["max_prompt"]),
+    )
+    for tier in bounded:
+        if prompt_tokens <= int(tier["max_prompt"]):
+            floor = tier.get("floor")
+            if floor is not None:
+                return int(floor)
+    for tier in tiers:
+        if tier.get("default"):
+            floor = tier.get("floor")
+            if floor is not None:
+                return int(floor)
+    return int(preset.get("min_context") or 0)
+
 
 WEIGHT_IN = 0.75  # blended cost = 0.75*input + 0.25*output ($/1M)
 DEFAULT_CONTEXT_HEADROOM = 1.1
@@ -172,7 +198,8 @@ def context_requirement(preset: Mapping, policy: Mapping,
                else int(policy.get("output_reserve_tokens") or DEFAULT_OUTPUT_RESERVE))
     reserve = max(512, min(reserve, MAX_OUTPUT_RESERVE))
     required = int(math.ceil(prompt * max(1.0, headroom)) + reserve)
-    required = max(required, int(preset.get("min_context") or 0))
+    effective_floor = _effective_context_floor(preset, policy, prompt)
+    required = max(required, effective_floor)
     return {
         "prompt_tokens": prompt,
         "output_reserve": reserve,
@@ -216,6 +243,13 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
     floors = {str(k): float(v) for k, v in (job or {}).get("min_scores", {}).items()}
     max_latency = (job or {}).get("max_latency_p95_ms")
     min_success = (job or {}).get("min_success_rate")
+    # required_context already folds in the policy's dynamic context tiers; when it is
+    # absent (e.g. cost estimates) the preset's own minimum applies. An explicit job
+    # floor is always honoured, even when the prompt tiers would allow smaller windows.
+    context_floor = (int(required_context) if required_context is not None
+                     else int(preset.get("min_context") or 0))
+    if job and job.get("min_context") is not None:
+        context_floor = max(context_floor, int(job["min_context"]))
     chosen: list[tuple[float, float, Model]] = []
     rejected: list[dict] = []
     for m in source.values():
@@ -232,11 +266,9 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                       if prov.api_key_env and not prov.api_key else "provider disabled in catalog")
         elif blended_cost(cost_in, cost_out) > float(preset["max_cost"]):
             reason = f"over cost ceiling ({blended_cost(cost_in, cost_out):.2f} > {preset['max_cost']})"
-        elif required_context and context < int(required_context):
-            reason = (f"context too small ({context} < required {int(required_context)}: "
+        elif context < context_floor:
+            reason = (f"context too small ({context} < required {context_floor}: "
                       "prompt + output reserve)")
-        elif context < int(preset.get("min_context", 0)):
-            reason = f"context too small ({context} < {preset['min_context']})"
         elif preset.get("require_tools") and not tools:
             reason = "no tool calling"
         if reason is None and floors:

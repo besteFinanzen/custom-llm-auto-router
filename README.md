@@ -95,13 +95,21 @@ required alongside the application when `DATABASE_URL` points elsewhere.
 
 Tune everything in `catalog.yaml` (`presets.*.max_cost`, `weights`, `min_context`).
 
+The context floor is **dynamic**: `policy.context_tiers` maps the estimated prompt
+size to the smallest context window a request may use, so tiny aux/title/compaction
+prompts can take small-context models while large prompts still require the preset's
+minimum (and escalate to a bigger preset when nothing fits). Set `context_tiers: []`
+to make every preset enforce its static `min_context`. Every preset uses the same
+tier table; only the fallback `min_context` differs.
+
 ## Selection algorithm
 
 1. `model` names the preset (effort parameter; `router/` prefix tolerated).
 2. `x-oc-kind` ∈ `{title, compaction, generate}` → forced to `policy.aux_preset` (`low`).
 3. Candidates = models with `enabled`, provider key present, blended cost ≤ ceiling,
-   context ≥ floor, tools if required, not cooling down, balance/capacity OK,
-   and not excluded by consecutive-failure thresholds.
+   context ≥ the dynamic floor (tiered by prompt size), tools if required, not
+   cooling down, balance/capacity OK, and not excluded by consecutive-failure
+   thresholds.
 4. Sort by score (weighted blend of AA intelligence/coding/agentic indices,
    opencode.ai retention + popularity share, or `seed_rank` prior) desc, cost asc.
 5. Try in order; on 429/5xx/timeout → cooldown (honors `Retry-After`) → next model.

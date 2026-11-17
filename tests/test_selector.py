@@ -1,12 +1,13 @@
 """Pure selector logic: ceilings, floors, cooldowns, balances, overrides, scoring."""
 from __future__ import annotations
 
+import copy
 import json
 
 import pytest
 
 from catalog import Catalog
-from selector import Ranks, effective, rank_candidates, score
+from selector import Ranks, context_requirement, effective, rank_candidates, score
 from state import State
 
 RAW = {
@@ -34,7 +35,9 @@ RAW = {
 
 @pytest.fixture
 def cat():
-    return Catalog(RAW)
+    # Deep-copy so per-test mutations (presets/policy) never leak into RAW or
+    # between tests.
+    return Catalog(copy.deepcopy(RAW))
 
 
 @pytest.fixture
@@ -58,6 +61,42 @@ def test_min_context_floor(cat, st, rk):
     cat.presets["low"]["min_context"] = 50000
     cands, rej = rank_candidates(cat, "low", rk, st)
     assert [m.id for m in cands] == ["p1/free"]
+    assert any(r["id"] == "p2/small" and "context too small" in r["reason"] for r in rej)
+
+
+def test_dynamic_context_tiers(cat, st, rk):
+    """A small prompt may use a small-context model; a large one cannot."""
+    cat.policy["context_tiers"] = [
+        {"max_prompt": 1000, "floor": 8000},
+        {"max_prompt": 100000, "floor": 100000},
+    ]
+    small = context_requirement(cat.presets["low"], cat.policy,
+                                {"messages": [{"role": "user", "content": "hi"}]})
+    big = context_requirement(cat.presets["low"], cat.policy,
+                              {"messages": [{"role": "user", "content": "x" * 40000}]})
+    assert small["required_context"] == 8000
+    assert big["required_context"] == 100000
+    # small prompt -> 8k floor, so p2/small (8k) is eligible
+    cands, _ = rank_candidates(cat, "low", rk, st,
+                               required_context=small["required_context"])
+    assert "p2/small" in [m.id for m in cands]
+    # big prompt -> 100k floor, p2/small (8k) is too small
+    cands, rej = rank_candidates(cat, "low", rk, st,
+                                 required_context=big["required_context"])
+    assert "p2/small" not in [m.id for m in cands]
+    assert any(r["id"] == "p2/small" and "context too small" in r["reason"] for r in rej)
+
+
+def test_job_min_context_is_a_hard_floor(cat, st, rk):
+    """A job's min_context wins over a smaller dynamic tier floor."""
+    cat.policy["context_tiers"] = [{"max_prompt": 1000, "floor": 8000}]
+    cat.presets["low"]["min_context"] = 200000
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    req = context_requirement(cat.presets["low"], cat.policy, body)
+    cands, rej = rank_candidates(cat, "low", rk, st,
+                                 required_context=req["required_context"],
+                                 job={"min_context": 90000})
+    assert "p2/small" not in [m.id for m in cands]
     assert any(r["id"] == "p2/small" and "context too small" in r["reason"] for r in rej)
 
 

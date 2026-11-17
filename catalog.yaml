@@ -22,6 +22,21 @@ policy:
   # bigger-context preset instead of failing.
   context_headroom: 1.10        # safety margin on the estimated prompt size
   output_reserve_tokens: 4096   # reserve when the request has no max_tokens
+  # Dynamic context floors: small prompts may take small-context models while large
+  # prompts keep the preset's minimum. Each tier maps an upper bound on the estimated
+  # prompt size to the smallest context window that request may use; a prompt larger
+  # than every tier falls back to the preset's min_context.
+  context_tiers:
+    - max_prompt: 32768
+      floor: 32768
+    - max_prompt: 65536
+      floor: 65536
+    - max_prompt: 131072
+      floor: 131072
+    - max_prompt: 262144
+      floor: 131072
+    - max_prompt: 1048576
+      floor: 262144
 
   failures:
     enabled: true               # enable consecutive-failure tracking
