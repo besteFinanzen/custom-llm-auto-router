@@ -8,6 +8,8 @@ import {
   parseGitState,
   requestHeaders,
   snapshotFingerprint,
+  toolErrorClass,
+  toolEventPayload,
 } from "../tracking.js"
 
 describe("requestHeaders", () => {
@@ -142,5 +144,100 @@ describe("extractFileChanges", () => {
     const patch = "*** Begin Patch\n*** Update File: src/z.ts\n--- a/src/q.ts\n+++ b/src/q.ts\n*** End Patch"
     expect(extractFileChanges("apply_patch", { patch })).toEqual(["src/z.ts", "src/q.ts"])
     expect(extractFileChanges("bash", { command: "ls" })).toEqual([])
+  })
+})
+
+describe("toolErrorClass", () => {
+  it("classifies timeouts from the status or an error name/code", () => {
+    expect(toolErrorClass("timeout")).toBe("timeout")
+    expect(toolErrorClass("timed out")).toBe("timeout")
+    expect(toolErrorClass("error", { name: "TimeoutError" })).toBe("timeout")
+    expect(toolErrorClass("error", { code: "ETIMEDOUT" })).toBe("timeout")
+  })
+
+  it("classifies aborts and cancellations as aborted", () => {
+    expect(toolErrorClass("aborted")).toBe("aborted")
+    expect(toolErrorClass("cancelled")).toBe("aborted")
+    expect(toolErrorClass("error", { name: "AbortError" })).toBe("aborted")
+    expect(toolErrorClass("error", { code: "ABORT_ERR" })).toBe("aborted")
+  })
+
+  it("falls back to a plain error and ignores message content", () => {
+    expect(toolErrorClass("error")).toBe("error")
+    expect(toolErrorClass("rejected", { name: "Tool.Error", code: "E_TOOL" })).toBe("error")
+    expect(toolErrorClass("error", { message: "timeout while running" })).toBe("error")
+  })
+})
+
+describe("toolEventPayload", () => {
+  const identity = {
+    session: "ses_1",
+    kind: "primary",
+    device: "laptop",
+    tool: "opencode",
+    project: "github.com/acme/app",
+    branch: "feat/x",
+  }
+  const base = { id: "call_1", sessionID: "ses_1", tool: "edit" }
+
+  it("keeps the completed payload unchanged: files and no failure metadata", () => {
+    const payload = toolEventPayload(identity, { ...base, status: "completed", input: { filePath: "/x/a.ts" } })
+    expect(payload).toEqual({
+      id: "call_1",
+      session: "ses_1",
+      project: "github.com/acme/app",
+      branch: "feat/x",
+      device: "laptop",
+      tool: "opencode",
+      tool_name: "edit",
+      files: ["/x/a.ts"],
+    })
+    expect(payload).not.toHaveProperty("metadata")
+  })
+
+  it("reports a failed call with no files and tool_error metadata", () => {
+    const payload = toolEventPayload(identity, {
+      ...base,
+      status: "error",
+      input: { filePath: "/x/a.ts" },
+      error: { name: "Tool.Error", code: "E_TOOL" },
+    })
+    expect(payload.id).toBe("call_1")
+    expect(payload.files).toEqual([])
+    expect(payload.metadata).toEqual({ tool_error: true, status: "error", error_class: "error" })
+  })
+
+  it("maps timeout and aborted statuses to their error class", () => {
+    expect(toolEventPayload(identity, { ...base, status: "timeout" }).metadata).toMatchObject({
+      tool_error: true,
+      status: "timeout",
+      error_class: "timeout",
+    })
+    expect(toolEventPayload(identity, { ...base, status: "aborted" }).metadata).toMatchObject({
+      tool_error: true,
+      status: "aborted",
+      error_class: "aborted",
+    })
+  })
+
+  it("posts unknown non-completed statuses as tool errors", () => {
+    const payload = toolEventPayload(identity, { ...base, status: "skipped" })
+    expect(payload.files).toEqual([])
+    expect(payload.metadata).toEqual({ tool_error: true, status: "skipped", error_class: "error" })
+  })
+
+  it("never includes messages, stacks, command output or tool content", () => {
+    const event = {
+      ...base,
+      status: "error",
+      input: { command: "rm -rf /secret-path" },
+      error: { name: "Tool.Error", code: "E_TOOL", message: "secret error text", stack: "secret stack" },
+      result: { content: "secret tool output" },
+    }
+    const serialized = JSON.stringify(toolEventPayload(identity, event))
+    expect(serialized).not.toContain("secret")
+    expect(serialized).not.toContain("rm -rf")
+    expect(serialized).not.toContain("stack")
+    expect(Object.keys(JSON.parse(serialized).metadata).sort()).toEqual(["error_class", "status", "tool_error"])
   })
 })

@@ -13,7 +13,7 @@ import {
   requestHeaders,
   snapshotFingerprint,
   trackerBaseUrl,
-  extractFileChanges,
+  toolEventPayload,
   type CommitRecord,
   type GitSnapshot,
   type Identity,
@@ -218,23 +218,14 @@ export default Plugin.define({
       void observe(identity)
     })
 
-    // 2. tool events: which files an AI step touched (credits commits)
+    // 2. tool events: which files an AI step touched (credits commits) and
+    //    content-free failures (feeds the tool_errors reward component)
     await ctx.tool.hook("execute.after", async (event: any) => {
-      if (event.status !== "completed") return
       const identity = await identityFor(event.sessionID, "primary").catch(() => undefined)
       if (!identity) return
-      const files = extractFileChanges(event.tool, event.input)
-      await post("/worktracker/api/tool-events", {
-        id: event.id,
-        session: event.sessionID,
-        project: identity.project,
-        branch: identity.branch,
-        device: identity.device,
-        tool: identity.tool,
-        tool_name: event.tool,
-        files,
-      })
-      void observe(identity)
+      await post("/worktracker/api/tool-events", toolEventPayload(identity, event))
+      // failed calls are not activity: only completed work refreshes presence
+      if (event.status === "completed") void observe(identity)
     })
 
     // 3. session activity: keep presence/live view current

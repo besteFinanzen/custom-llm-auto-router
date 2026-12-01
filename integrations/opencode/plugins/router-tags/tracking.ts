@@ -221,6 +221,69 @@ export function extractFileChanges(name: string, input: unknown): string[] {
   return [...new Set(out)]
 }
 
+export type ToolErrorClass = "timeout" | "aborted" | "error"
+
+/**
+ * Short, content-free classification of a failed tool call.
+ *
+ * Only the status string and the error object's `name`/`code` are inspected.
+ * Error messages, stacks, tool input and tool output are never read so they can
+ * never leak into a tracker payload.
+ */
+export function toolErrorClass(status: unknown, error?: unknown): ToolErrorClass {
+  const signals: string[] = []
+  if (typeof status === "string") signals.push(status)
+  if (error && typeof error === "object") {
+    const record = error as { name?: unknown; code?: unknown }
+    if (typeof record.name === "string") signals.push(record.name)
+    if (typeof record.code === "string") signals.push(record.code)
+  }
+  const text = signals.join(" ").toLowerCase()
+  if (text.includes("timeout") || text.includes("timed out") || text.includes("etimedout")) return "timeout"
+  if (text.includes("abort") || text.includes("cancel")) return "aborted"
+  return "error"
+}
+
+export interface ToolEvent {
+  id?: string
+  sessionID: string
+  tool: string
+  status?: string
+  input?: unknown
+  error?: unknown
+}
+
+/**
+ * Tracker payload for one `execute.after` event.
+ *
+ * Completed calls keep the commit-crediting shape exactly. Failed calls carry
+ * no files and only booleans/status/class metadata: the tracker's reward
+ * function recognises `metadata.tool_error` without seeing tool content.
+ */
+export function toolEventPayload(identity: Identity, event: ToolEvent): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    id: event.id,
+    session: event.sessionID,
+    project: identity.project,
+    branch: identity.branch,
+    device: identity.device,
+    tool: identity.tool,
+    tool_name: event.tool,
+  }
+  if (event.status === "completed") {
+    return { ...base, files: extractFileChanges(event.tool, event.input) }
+  }
+  return {
+    ...base,
+    files: [],
+    metadata: {
+      tool_error: true,
+      status: event.status,
+      error_class: toolErrorClass(event.status, event.error),
+    },
+  }
+}
+
 export function trackerBaseUrl(): string | undefined {
   const raw = process.env.OPENCODE_ROUTER_URL || process.env.ROUTER_URL || ""
   if (!raw) return undefined
