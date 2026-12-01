@@ -15,39 +15,6 @@ permissions:
   - action: grep
     resource: "*"
     effect: allow
-  - action: shell
-    resource: "*"
-    effect: ask
-  - action: shell
-    resource: "ls *"
-    effect: allow
-  - action: shell
-    resource: "cat *"
-    effect: allow
-  - action: shell
-    resource: "head *"
-    effect: allow
-  - action: shell
-    resource: "tail *"
-    effect: allow
-  - action: shell
-    resource: "git status*"
-    effect: allow
-  - action: shell
-    resource: "git diff*"
-    effect: allow
-  - action: shell
-    resource: "npm ci*"
-    effect: allow
-  - action: shell
-    resource: "npm run check*"
-    effect: allow
-  - action: shell
-    resource: "npm test*"
-    effect: allow
-  - action: shell
-    resource: "npx tsc*"
-    effect: allow
   - action: subagent
     resource: "*"
     effect: deny

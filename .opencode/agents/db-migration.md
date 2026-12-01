@@ -21,33 +21,6 @@ permissions:
   - action: grep
     resource: "*"
     effect: allow
-  - action: shell
-    resource: "*"
-    effect: ask
-  - action: shell
-    resource: "ls *"
-    effect: allow
-  - action: shell
-    resource: "cat *"
-    effect: allow
-  - action: shell
-    resource: "git status*"
-    effect: allow
-  - action: shell
-    resource: "git diff*"
-    effect: allow
-  - action: shell
-    resource: ".venv/bin/python -m pytest*"
-    effect: allow
-  - action: shell
-    resource: ".venv/bin/python -m worktracker*"
-    effect: allow
-  - action: shell
-    resource: ".venv/bin/ruff*"
-    effect: allow
-  - action: shell
-    resource: ".venv/bin/mypy*"
-    effect: allow
   - action: subagent
     resource: "*"
     effect: deny
