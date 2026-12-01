@@ -114,6 +114,138 @@ Tune everything in `catalog.yaml` (`presets.*.max_cost`, `weights`, `min_context
 
 Inspect live state: `curl -s localhost:4141/v1/status | python -m json.tool`.
 
+## Adaptive routing
+
+`policy.routing` adds an optional cost-per-successful-turn ordering layer on top
+of the static selection above. `selector.rank_candidates()` still decides
+eligibility (cost ceiling, context, tools, cooldown, failures, balance); the
+policy only *reorders the survivors*, and any failure in the layer keeps the
+static order.
+
+`auto` is the general-purpose preset (`max_cost: 5.0`, `min_context: 131072`,
+`require_tools: true`, the default 0.55/0.70/0.80 task-class floors). Every
+preset is reordered the same way; aux requests (`x-oc-kind` in
+`policy.aux_kinds`) skip the layer and keep `policy.aux_preset`.
+
+### Objective
+
+For every eligible candidate the policy estimates expected cost per successful
+turn:
+
+    (cost_usd * (1 + lambda_budget) + lambda_time * seconds
+     + lambda_steer * (1 - p_hat)) / p_hat
+
+- `cost_usd` is the request cost from the token estimate at that model's price;
+  `seconds` comes from observed latency shrunk toward a prior (`latency.py`).
+- `p_hat` blends the static rank score, the probe admission prior and the
+  observed success rate, weighted by pseudo-counts; it is clipped to `[0, 1]`.
+- `lambda_budget` is derived from live budget utilisation (quantised, and
+  floored by the configured value): `0` under 60% utilisation, `0.5` from 60%,
+  `2` from 80%, `10` from 95% or when the budget gate blocks.
+- Defaults: `lambda_budget: 0.0`, `lambda_time: 0.0002`, `lambda_steer: 0.25`
+  (`policy.routing.lambdas`, overridable per preset).
+
+Task class picks the probability floor. `mechanical` is reserved for aux kinds,
+`standard` is the default, and `hard` is set by `policy.routing.hard`
+(prompt ≥ 12,000 tokens, ≥ 3 tool calls, image input, a correction after ≥ 2
+assistant turns, or ≥ 12 messages with ≥ 3 user turns) or by the client's
+`x-oc-task-class` header. Floors default to `mechanical 0.55`, `standard 0.70`,
+`hard 0.80`, overridable under `presets.<name>.floors` or
+`policy.routing.floor_overrides`. A candidate below the floor is benched, not
+rejected: it stays in the failover tail after the priority order.
+
+`policy.routing.provider_share_cap` (default `0.60`) uses each provider's share
+of requests over a rolling window (`provider_share_window_seconds`, default
+`3600`). The counter is in memory: after a restart, or when the window is
+empty, it falls back to today's request counts, then to lifetime totals; with
+nothing recorded the cap stays inert. An over-cap provider is only skipped when
+an under-cap candidate's objective is within `provider_share_softness` (default
+`1.5`) of the best objective; otherwise the cap stays soft and the candidate is
+kept.
+
+### Safe rollout
+
+Three keys control the layer, all under `policy.routing` in `catalog.yaml`:
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `enabled` | `true` | Compute and log the policy order; `false` restores the static order. |
+| `shadow` | `true` | Log what the policy would serve while the static order still serves. |
+| `traffic_pct` | `0.0` | Fraction of requests allowed to serve the policy order (`10` also means 10%). `0` = none. |
+
+Serving needs all three: `enabled: true`, `shadow: false`, `traffic_pct > 0`,
+and a per-request hit. A value above `1.0` is read as whole percent, and the hit
+is sampled deterministically from the request id, so retries stay in the same
+bucket. With the defaults the router computes and logs the order but never
+changes what it serves.
+
+Ramp in steps, checking `state/decisions.jsonl` after each one:
+
+1. **Shadow** — keep the defaults (`shadow: true`, `traffic_pct: 0.0`); compare
+   `routing.shadow_chosen` with `served_model` and watch `would_change`,
+   `floor_unmet` and `benched`.
+2. **10%** — set `shadow: false`, `traffic_pct: 0.10`.
+3. **25%** — `traffic_pct: 0.25`.
+4. **50%** — `traffic_pct: 0.50`.
+5. **100%** — `traffic_pct: 1.0`.
+
+`catalog.yaml` is not hot-reloaded by background refresh: apply each step with
+`POST /v1/reload` (admin scope) or a restart. The same call is the rollback:
+set `traffic_pct: 0.0` (or `shadow: true`) and reload; the static order was
+never removed, so no code change or restart is needed.
+
+The LinUCB bandit (`policy.routing.bandit.enabled`, default `false`) is
+shadow-only: `enabled` is reserved for a future serving path, while shadow
+logging and policy-side exploration run regardless at `traffic_pct: 0.0`. It
+scores free arms, logs
+`routing.bandit = {arm, choice, propensity, explored, alpha, scores_top5}` for
+off-policy evaluation, and does not pick the served model. See
+[`docs/worktracker.md`](docs/worktracker.md#shadow-bandit) for the replay log
+and `bandit-report`.
+
+### What the learning loop stores
+
+When the tracker owns a database (`APP_MODE=all` or `tracker`), the learning
+loop projects these tables. `usage_events` and commit history stay immutable;
+these are derived or append-only.
+
+| Table | Holds | Retention |
+| --- | --- | --- |
+| `router_decisions` | One row per routed request from `state/decisions.jsonl`: ids, preset, task class, chosen/served model, `p_hat`, floor, lambda values, propensity, candidate list, and `metadata` (including the 12-float feature vector). | 90 days (`prune_router_tables`); replayable from the JSONL. |
+| `router_task_outcomes` | One row per task (a session window split by idle timeout, commit or session change): turn/tool counts, commit linkage, survival/churn, cost, tokens, `reward`, `reward_components`, `reward_version`. | Never pruned; recomputed in place. |
+| `router_bandit_arms` | Current LinUCB state per canonical `provider\|upstream` arm: `a_inv`, `b`, `n`, alpha, prior. | Never pruned; rebuildable from the update log. |
+| `router_bandit_updates` | Append-only observation log: feature vector, reward, weight, propensity, task/decision id. | 30 days; the replay window, not the model state. |
+| `router_admission` | Projection of `state/probes.json`: admitted flag, pass counts, per-probe booleans, failures, last probe, quarantine window, reason. | Never pruned; mirrors the live probe file. |
+
+**Privacy.** Only operational metadata is stored: ids, timestamps, counts,
+booleans, model names, costs and a 12-float request feature vector. Prompts and
+responses are never written. Decision `metadata` and candidate lists pass
+through a filter that drops keys such as `prompt`, `response`, `content`,
+`message` and `text` and truncates strings, and probe results keep only
+booleans, latency and an error class.
+
+**Reward v1** (`reward_version = 1`) grades a task in `[0, 1]`: start at `1.0`
+when completed (`0.0` otherwise), then −0.15 per corrective turn (max 3),
+−0.10 per tool error (max 3), −0.05 per extra user turn beyond the first
+(max 4), −0.20 × the churned-file fraction, and +0.10 × commit survival.
+`clean` is `1.0` when quality ≥ `CLEAN_THRESHOLD` (0.75) and `0.0` otherwise;
+the bandit observes `clean`. A task missing turn columns is stored with
+`reward_version = 0`, `reward = NULL` and `trainable: false` so the learner
+skips it, and an upsert never downgrades a stored version.
+
+**Commit survival** looks 7 days forward: reverted → `0.0`; a follow-up
+touching ≥ 50% of the same files → `0.1` (≤ 2h), `0.4` (≤ 24h), `0.7` (≤ 7d);
+untouched → `1.0`. Churn counts files re-modified within 24h.
+
+**Recompute** overwrites `router_task_outcomes` in place while the horizon
+matures (same version = last write wins, so one writer per database). A
+completed pass deletes only stale rows inside the recomputed
+project/branch/session scope and window. A task ends after
+`TRACKER_IDLE_TIMEOUT_SECONDS` (default 900) without a turn, at a commit on the
+same branch, or when the session changes; `days=0` rebuilds are capped by
+`max_tasks` (default 5000) and set `last_outcomes_truncated` instead of pinning
+the worker.
+
 ## Costs
 
 **Approximate cost per preset** — for each preset the router reports the blended
@@ -190,6 +322,7 @@ python -m worktracker migrate     # create/upgrade every tracker table
 python -m worktracker backfill    # project rows for pre-existing usage events
 python -m worktracker recompute   # re-derive commit -> AI attribution
 python -m worktracker status      # connectivity + row counts
+python -m worktracker bandit-report --days 30   # shadow bandit SNIPS/DM (JSON)
 python -m worktracker keys create --name laptop --scope router   # mint a key
 python -m worktracker keys list                                        # list keys
 python -m worktracker keys revoke <id>                                 # revoke a key

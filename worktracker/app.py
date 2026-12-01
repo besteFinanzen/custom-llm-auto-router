@@ -29,7 +29,12 @@ def create_tracker_app(settings: Settings | None = None,
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        from . import jobs as learning_jobs
+
+        learning_task = learning_jobs.start_scheduler(app)
         yield
+        if learning_task is not None:
+            learning_task.cancel()
         if owns_store and app.state.wt_store is not None:
             app.state.wt_store.close()
 

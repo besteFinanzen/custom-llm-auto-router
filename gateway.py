@@ -1,6 +1,6 @@
 """llm-auto-router gateway: OpenAI-compatible proxy with policy routing.
 
-POST /v1/chat/completions  model: "low" | "medium" | "high" | "orchestrator" | "coder"
+POST /v1/chat/completions  model: "low" | "medium" | "high" | "orchestrator" | "coder" | "auto"
                            ("router/<preset>" tolerated; "direct/<provider>/<upstream>" bypasses routing)
                            header x-oc-kind: primary|compaction|title|generate
                            (aux kinds are forced to policy.aux_preset)
@@ -22,9 +22,11 @@ import json
 import logging
 import os
 import pathlib
+import random
 import secrets
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from functools import partial
 from typing import Any
@@ -34,16 +36,22 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 
 import balance as balance_mod
+import bandit as bandit_mod
+import features as features_mod
+import policy as policy_mod
+from admission import admission_prior, probe_config, probe_summary
 from catalog import ROOT, Catalog, Model, load_dotenv
 from discovery import load_discovered
 from selector import (
     Ranks,
+    blended_cost,
     context_error,
     context_requirement,
     effective,
     preset_estimate,
     rank_for_request,
 )
+from selector import score as selector_score
 from sse import normalize_sse_stream
 from state import State
 from titles import TitleCache
@@ -56,6 +64,7 @@ from worktracker.api import waka as worktracker_waka
 from worktracker.budgets import BudgetGate, RemoteBudgetClient
 from worktracker.budgets import payload as budget_payload
 from worktracker.config import Settings as WorktrackerSettings
+from worktracker.jobs import start_scheduler as start_learning_scheduler
 from worktracker.refresh_scheduler import start_scheduler
 from worktracker.store import TrackerStore
 
@@ -66,6 +75,9 @@ if APP_MODE not in {"all", "router", "tracker"}:
 EST_CHARS_PER_TOKEN = 4
 DECISIONS_MAX_BYTES = 64 * 1024 * 1024
 MAX_REJECTED_LOGGED = 40
+# Provider-share cap: rolling in-memory serve counter, bounded to avoid growth.
+DEFAULT_PROVIDER_SHARE_WINDOW_SECONDS = 3600.0
+SERVE_WINDOW_MAX_ENTRIES = 5000
 HOST = os.environ.get("ROUTER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", os.environ.get("ROUTER_PORT", "4141")))
 DASHBOARD_URL = f"http://{HOST}:{PORT}/dashboard"
@@ -193,13 +205,36 @@ def v1_auth(required: str = "router"):
     return _auth
 
 
+ERROR_CLASSES = ("timeout", "connection", "upstream_4xx", "upstream_5xx",
+                 "invalid_response")
+
+
+def _upstream_error_class(status: int, kind: str | None = None) -> str:
+    """Structured failure class safe to persist in ``rec["tried"]``.
+
+    Upstream error bodies are free-form and may echo request content, so they
+    never reach the decision log.  This keeps only the HTTP status and one of
+    :data:`ERROR_CLASSES`.
+    """
+    if kind in ERROR_CLASSES:
+        return str(kind)
+    if status >= 500:
+        return "upstream_5xx"
+    if status >= 400:
+        return "upstream_4xx"
+    if status > 0:
+        return "invalid_response"
+    return "connection"
+
+
 class UpstreamFail(Exception):
     def __init__(self, status: int, detail: str, latency_ms: int | None = None,
-                 ttft_ms: int | None = None):
+                 ttft_ms: int | None = None, kind: str | None = None):
         self.status = status
         self.detail = detail[:500]
         self.latency_ms = latency_ms
         self.ttft_ms = ttft_ms
+        self.error_class = _upstream_error_class(status, kind)
 
 
 class Runtime:
@@ -230,6 +265,17 @@ class Runtime:
                              or self.wt_settings.admin_token)
         self._metrics_at = 0.0
         self._metrics: dict[str, dict] = {}
+        self._priors_at = 0.0
+        self._priors: dict[str, float] = {}
+        # Learned LinUCB snapshot for the shadow.  Refreshed off the request path
+        # by the background loop; ``None`` until the first load, so a request
+        # never waits on the database or the state file.
+        self.bandit_state: bandit_mod.BanditState | None = None
+        self.bandit_loaded_at = 0.0
+        # Successful serves for the rolling provider-share cap.  In memory only:
+        # a restart starts empty and `_provider_share` falls back to the state
+        # file's request counts.  The deque cap bounds memory under heavy traffic.
+        self.serves: deque[tuple[float, str]] = deque(maxlen=SERVE_WINDOW_MAX_ENTRIES)
         self.job_defaults = job_profiles.load_defaults(config_dir)
         # Standard for managed deployments; retain the original local aliases.
         database_url = (self.wt_settings.database_url or
@@ -288,6 +334,7 @@ class Runtime:
         self.ranks.load()
         self.job_defaults = job_profiles.load_defaults(self.config_dir)
         self._metrics_at = 0.0
+        self._priors_at = 0.0
         self._refresh_models()
 
     def job_profiles(self) -> dict[str, dict]:
@@ -314,6 +361,86 @@ class Runtime:
                 self.worktracker_error = f"{type(exc).__name__}: {exc}"
         return self._metrics
 
+    def admission_priors(self) -> dict[str, float]:
+        """Fresh admission priors, cached like observed metrics.
+
+        A pure file read through ``admission.admission_prior`` so router-only
+        deployments (no database) still give the policy independent evidence.
+        """
+        now = time.monotonic()
+        if now - self._priors_at > 60:
+            try:
+                conf = probe_config(self.catalog)
+                self._priors = (admission_prior(self.state.path, conf["ttl_hours"])
+                                if conf.get("enabled", True) else {})
+                self._priors_at = now
+            except Exception as exc:
+                self.worktracker_error = f"{type(exc).__name__}: {exc}"
+                self._priors = {}
+        return self._priors
+
+    def record_serve(self, provider: str) -> None:
+        """Count one successful serve for the rolling provider-share metric.
+
+        Called from ``track_usage`` only, i.e. after a model actually answered.
+        The timestamp uses the wall clock so entries age with the configured
+        window; the deque cap drops the oldest entries first.
+        """
+        if provider:
+            self.serves.append((time.time(), str(provider)))
+
+    def serve_counts(self, window_seconds: float) -> dict[str, int]:
+        """Per-provider successful serves inside the trailing `window_seconds`.
+
+        Entries are pruned in place, so the deque only ever holds the live
+        window.  The counter is deliberately not persisted: a restart yields an
+        empty window and callers fall back to the state file.
+        """
+        cutoff = time.time() - max(0.0, float(window_seconds))
+        while self.serves and self.serves[0][0] < cutoff:
+            self.serves.popleft()
+        counts: dict[str, int] = {}
+        for _, provider in self.serves:
+            counts[provider] = counts.get(provider, 0) + 1
+        return counts
+
+    def refresh_bandit(self) -> None:
+        """Reload the learned LinUCB snapshot (never called on the request path).
+
+        PostgreSQL mode reads ``router_bandit_arms`` under the store lock;
+        router-only file mode reads ``state/bandit.json``.  A failing query or a
+        missing/corrupt file leaves the previous snapshot in place, so routing
+        and the shadow keep working.  The background loop runs this through
+        ``asyncio.to_thread``, so a slow database never adds request latency.
+        """
+        from worktracker import bandit_store
+
+        try:
+            store = self.worktracker
+            if store is not None:
+                # psycopg connections are single-threaded; share the store lock
+                # rather than opening a second connection just to read arms.
+                with store._lock:
+                    state = bandit_store.load_bandit_state(
+                        store._conn, self.state.path)
+            else:
+                state = bandit_store.load_bandit_state(None, self.state.path)
+        except Exception as exc:  # a refresh failure must not break serving
+            self.worktracker_error = f"{type(exc).__name__}: {exc}"
+            logging.getLogger("uvicorn.error").warning(
+                "bandit snapshot refresh failed: %s: %s", type(exc).__name__, exc)
+            return
+        self.bandit_state = state
+        self.bandit_loaded_at = time.time()
+
+    def bandit_view(self, x: Any, *, epsilon: float = 0.0
+                    ) -> bandit_mod.BanditView | None:
+        """Read-only learned view for one request vector, or None before a load."""
+        state = self.bandit_state
+        if state is None:
+            return None
+        return bandit_mod.BanditView(state=state, x=x, epsilon=epsilon)
+
     def log_decision(self, rec: dict) -> None:
         # 500 candidates x every failed request is what turned this log into
         # hundreds of MB; keep a useful head and record the total instead.
@@ -336,6 +463,7 @@ class Runtime:
         A database outage must not take down model routing. Failures are logged
         and surfaced in /v1/status rather than silently discarded.
         """
+        self.record_serve(model.provider)
         await self.state.add_usage(
             model.provider, tokens_in, tokens_out, cost_usd=cost_usd,
             preset=rec.get("preset") or "direct", model=model.id,
@@ -369,6 +497,15 @@ class Runtime:
             "repo_remote": rec.get("repo_remote"),
             "ttft_ms": rec.get("ttft_ms"),
             "outcome": rec.get("outcome") or "success",
+            # Optional routing-policy columns.  Older tracker schemas ignore
+            # unknown keys; newer ones persist them.
+            "task_class": rec.get("task_class"),
+            "p_hat": rec.get("p_hat"),
+            "propensity": rec.get("propensity"),
+            "decision_id": rec.get("decision_id"),
+            "user_turns": rec.get("user_turns"),
+            "tool_calls": rec.get("tool_calls"),
+            "is_correction": rec.get("is_correction"),
             "metadata": {
                 "attribution_warnings": rec.get("attribution_warnings") or [],
                 "budget_warnings": rec.get("budget_warnings") or [],
@@ -410,7 +547,11 @@ class Runtime:
                 "failed to persist usage event for %s", model.id)
 
     async def track_failure(self, model: Model, rec: dict, error: str) -> None:
-        """Record failed upstream attempts for latency/success routing metrics."""
+        """Record failed upstream attempts for latency/success routing metrics.
+
+        ``error`` is a structured class from :func:`_upstream_error_class`, never
+        the upstream body: those are free-form and may echo request content.
+        """
         rec["outcome"] = "error"
         if not self.worktracker:
             return
@@ -497,8 +638,9 @@ def _sync_history_projects(data: dict, registry: list[dict]) -> dict:
 
 
 def _discovery_status(rt: Runtime) -> dict:
-    out = {"enabled": bool((rt.catalog.policy.get("discovery") or {}).get("enabled", True)),
-           "models": len(rt.discovered)}
+    out: dict[str, object] = {
+        "enabled": bool((rt.catalog.policy.get("discovery") or {}).get("enabled", True)),
+        "models": len(rt.discovered)}
     path = rt.state.path / "discovered.json"
     if path.exists():
         try:
@@ -507,6 +649,11 @@ def _discovery_status(rt: Runtime) -> dict:
             out["providers"] = data.get("providers", {})
         except Exception:
             pass
+    try:
+        out["probe"] = probe_summary(rt.state.path,
+                                     probe_config(rt.catalog)["ttl_hours"])
+    except Exception as exc:
+        out["probe"] = {"error": f"{type(exc).__name__}: {exc}"}
     return out
 
 
@@ -528,20 +675,45 @@ def _extra_headers(rec: dict) -> dict[str, str]:
     return headers
 
 
-def _request_cost_estimate(rt: Runtime, body: dict) -> float:
-    """Worst-case dollars for this request against the priciest candidate.
+def _request_cost_estimate(rt: Runtime, body: dict,
+                           preset_name: str | None = None) -> float:
+    """Worst-case dollars for this request against the priciest eligible model.
 
     Used as a budget reservation before routing, so concurrent requests cannot
-    all slip under a hard cap while the cache is warm.
+    all slip under a hard cap while the cache is warm.  Only models the request's
+    preset could actually select count: the same blended cost ceiling as
+    `selector.rank_candidates` (``max_cost`` over ``0.75*in + 0.25*out``) and the
+    catalog blocklist are applied, so a free-only preset never reserves paid
+    prices.  Discovered models count too: a refreshed catalog can offer models
+    the curated list does not.
     """
-    ctx = context_requirement(rt.catalog.presets[_any_preset(rt)], rt.catalog.policy, body)
+    preset = (rt.catalog.presets.get(preset_name or "")
+              or rt.catalog.presets[_any_preset(rt)])
+    ceiling = float(preset.get("max_cost") or 0.0)
+    ctx = context_requirement(preset, rt.catalog.policy, body)
     tin = int(ctx.get("prompt_tokens") or 0)
     tout = int(ctx.get("output_reserve") or 0)
     worst = 0.0
-    for model in rt.catalog.models.values():
+    for model in rt.models.values():
+        if model.id in rt.catalog.blocklist:
+            continue
         cin, cout, _, _ = effective(model, rt.ranks)
+        if blended_cost(cin, cout) > ceiling:
+            continue
         worst = max(worst, tin / 1e6 * cin + tout / 1e6 * cout)
     return round(worst, 6)
+
+
+def _reserve_preset_name(rt: Runtime, requested: str, kind: str) -> str:
+    """Preset whose cost ceiling bounds this request's budget reservation."""
+    if requested.startswith("direct/"):
+        return _any_preset(rt)
+    name = requested.split("/", 1)[1] if requested.startswith("router/") else requested
+    if name not in rt.catalog.presets:
+        return _any_preset(rt)
+    if kind in (rt.policy.get("aux_kinds") or []):
+        return str(rt.policy.get("aux_preset") or name)
+    return name
 
 
 def _any_preset(rt: Runtime) -> str:
@@ -549,6 +721,340 @@ def _any_preset(rt: Runtime) -> str:
         if name in rt.catalog.presets:
             return name
     return next(iter(rt.catalog.presets))
+
+
+def _provider_counts_from(mapping: Any) -> dict[str, int]:
+    """Positive request counts from a ``{provider: {reqs: n}}`` state mapping."""
+    if not isinstance(mapping, dict):
+        return {}
+    counts: dict[str, int] = {}
+    for pid, item in mapping.items():
+        value = _positive_number(item.get("reqs")) if isinstance(item, dict) else 0.0
+        if value > 0:
+            counts[str(pid)] = int(value)
+    return counts
+
+
+def _provider_share(rt: Runtime) -> dict[str, float]:
+    """Each provider's share of recent requests (empty until something is served).
+
+    Primary source: successful serves in the rolling window
+    ``policy.routing.provider_share_window_seconds`` (default 3600 s).  That
+    counter is in memory only, so after a restart - or when the window is
+    empty - this falls back to today's ``state.data["usage"]`` request counts,
+    then to the lifetime ``state.data["totals"]`` counts.  Day buckets reset at
+    local midnight and old ones are pruned, so the fallback never reaches far
+    back.  When all three are empty the policy sees no shares and the cap stays
+    inert.  Request counts (not spend) make the cap meaningful for free pools.
+    """
+    routing = rt.policy.get("routing") or {}
+    window = _positive_number(routing.get("provider_share_window_seconds"))
+    if window <= 0:
+        window = DEFAULT_PROVIDER_SHARE_WINDOW_SECONDS
+    counts = rt.serve_counts(window)
+    if not counts:
+        usage = rt.state.data.get("usage") or {}
+        counts = _provider_counts_from(usage.get(rt.state._today()) or {})
+    if not counts:
+        counts = _provider_counts_from(rt.state.data.get("totals") or {})
+    total = sum(counts.values())
+    if total <= 0:
+        return {}
+    return {pid: value / total for pid, value in counts.items()}
+
+
+def _budget_utilisation(rec: dict) -> tuple[float, bool]:
+    """Peak cost-budget utilisation and whether the gate blocked the request.
+
+    Reads ``rec["budget"]`` (the ``budget_check`` payload).  Only cost budgets
+    with a positive finite limit count; rate/token budgets and malformed entries
+    are ignored.  A missing or corrupt payload yields ``(0.0, False)`` so the
+    configured ``lambda_budget`` stays in force and routing never raises.
+    """
+    budget = rec.get("budget")
+    if not isinstance(budget, dict):
+        return 0.0, False
+    blocked = bool(budget.get("blocked"))
+    peak = 0.0
+    for item in budget.get("budgets") or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("metric") or "").lower() not in ("cost", "cost_usd"):
+            continue
+        limit = _positive_number(item.get("limit"))
+        if limit <= 0:
+            continue
+        peak = max(peak, _positive_number(item.get("used")) / limit)
+    return peak, blocked
+
+
+def _effective_lambdas(policy: dict, preset: dict, rec: dict) -> policy_mod.Lambdas:
+    """Resolved weights, with ``budget`` floored by live budget pressure.
+
+    The configured value (including preset ``lambdas`` and
+    ``lambda_overrides``) is a floor, never a replacement: pressure can only
+    make paid turns more expensive.  The shared catalog dict is not mutated.
+    """
+    lambdas = policy_mod.lambdas_for(preset, policy)
+    utilisation, blocked = _budget_utilisation(rec)
+    pressure = policy_mod.lambda_budget(utilisation, blocked)
+    if pressure <= lambdas.budget:
+        return lambdas
+    return policy_mod.Lambdas(budget=pressure, time=lambdas.time, steer=lambdas.steer)
+
+
+def _output_tokens_per_model(rt: Runtime) -> dict[str, float]:
+    """Mean completion tokens per model from existing usage aggregates.
+
+    Feeds ``stats["output_tokens"]`` so the policy can scale latency by how much
+    a request asks the model to write.  Only models with completed requests are
+    included; the policy falls back to the unscaled p50 for the rest (no
+    imputation), and models with zero requests never gain a latency estimate.
+    """
+    out: dict[str, float] = {}
+    for model_id, agg in (rt.state.data.get("by_model") or {}).items():
+        if not isinstance(agg, dict):
+            continue
+        reqs = _positive_number(agg.get("reqs"))
+        tokens = _positive_number(agg.get("out"))
+        if reqs > 0 and tokens > 0:
+            out[str(model_id)] = tokens / reqs
+    return out
+
+
+def _positive_number(value: Any) -> float:
+    """A non-negative number from the state file, or 0 for missing/corrupt data."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return max(0.0, float(value))
+
+
+def _traffic_hit(routing: dict, request_id: str | None) -> bool:
+    """Whether this request may serve the policy order (``traffic_pct`` rollout)."""
+    raw = routing.get("traffic_pct", 0.0)
+    try:
+        pct = float(raw)
+    except (TypeError, ValueError):
+        return False
+    if pct > 1.0:  # tolerate percentages such as ``5`` for 5%
+        pct /= 100.0
+    if pct <= 0:
+        return False
+    if pct >= 1.0:
+        return True
+    return random.Random(request_id or "").random() < pct
+
+
+def _seed_bandit_state(rt: Runtime, dim: int) -> bandit_mod.BanditState:
+    """Per-request working copy of the cached learned arms.
+
+    Requests run concurrently, so the shared snapshot must stay read-only.
+    ``arm_from_parts`` copies (and revalidates) each matrix; candidates then get
+    fresh per-request priors on top of the learned evidence.
+    """
+    state = bandit_mod.new_state(dim)
+    snapshot = rt.bandit_state
+    if snapshot is None:
+        return state
+    for key, arm in snapshot.arms.items():
+        if arm.dim != dim:
+            continue
+        state.arms[key] = bandit_mod.arm_from_parts(
+            key, dim=dim, a_inv=arm.a_inv, b=arm.b, n=arm.n, alpha=arm.alpha,
+            prior_mean=arm.prior_mean, prior_n=arm.prior_n,
+            updated_at=arm.updated_at, free=arm.free)
+    state.repairs = snapshot.repairs
+    return state
+
+
+def _bandit_shadow(rt: Runtime, features: Any, selection: policy_mod.Selection,
+                   preset: dict, stats: dict[str, Any], rec: dict) -> dict[str, Any]:
+    """Score the post-filter candidates with the shadow LinUCB and log the pick.
+
+    Shadow only: nothing here changes what is served.  Arms start from the cached
+    learned snapshot (``Runtime.refresh_bandit``) and unknown candidates are
+    seeded from the admission pass rate and the static rank score, so a fresh
+    router still logs a meaningful choice.  ``bandit.enabled`` never enables
+    serving here (that needs ``policy.routing.traffic_pct > 0`` and a real serving
+    path).  ``arm`` is the canonical ``provider|upstream`` id and ``choice`` /
+    ``scores_top5`` are the display ids a human reads in ``state/decisions.jsonl``.
+    """
+    conf = bandit_mod.config_from_policy(rt.policy)
+    vector = features_mod.as_vector(features, conf.dim)
+    state = _seed_bandit_state(rt, conf.dim)
+    admission = stats.get("admission_prior") or {}
+    free_ids: list[str] = []
+    for item in selection.scored:
+        model = item.model
+        arm = bandit_mod.arm_id(model)
+        mean, prior_n = bandit_mod.prior_for(
+            model.id, admission=admission.get(model.id),
+            static=selector_score(model, preset, rt.ranks) / 100.0,
+            prior_n=conf.prior_n, prior_n_cold=conf.prior_n_cold)
+        is_free = item.cost_usd <= 0 and item.blended <= 0
+        bandit_mod.ensure_arm(state, arm, prior_mean=mean, prior_n=prior_n, free=is_free)
+        if is_free:
+            free_ids.append(arm)
+    seed = str(rec.get("request_id") or rec.get("session") or "router")
+    arm, propensity, scores, explored = bandit_mod.choose(
+        state, vector, free_ids=free_ids, epsilon=conf.epsilon,
+        rng=random.Random(seed), explore_floor=conf.explore_share_floor)
+    top = sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:5]
+    return {
+        "arm": arm,
+        "choice": bandit_mod.display_of(arm) if arm else None,
+        "propensity": round(propensity, 6),
+        "explored": bool(explored),
+        "alpha": round(conf.alpha(bandit_mod.total_updates(state)), 4),
+        "scores_top5": [{"model": bandit_mod.display_of(key), "score": round(value, 4)}
+                        for key, value in top],
+    }
+
+
+def _policy_candidates(rt: Runtime, body: dict, rec: dict, candidates: list[Model], *,
+                       preset_name: str, job: dict | None,
+                       metrics: dict[str, dict]) -> tuple[list[Model], dict | None]:
+    """Cost-per-successful-turn reordering, shadow-first.
+
+    Returns the candidates to try and a decision-log record.  The static order is
+    preserved unless the policy is enabled, is not shadowed and the request falls
+    inside ``traffic_pct``.  Any failure keeps today's order, so routing never
+    depends on the policy layer (and ``APP_MODE=router`` needs no database).
+    """
+    routing = rt.policy.get("routing") or {}
+    if not routing.get("enabled", False) or not candidates:
+        return candidates, None
+    if (rec.get("kind") or "primary") in (rt.policy.get("aux_kinds") or []):
+        return candidates, None
+    try:
+        preset = dict(rt.catalog.presets.get(preset_name) or {})
+        preset.setdefault("name", preset_name)
+        meta = {"kind": rec.get("kind"), "session": rec.get("session"),
+                "project": rec.get("project_id"),
+                "task_class": rec.get("task_class")}
+        features = features_mod.build(body, meta, policy=rt.policy, preset=preset,
+                                      job=job)
+        bandit_conf = bandit_mod.config_from_policy(rt.policy)
+        vector = features_mod.as_vector(features, bandit_conf.dim)
+        # The 12-dim vector is operational metadata (no text): the replay in
+        # worktracker.bandit_store rebuilds task observations from it.
+        logged = rec.get("metadata")
+        rec["metadata"] = {**(logged if isinstance(logged, dict) else {}),
+                           "features": vector}
+        stats = {"admission_prior": rt.admission_priors(),
+                 "provider_share": _provider_share(rt),
+                 "output_tokens": _output_tokens_per_model(rt)}
+        # Budget pressure is a floor on the configured per-preset value: near or
+        # over a cost cap, paid turns must look more expensive than free ones.
+        lambdas = _effective_lambdas(rt.policy, preset, rec)
+        # The learned snapshot is cached: select() only reads it, and the
+        # background loop refreshes it outside this request.
+        selection = policy_mod.select(
+            candidates, features=features, preset=preset, policy=rt.policy,
+            ranks=rt.ranks, stats=stats, metrics=metrics, lambdas=lambdas,
+            bandit=rt.bandit_view(vector, epsilon=bandit_conf.epsilon))
+        served_by_policy = (not selection.shadow
+                            and selection.chosen is not None
+                            and _traffic_hit(routing, rec.get("request_id")))
+        kept = {item.model.id for item in selection.scored}
+        benched_ids = [item.model.id for item in selection.benched]
+        chosen_id = selection.chosen.id if selection.chosen else None
+        served = selection.ordered if served_by_policy else candidates
+        routing_rec: dict[str, Any] = {
+            "task_class": features.task_class,
+            "hard": selection.hard,
+            "floor": round(selection.floor, 4),
+            "lambdas": {"budget": round(lambdas.budget, 4), "time": lambdas.time,
+                        "steer": lambdas.steer},
+            "chosen": chosen_id,
+            "chosen_provider": (selection.chosen.provider if selection.chosen else None),
+            "shadow": selection.shadow,
+            "shadow_chosen": selection.shadow_chosen,
+            "served_model": served[0].id if served else None,
+            "served_by_policy": served_by_policy,
+            "would_change": bool(chosen_id and chosen_id != candidates[0].id),
+            # Failover tail: eligible but below the floor / over the share cap.
+            "benched": benched_ids[:10],
+            "floor_unmet": selection.floor_unmet,
+            "arm": chosen_id,
+            "p_hat": round(selection.p_hat, 4),
+            "propensity": round(selection.propensity, 4),
+            "explored": selection.explored,
+            "rejected": [model.id for model in candidates
+                         if model.id not in kept and model.id not in benched_ids][:10],
+            "candidates": [
+                {"id": item.model.id, "p_hat": round(item.p_hat, 4),
+                 "latency_s": round(item.latency_s, 3), "cost_usd": round(item.cost_usd, 6),
+                 "blended": round(item.blended, 4), "ucb": round(item.ucb, 4),
+                 "source": item.source}
+                for item in selection.scored[:10]],
+        }
+        routing_rec["candidate_top5"] = routing_rec["candidates"][:5]
+        rec["task_class"] = features.task_class
+        rec["hard"] = selection.hard
+        rec["floor"] = routing_rec["floor"]
+        rec["shadow"] = selection.shadow
+        rec["chosen"] = chosen_id
+        rec["shadow_chosen"] = routing_rec["shadow_chosen"]
+        rec["served_model"] = routing_rec["served_model"]
+        rec["floor_unmet"] = routing_rec["floor_unmet"]
+        rec["p_hat"] = routing_rec["p_hat"]
+        rec["propensity"] = routing_rec["propensity"]
+        rec["arm"] = chosen_id
+        rec["explored"] = selection.explored
+        rec["decision_id"] = rec.get("request_id")
+        rec["lambdas"] = {"budget": lambdas.budget, "time": lambdas.time,
+                          "steer": lambdas.steer}
+        rec["user_turns"] = features.user_turns
+        rec["tool_calls"] = features.tool_calls
+        rec["is_correction"] = features.is_correction
+        try:
+            routing_rec["bandit"] = _bandit_shadow(
+                rt, features, selection, preset, stats, rec)
+        except Exception as exc:  # shadow bugs must never take routing down
+            logging.getLogger("uvicorn.error").warning(
+                "bandit shadow skipped: %s: %s", type(exc).__name__, exc)
+            routing_rec["bandit"] = {"error": type(exc).__name__}
+        return served, routing_rec
+    except Exception as exc:  # policy bugs must never take routing down
+        logging.getLogger("uvicorn.error").warning(
+            "routing policy skipped: %s: %s", type(exc).__name__, exc)
+        return candidates, None
+
+
+def _mark_served(rec: dict, model: Model) -> None:
+    """Record the model that actually answered, after any failover.
+
+    The policy logs its planned choice under `routing`; the top-level fields are
+    what `worktracker.store` and `bandit_store` read, so they must follow the
+    served model (otherwise the bandit credits the arm that failed over).
+
+    The top-level ``propensity`` is the probability that the *logging* policy
+    served this arm: the static order is deterministic (``1.0``), while a
+    policy-served arm keeps the policy's probability under
+    ``routing.propensity`` for shadow diagnostics.  When failover replaces the
+    policy's pick with another arm, the row is not a draw from the policy
+    distribution at all, so it logs ``0.0`` and ``routing.failover`` is set:
+    ``bandit_report`` gives such a row no influence on SNIPS, while the direct
+    method still sees it.
+    """
+    rec["chosen"] = model.id
+    routing = rec.get("routing")
+    if not isinstance(routing, dict):
+        return
+    rec["served_model"] = model.id
+    rec["arm"] = bandit_mod.arm_id(model)
+    planned = routing.get("served_model")
+    if planned is None:
+        planned = routing.get("chosen")
+    failover = planned is not None and model.id != planned
+    routing["failover"] = failover
+    if not routing.get("served_by_policy"):
+        rec["propensity"] = 1.0
+    elif failover:
+        rec["propensity"] = 0.0
+    else:
+        rec["propensity"] = routing.get("propensity")
 
 
 async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: dict) -> Response:
@@ -604,8 +1110,11 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
         backoff_cd = min(base * (mult ** max(n - 1, 0)), cap)
         rt.state.set_backoff(model.id, backoff_cd, mult, prov.id)
         await rt.state.set_cooldown(model.id, backoff_cd)
+        kind = ("timeout" if isinstance(exc, httpx.TimeoutException)
+                else "connection")
         raise UpstreamFail(0, f"transport error: {exc}",
-                           latency_ms=int((time.time() - t0) * 1000)) from exc
+                           latency_ms=int((time.time() - t0) * 1000),
+                           kind=kind) from exc
 
     cost_in, cost_out, _, _ = effective(model, rt.ranks)
 
@@ -645,6 +1154,7 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
                            usage={"in": est_in, "out": tout, "estimated": True},
                            cost_usd=cost, price={"in": cost_in, "out": cost_out},
                            outcome="success")
+                _mark_served(rec, model)
                 await rt.track_usage(model, est_in, tout, cost, rec,
                                      estimated=True, stream=True)
                 rt.log_decision(rec)
@@ -669,6 +1179,7 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
     rec.update(chosen=model.id, latency_ms=latency_ms, ttft_ms=latency_ms, stream=False,
                usage={"in": usage.get("prompt_tokens"), "out": usage.get("completion_tokens")},
                cost_usd=cost, price={"in": cost_in, "out": cost_out}, outcome="success")
+    _mark_served(rec, model)
     await rt.track_usage(model, tin, tout, cost, rec,
                          estimated=not bool(usage.get("prompt_tokens")),
                          stream=False)
@@ -705,6 +1216,39 @@ def _recent_decisions(rt: Runtime, limit: int = 40) -> list[dict]:
     return out
 
 
+def start_background_tasks(app: FastAPI) -> list[asyncio.Task]:
+    """Start the refresh and learning loops as independent tasks.
+
+    They are separate on purpose: ``TRACKER_REFRESH_ENABLED=0`` must not stop
+    ingest/outcomes/prune/bandit, and ``TRACKER_LEARNING_ENABLED=0`` must not
+    stop refresh.  Each starter applies its own toggle, and each returns one task
+    (or ``None`` when disabled), so ``all`` mode starts each loop exactly once.
+    """
+    tasks = []
+    for starter in (start_scheduler, start_learning_scheduler):
+        task = starter(app)
+        if task is not None:
+            tasks.append(task)
+    return tasks
+
+
+async def _bandit_refresh_loop(rt: Runtime) -> None:
+    """Reload the shadow snapshot, then sleep ``bandit.refresh_seconds``.
+
+    The load is a blocking file read or database query, so it runs in a worker
+    thread; request handlers only ever see the cached snapshot.
+    """
+    while True:
+        await asyncio.to_thread(rt.refresh_bandit)
+        seconds = bandit_mod.config_from_policy(rt.policy).refresh_seconds
+        await asyncio.sleep(max(1.0, float(seconds)))
+
+
+def start_bandit_refresh(app: FastAPI) -> asyncio.Task:
+    """Start the snapshot refresher (needed in both ``all`` and ``router``)."""
+    return asyncio.create_task(_bandit_refresh_loop(app.state.wt_runtime))
+
+
 def create_app(config_dir: pathlib.Path | None = None,
                state_dir: pathlib.Path | None = None) -> FastAPI:
     config_dir = pathlib.Path(config_dir or os.environ.get("ROUTER_CONFIG_DIR") or ROOT)
@@ -717,17 +1261,21 @@ def create_app(config_dir: pathlib.Path | None = None,
         from worktracker.app import create_tracker_app
         return create_tracker_app(config_dir=config_dir, state_dir=state_dir)
     rt = Runtime(config_dir, state_dir, mode)
-    scheduler_task: asyncio.Task | None = None
+    scheduler_tasks: list[asyncio.Task] = []
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal scheduler_task
+        nonlocal scheduler_tasks
         logging.getLogger("uvicorn.error").info("llm-auto-router: dashboard at %s", DASHBOARD_URL)
-        if mode == "all":
-            scheduler_task = start_scheduler(app)
+        if mode in {"all", "router"}:
+            # The snapshot refresher runs in both proxy modes: router-only has no
+            # database, but it still reads state/bandit.json for the shadow.
+            scheduler_tasks = [start_bandit_refresh(app)]
+            if mode == "all":
+                scheduler_tasks.extend(start_background_tasks(app))
         yield
-        if scheduler_task:
-            scheduler_task.cancel()
+        for task in scheduler_tasks:
+            task.cancel()
         if rt.worktracker:
             rt.worktracker.close()
         if rt.tracker:
@@ -757,6 +1305,9 @@ def create_app(config_dir: pathlib.Path | None = None,
             return err(400, "request body must be a JSON object", "bad_request")
         requested = str(body.get("model") or "")
         meta = attribution.extract(request.headers, body)
+        task_class = (request.headers.get("x-oc-task-class") or "").strip().lower()
+        if task_class:
+            meta["task_class"] = task_class
         problems = (attribution.missing(meta)
                     if rt.wt_settings.attribution_mode != "off" else [])
         kind = meta.get("kind") or "primary"
@@ -775,6 +1326,9 @@ def create_app(config_dir: pathlib.Path | None = None,
         attribution.apply(rec, meta)
         rec.update(kind=kind, session=session, project_id=project_id,
                    project_root=project_root, worktree=worktree)
+        if meta.get("task_class"):
+            # Explicit client hint; authoritative over the derived hard rule.
+            rec["task_class"] = meta["task_class"]
         if problems:
             rec["attribution_warnings"] = problems
             if rt.worktracker:
@@ -799,7 +1353,9 @@ def create_app(config_dir: pathlib.Path | None = None,
             # Without a project there is nothing to cap, but the check still
             # runs so account-wide/fail-closed behaviour is identical for
             # un-attributed clients.
-            reserve = _request_cost_estimate(rt, body) if project_id else 0.0
+            reserve = (_request_cost_estimate(
+                rt, body, _reserve_preset_name(rt, requested, kind))
+                if project_id else 0.0)
             budget = await asyncio.to_thread(
                 partial(rt.budget.check, project_id or "", meta.get("branch"),
                         True, reserve))
@@ -838,8 +1394,8 @@ def create_app(config_dir: pathlib.Path | None = None,
                 return err(404, f"unknown provider {pid}")
             if not prov.enabled:
                 return err(503, f"provider {pid} disabled (missing {prov.api_key_env})")
-            candidates = [DirectModel({"id": requested, "provider": pid,
-                                       "upstream": upstream, "seed_rank": 0})]
+            candidates: list[Model] = [DirectModel({"id": requested, "provider": pid,
+                                                    "upstream": upstream, "seed_rank": 0})]
         else:
             name = requested.split("/", 1)[1] if requested.startswith("router/") else requested
             if name not in rt.catalog.presets:
@@ -896,6 +1452,12 @@ def create_app(config_dir: pathlib.Path | None = None,
                         rec["escalated"] = True
                         rec["requested_preset"] = preset_eff
 
+            candidates, routing_rec = _policy_candidates(
+                rt, body, rec, candidates, preset_name=rec.get("preset") or preset_eff,
+                job=job, metrics=metrics)
+            if routing_rec:
+                rec["routing"] = routing_rec
+
         if not candidates:
             rec["error"] = "no candidates"
             rt.log_decision(rec)
@@ -938,14 +1500,15 @@ def create_app(config_dir: pathlib.Path | None = None,
             try:
                 return await proxy_call(rt, m, b2, stream, rec)
             except UpstreamFail as f:
-                rec["tried"].append({"id": m.id, "status": f.status, "error": f.detail[:200]})
+                rec["tried"].append({"id": m.id, "status": f.status,
+                                     "error": f.error_class})
                 # Timing must reach track_failure so p95 latency and success
                 # rates include failed attempts instead of only winners.
                 if f.latency_ms is not None:
                     rec["latency_ms"] = f.latency_ms
                 if f.ttft_ms is not None:
                     rec["ttft_ms"] = f.ttft_ms
-                await rt.track_failure(m, rec, f.detail)
+                await rt.track_failure(m, rec, f.error_class)
         rec.update(error="all candidates failed")
         rt.log_decision(rec)
         if tried == 0:  # candidates existed but every one failed the balance check

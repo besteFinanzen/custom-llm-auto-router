@@ -35,15 +35,90 @@ policy:
   discovery:                    # provider model discovery (GET {base}/models)
     enabled: true
     seed_rank: 30               # prior for discovered models until ranks match
-    exclude_patterns: [embed, whisper, tts, moderation, rerank, dall-e, stable-diffusion, flux, audio]
+    max_output_cap: 262144      # clamp discovered completion limits (e-Infra
+                                # reports its input window as max_output_tokens)
+    exclude_patterns: [embed, whisper, tts, moderation, rerank, dall-e, stable-diffusion, flux, audio, "-e5-", embedding, bge-]
+    probe:                      # admission checks (admission.py) before routing
+      enabled: true             # master switch
+      ttl_hours: 24             # re-probe a model once its result is older
+      timeout_seconds: 20       # per probe request
+      max_models_per_cycle: 8   # bound work per refresh cycle
+      max_tokens: 64            # probe completion budget (hard cap 64)
+      quarantine_seconds: 21600 # 2 consecutive probe failures -> 6h quarantine
+      retry_seconds: 3600       # a single failure/timeout retries after 1h
+      # `needle` (a ~90k-token retrieval probe) is expensive and off by default;
+      # run it manually/weekly with admission.probe_models(..., specs=...).
+    # per-provider `discovery.probe_paid: true` opts paid models into probing
+    # (default: only zero-cost models are probed)
 
-blocklist: []                   # model ids never routed (curated or discovered)
+  # cost-per-successful-turn reordering (policy.py).  `rank_candidates` remains
+  # the eligibility gate; this layer only reorders the survivors.
+  routing:
+    enabled: true               # master switch; false = today's static order
+    shadow: true                # compute + log the policy order, serve static
+    traffic_pct: 0.0            # fraction of requests that serve the policy order
+    lambdas: {budget: 0.0, time: 0.0002, steer: 0.25}
+    lambda_overrides: {}        # preset name -> {budget, time, steer}
+    floors:                     # minimum p_hat per task class
+      mechanical: 0.55
+      standard: 0.70
+      hard: 0.80
+    floor_overrides: {}         # preset name -> {task class: floor}
+    provider_share_cap: 0.60    # drop over-cap providers when an alternative is close
+    provider_share_softness: 1.5  # "close" = under-cap objective <= softness * best
+    provider_share_window_seconds: 3600  # rolling request-share window (in memory)
+    bandit:                     # LinUCB over free arms (bandit.py); shadow-only
+      enabled: false            # reserved for a future serving path: shadow logging
+                                # and policy-side exploration run regardless while
+                                # traffic_pct is 0.0
+      epsilon: 0.05             # epsilon-greedy exploration over the free arms
+      dim: 12                   # feature width (features.as_vector)
+      alpha_min: 0.15           # UCB width floor, reached after many observations
+      alpha_max: 0.60           # UCB width at t=0
+      alpha_decay: 20000        # alpha(t) = min + (max-min) * exp(-t/decay)
+      gamma_half_life_updates: 5600  # half the weight of old evidence every N updates
+      explore_share_floor: 0.01 # round-robin a free arm below 1% of the week's traffic
+      refresh_seconds: 60       # how often the gateway reloads the learned arms
+      prior_n: 8                # pseudo-count on the admission prior / rank score
+      prior_n_cold: 25          # pseudo-count for an arm with no admission evidence
+      # One observation per task, credited to the served arm only (no token share).
+    hard:                       # thresholds that make a request hard
+      min_prompt_tokens: 12000
+      min_tool_calls: 3
+      min_messages: 12
+
+blocklist:                      # model ids never routed (curated or discovered)
+  # e-Infra meta-routers fan out to the same backend models: routing to them is
+  # recursion.  Listed in both spellings because discovery prefixes the provider
+  # id (`e_infra/...`) while curated ids use a hyphen (`e-infra/...`).
+  - e_infra/auto-llm
+  - e_infra/auto-llm-heuristic
+  - e_infra/agentic
+  - e_infra/thinker
+  - e_infra/all-proxy-models
+  - e_infra/vllm-sr-d3-flash
+  - e_infra/nrp
+  - e-infra/auto-llm
+  - e-infra/auto-llm-heuristic
+  - e-infra/agentic
+  - e-infra/thinker
+  - e-infra/all-proxy-models
+  - e-infra/vllm-sr-d3-flash
+  - e-infra/nrp
 
 providers:
   e_infra:
     base_url: https://llm.ai.e-infra.cz/v1
     api_key_env: E_INFRA_API_KEY
-    discovery: {default_cost_in: 0, default_cost_out: 0, default_context: 131072}
+    discovery:
+      default_cost_in: 0
+      default_cost_out: 0
+      default_context: 131072
+      # e-Infra publishes its own meta-routers in /v1/models. Routing to them
+      # is recursion (they fan out to the same backend models) and destroys
+      # per-model attribution, so they are never admitted.
+      exclude_ids: [auto-llm, auto-llm-heuristic, all-proxy-models, agentic, thinker,
+                    vllm-sr-d3-flash, nrp]
     balance:
       type: budget               # no known balance API -> budget accounting
       daily_tokens: 50000000     # seed cap (input+output), tune to your quota
@@ -91,22 +166,42 @@ presets:
     max_cost: 0.60
     min_context: 131072
     require_tools: true
+    allow_paid: true
+    lambdas: {budget: 0.0, time: 0.0002, steer: 0.25}
+    floors: {mechanical: 0.55, standard: 0.70, hard: 0.80}
     weights: {aa_intelligence: 0.30, aa_coding: 0.35, aa_agentic: 0.15, oc_retention: 0.15, oc_popularity: 0.05}
   high:
     max_cost: 5.0
     min_context: 131072
     require_tools: true
+    allow_paid: true
+    lambdas: {budget: 0.0, time: 0.0001, steer: 0.35}
+    floors: {mechanical: 0.60, standard: 0.75, hard: 0.85}
     weights: {aa_intelligence: 0.35, aa_coding: 0.35, aa_agentic: 0.20, oc_retention: 0.10}
   orchestrator: # primary agent driving the session, spawning subagents
     max_cost: 5.0
     min_context: 200000
     require_tools: true
+    allow_paid: true
+    lambdas: {budget: 0.0, time: 0.0001, steer: 0.35}
+    floors: {mechanical: 0.60, standard: 0.75, hard: 0.85}
     weights: {aa_agentic: 0.40, aa_intelligence: 0.30, aa_coding: 0.15, oc_retention: 0.15}
   coder:        # execution subagents
     max_cost: 2.0
     min_context: 131072
     require_tools: true
+    allow_paid: true
+    lambdas: {budget: 0.0, time: 0.0002, steer: 0.30}
+    floors: {mechanical: 0.55, standard: 0.72, hard: 0.82}
     weights: {aa_coding: 0.60, aa_agentic: 0.20, aa_intelligence: 0.10, oc_retention: 0.10}
+  auto:         # policy picks the cheapest model likely to succeed
+    max_cost: 5.0
+    min_context: 131072
+    require_tools: true
+    allow_paid: true
+    lambdas: {budget: 0.0, time: 0.0002, steer: 0.25}
+    floors: {mechanical: 0.55, standard: 0.70, hard: 0.80}
+    weights: {aa_intelligence: 0.30, aa_coding: 0.30, aa_agentic: 0.20, oc_retention: 0.15, oc_popularity: 0.05}
 
 models:
   # ---- e-Infra (academic endpoint, seed cost 0) ------------------------------

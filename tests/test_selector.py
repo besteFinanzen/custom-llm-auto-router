@@ -150,3 +150,26 @@ def test_free_variant_always_costs_zero(cat, st, rk, tmp_path):
     assert effective(m, rk)[:2] == (0.0, 0.0)
     cands, _ = rank_candidates(cat, "low", rk, st)
     assert m.id in [c.id for c in cands]
+
+
+def test_rank_candidates_scored_matches_the_plain_order(cat, st, rk):
+    from selector import rank_candidates_scored
+
+    scored, rejected = rank_candidates_scored(cat, "high", rk, st)
+    plain, plain_rejected = rank_candidates(cat, "high", rk, st)
+
+    assert [model.id for model, *_ in scored] == [model.id for model in plain]
+    assert rejected == plain_rejected
+    for model, cost_in, cost_out, context, tools in scored:
+        assert (cost_in, cost_out, context, tools) == effective(model, rk)
+
+
+def test_rank_candidates_scored_honours_required_context(cat, st, rk):
+    from selector import rank_candidates_scored
+
+    scored, rejected = rank_candidates_scored(cat, "high", rk, st,
+                                              required_context=90000)
+
+    assert [model.id for model, *_ in scored] == ["p1/paid", "p1/free"]
+    assert any(r["id"] == "p2/small" and "context too small" in r["reason"]
+               for r in rejected)

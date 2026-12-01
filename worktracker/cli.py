@@ -6,6 +6,7 @@ Run it as a module so it works both from a checkout and inside the container::
     python -m worktracker backfill     # project rows for legacy usage events
     python -m worktracker recompute    # re-derive commit -> AI attribution
     python -m worktracker status       # connectivity check plus row counts
+    python -m worktracker bandit-report  # shadow bandit SNIPS/DM evaluation
 
 The connection string comes from ``TRACKER_DATABASE_URL`` (or ``DATABASE_URL`` /
 ``ROUTER_DATABASE_URL``).  ``migrate`` is idempotent: opening a
@@ -83,6 +84,29 @@ def cmd_status(_: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_bandit_report(args: argparse.Namespace) -> int:
+    """Off-policy evaluation of the shadow bandit; prints one JSON object."""
+    from . import bandit_report
+
+    arms = None
+    if args.policy:
+        import pathlib
+
+        import yaml
+
+        data = yaml.safe_load(pathlib.Path(args.policy).read_text()) or {}
+        arms = bandit_report.arms_from_policy(data) or None
+    store = _connect()
+    try:
+        config = bandit_report.ReportConfig(seed=args.seed, resamples=args.resamples)
+        report = bandit_report.report_from_db(
+            store._conn, args.since, config=config, arms=arms, days=args.days)
+    finally:
+        store.close()
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0
+
+
 def cmd_keys_create(args: argparse.Namespace) -> int:
     store = _connect()
     try:
@@ -155,6 +179,19 @@ def build_parser() -> argparse.ArgumentParser:
                            help="maximum commits per project")
     sub.add_parser("status", help="print connectivity and row counts as JSON")
 
+    report = sub.add_parser("bandit-report",
+                            help="off-policy evaluation of the shadow bandit (JSON)")
+    report.add_argument("--days", type=int, default=30,
+                        help="only tasks started in the last N days (default 30)")
+    report.add_argument("--since", default=None,
+                        help="ISO-8601 start of the window (overrides --days)")
+    report.add_argument("--resamples", type=int, default=1000,
+                        help="task-level bootstrap resamples (default 1000)")
+    report.add_argument("--seed", type=int, default=7,
+                        help="bootstrap seed, fixed for reproducible reports")
+    report.add_argument("--policy", default=None,
+                        help="catalog/policy YAML naming the evaluated arm set")
+
     keys = sub.add_parser("keys", help="manage API keys (create, list, revoke)")
     keys_sub = keys.add_subparsers(dest="keys_command", required=True)
     create = keys_sub.add_parser("create", help="create a new API key")
@@ -176,7 +213,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers: dict[str, Any] = {
         "migrate": cmd_migrate, "backfill": cmd_backfill,
         "recompute": cmd_recompute, "status": cmd_status,
-        "keys": cmd_keys,
+        "bandit-report": cmd_bandit_report, "keys": cmd_keys,
     }
     return int(handlers[args.command](args))
 

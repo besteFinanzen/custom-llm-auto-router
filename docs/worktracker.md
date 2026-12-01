@@ -68,9 +68,122 @@ Everything else hangs off it:
 - `tracker_budgets`, `tracker_job_profiles` — caps and job definitions.
 - `tracker_rejected_requests`, `tracker_refresh_runs`, `router_model_stats` —
   audit, refresh history and per-model statistics.
+- `router_decisions`, `router_task_outcomes`, `router_bandit_arms`,
+  `router_bandit_updates`, `router_admission` — router learning: per-request
+  decision projections, per-task rewards, LinUCB arm state with its replayable
+  update log, and the probe-admission projection. Counts, ids, timestamps and
+  booleans only. `prune_router_tables()` age-limits only `router_decisions` and
+  `router_bandit_updates` (defaults 90 and 30 days). `router_bandit_updates.task_id`
+  is uniquely constrained (one observation per task) by a partial unique index
+  (`router_bandit_updates_task_uidx … WHERE task_id IS NOT NULL`); opening the
+  store first collapses any pre-existing duplicate task ids to the lowest `id`.
 
 Opening a `TrackerStore` applies the idempotent schema (`CREATE TABLE IF NOT
 EXISTS` / `ALTER TABLE … ADD COLUMN IF NOT EXISTS`).
+
+### Router learning jobs
+
+When the process owns the database (`APP_MODE=all` or `tracker`), an in-process
+scheduler keeps the projections current without touching immutable usage rows.
+Each tick runs the jobs in a fixed order — ingest, outcomes, prune, bandit —
+and awaits each one before starting the next:
+
+- every `TRACKER_DECISIONS_INTERVAL_SECONDS` (default 60) it appends new
+  `state/decisions.jsonl` lines and mirrors `state/probes.json`;
+- every `TRACKER_OUTCOMES_INTERVAL_SECONDS` (default 300) it rebuilds
+  `router_task_outcomes` from usage, commits and tool activity;
+- every `TRACKER_PRUNE_INTERVAL_SECONDS` (default 86400) it age-limits only the
+  replayable `router_decisions` / `router_bandit_updates` tables;
+- every `TRACKER_BANDIT_INTERVAL_SECONDS` (default 300) it folds the rewards
+  into the shadow bandit (after the reward pass in the same tick) and persists
+  `router_bandit_arms` / `router_bandit_updates`, skipping task ids already
+  logged.
+
+The loop re-checks at most once a minute (it sleeps
+`min(max(decision_interval, 1), 60)` seconds), so shorter intervals are honoured
+to that granularity.
+
+`TRACKER_LEARNING_ENABLED=0` is the only switch for this loop and
+`TRACKER_LEARNING_INITIAL_DELAY` (default 10s) delays the first tick.
+`TRACKER_REFRESH_ENABLED` controls only model/cost/benchmark refresh, so turning
+refresh off in `APP_MODE=all` keeps ingest, outcomes, bandit and prune running.
+Each job has its own guard: a failure is logged (`learning job <name> failed:
+<Class>: <message>`) and the tick continues with the remaining jobs.
+`POST /worktracker/api/outcomes/rebuild?days=30` (admin token) forces a
+rebuild. Both the JSONL ingest (byte offset in `tracker_settings`,
+`ON CONFLICT (id) DO NOTHING`) and the reward upsert are replay-safe, and a
+rebuild never downgrades a stored `reward_version`. Unparsable decision lines
+and unprojectable records are counted as `malformed`, skipped, and still
+advance the byte offset, so one poison line is consumed once instead of
+blocking the loop forever.
+
+The reward *formula* is frozen per `reward_version`; the derived row is
+recomputed in place while the survival/churn horizon matures, so same-version
+writes are last-write-wins and a database must have a single writer. The
+recompute is bucketed by project/branch/session, but `days=0` still scans all
+history: `max_tasks` (default 5000, `0` = unlimited) stops such a rebuild, logs
+a warning and sets `last_outcomes_truncated` instead of pinning the worker.
+
+A completed pass deletes derived `router_task_outcomes` rows made stale by a
+moved boundary (a late commit or a changed idle timeout): only rows whose
+`(project_id, branch, session_id)` was recomputed, whose `task_id` is absent
+from the new set, and whose `started_at` falls inside the recompute window are
+removed. Usage, commit and tool history are never touched, and a truncated pass
+skips the sweep so it cannot delete work it did not examine.
+
+### Shadow bandit
+
+`bandit.py` is a stdlib-only LinUCB over the post-filter candidates. Arms are
+canonical `provider|upstream` ids (`arm_id(model)`); display ids appear only in
+`state/decisions.jsonl`. Each routed request logs
+`routing.bandit = {arm, choice, propensity, explored, alpha, scores_top5}` and
+stores the 12-dim request vector under `metadata.features`, but the served model
+is unchanged: `_bandit_shadow` only logs its choice, and no serving path reads
+the arm state today. `policy.routing.bandit.enabled` is `false` by default, and
+`traffic_pct > 0` only enables the *policy* order, not the bandit. Paid arms are
+never explored (propensity `1.0`); free arms split `epsilon` uniformly, and an
+arm below `explore_share_floor` of the week's decisions is round-robined in.
+
+Every finished task contributes exactly one observation, credited to the served
+model's arm, with the reward from `router_task_outcomes.reward_components->>'clean'`.
+`worktracker/bandit_store.py` keeps arms in `router_bandit_arms` and appends to
+`router_bandit_updates`; a task id already in the log is skipped, so a replay
+never double-counts. Without a database the whole state lives in
+`state/bandit.json` (never in `state/state.json`).
+
+`python -m worktracker bandit-report --days 30` is a CLI, not a scheduled job:
+it reads the decision/reward rows straight from PostgreSQL, computes SNIPS
+(self-normalised importance sampling), the direct method (DM) estimate, the
+effective sample size and a task-level bootstrap interval. It needs
+`TRACKER_DATABASE_URL` and never writes state. `promote` stays `false` until
+there are at least 200 tasks, SNIPS and DM agree within 20% and the bootstrap
+interval is no wider than ±15% (and SNIPS is positive). The flag is advisory
+only: nothing reads it to change serving, and the bandit stays log-only.
+
+### Probe admission
+
+`admission.py` probes discovered models before they can receive traffic and
+writes `state/probes.json`; the scheduler mirrors that file into
+`router_admission`. Settings live under `policy.discovery.probe`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Master switch for admission probing. |
+| `ttl_hours` | `24` | Re-probe once a result is older than this. |
+| `timeout_seconds` | `20` | Per-probe request timeout. |
+| `max_models_per_cycle` | `8` | Bound on models probed per refresh cycle. |
+| `max_tokens` | `64` | Probe completion budget (hard cap `64`). |
+| `quarantine_seconds` | `21600` | Quarantine window after repeated failure. |
+| `retry_seconds` | `3600` | Retry delay after a single failure. |
+
+Only zero-cost models are probed unless a provider opts in with
+`discovery.probe_paid: true`. Two consecutive failures of the same probe
+quarantine the model for `quarantine_seconds`; one failure only schedules a
+retry after `retry_seconds`. Timeouts and connection errors are inconclusive
+(`ok: null`) and never count toward quarantine. The expensive `needle` probe is
+not part of the normal cycle. `GET /v1/status` exposes the current counts as
+`discovery.probe = {probed, ok, quarantined, last_run}`; the JSON file remains
+the live source routing reads.
 
 ## Commits and spend
 
@@ -167,6 +280,7 @@ python -m worktracker migrate      # create/upgrade every tracker table
 python -m worktracker backfill     # project rows for legacy usage events
 python -m worktracker recompute --days 90   # re-derive commit -> AI attribution
 python -m worktracker status       # connectivity check + row counts (JSON)
+python -m worktracker bandit-report --days 30   # SNIPS/DM shadow evaluation (JSON)
 python -m worktracker keys create --name laptop --scope router   # mint a key
 python -m worktracker keys list                                        # list keys
 python -m worktracker keys revoke <id>                                 # revoke a key

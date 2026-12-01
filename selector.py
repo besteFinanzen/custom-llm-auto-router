@@ -199,12 +199,17 @@ def _preset_for_job(preset: dict, job: Mapping | None) -> dict:
     return merged
 
 
-def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: State,
-                    models: dict[str, Model] | None = None, *,
-                    required_context: int | None = None,
-                    job: Mapping | None = None,
-                    metrics: Mapping[str, Mapping] | None = None):
-    """Returns (ordered candidates, rejected list) for decision logging.
+def rank_candidates_scored(catalog: Catalog, preset_name: str, ranks: Ranks, state: State,
+                           models: dict[str, Model] | None = None, *,
+                           required_context: int | None = None,
+                           job: Mapping | None = None,
+                           metrics: Mapping[str, Mapping] | None = None):
+    """Eligible candidates with their computed values, for the policy layer.
+
+    Returns ([(model, cost_in, cost_out, context, tools)], rejected).  The order
+    is the static one (score desc, then blended cost) and is exactly the order
+    `rank_candidates` serves; the extra values are what the reordering layer
+    needs and recomputing them would double the work.
 
     `models` is the candidate universe (curated catalog + discovered); defaults to
     catalog models.  `job` adds per-job score floors, weights and latency/success
@@ -216,7 +221,7 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
     floors = {str(k): float(v) for k, v in (job or {}).get("min_scores", {}).items()}
     max_latency = (job or {}).get("max_latency_p95_ms")
     min_success = (job or {}).get("min_success_rate")
-    chosen: list[tuple[float, float, Model]] = []
+    chosen: list[tuple[float, float, Model, float, float, int, bool]] = []
     rejected: list[dict] = []
     for m in source.values():
         reason = None
@@ -273,10 +278,28 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
             rejected.append({"id": m.id, "reason": reason})
         else:
             chosen.append((score(m, preset, ranks, job),
-                           blended_cost(cost_in, cost_out), m))
+                           blended_cost(cost_in, cost_out), m,
+                           cost_in, cost_out, context, tools))
     # highest rank first; ties -> cheaper first
     chosen.sort(key=lambda t: (-t[0], t[1]))
-    return [m for _, _, m in chosen], rejected
+    return [(m, cost_in, cost_out, context, tools)
+            for _, _, m, cost_in, cost_out, context, tools in chosen], rejected
+
+
+def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: State,
+                    models: dict[str, Model] | None = None, *,
+                    required_context: int | None = None,
+                    job: Mapping | None = None,
+                    metrics: Mapping[str, Mapping] | None = None):
+    """Returns (ordered candidates, rejected list) for decision logging.
+
+    Thin wrapper over `rank_candidates_scored`: eligibility and order are the
+    static selector order (rank desc, then cheaper first).
+    """
+    scored, rejected = rank_candidates_scored(
+        catalog, preset_name, ranks, state, models,
+        required_context=required_context, job=job, metrics=metrics)
+    return [model for model, _, _, _, _ in scored], rejected
 
 
 def largest_context(catalog: Catalog, ranks: Ranks,

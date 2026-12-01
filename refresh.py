@@ -25,6 +25,7 @@ import tempfile
 
 import httpx
 
+from admission import probe_models
 from catalog import Catalog, load_dotenv
 from discovery import load_discovered, sync_discovered
 from matching import best_match
@@ -263,9 +264,21 @@ def main() -> int:
             sync = sync_discovered(catalog, sdir, client)
             for pid, st in (sync.get("providers") or {}).items():
                 if st.get("ok"):
-                    print(f"  · discovered {pid}: listed={st['listed']} used={st['used']}")
+                    print(f"  · discovered {pid}: listed={st['listed']} used={st['used']} "
+                          f"excluded={st.get('excluded', 0)}")
                 else:
                     print(f"  ! discovery {pid} failed ({st.get('error')})")
+            # admission probes: bounded and best-effort, never abort the refresh
+            try:
+                summary = probe_models(catalog, sdir, client)
+                if summary.get("enabled"):
+                    print(f"  · admitted {summary['probed']} model(s): ok={summary['ok']} "
+                          f"failed={summary['failed']} inconclusive={summary['inconclusive']} "
+                          f"quarantined={summary['quarantined']} "
+                          f"fresh={summary['skipped_fresh']} "
+                          f"paid-skipped={summary['skipped_paid']}")
+            except Exception as exc:
+                print(f"  ! probing failed ({type(exc).__name__}: {str(exc)[:150]})")
         else:
             print("  - discovery skipped")
 

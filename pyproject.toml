@@ -21,8 +21,9 @@ dev = [
 ]
 
 [tool.setuptools]
-py-modules = ["balance", "catalog", "discovery", "gateway", "matching", "refresh",
-              "selector", "sse", "state", "titles", "tracker"]
+py-modules = ["admission", "balance", "bandit", "catalog", "discovery", "features",
+              "gateway", "latency", "matching", "policy", "refresh", "selector", "sse",
+              "state", "titles", "tracker"]
 # ``integrations`` intentionally has no ``__init__`` (the git hook must stay a
 # standalone stdlib script); ship its modules explicitly.
 packages = ["worktracker", "integrations", "integrations.git"]
@@ -54,9 +55,10 @@ ignore = [
 
 [tool.mypy]
 python_version = "3.11"
-files = ["balance.py", "catalog.py", "discovery.py", "gateway.py", "matching.py",
-         "refresh.py", "selector.py", "sse.py", "state.py", "titles.py", "tracker.py",
-         "worktracker", "integrations/git/worktracker_hook.py"]
+files = ["balance.py", "catalog.py", "discovery.py", "features.py", "gateway.py",
+         "latency.py", "matching.py", "admission.py", "bandit.py", "policy.py", "refresh.py",
+         "selector.py", "sse.py", "state.py", "titles.py", "tracker.py", "worktracker",
+         "integrations/git/worktracker_hook.py"]
 ignore_missing_imports = true
 warn_unused_ignores = true
 warn_redundant_casts = true

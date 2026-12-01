@@ -12,6 +12,7 @@ import os
 os.environ.setdefault("ROUTER_TITLES_CMD", "")  # hermetic: no opencode subprocess in tests
 os.environ.setdefault("ROUTER_DATABASE_URL", "")  # opt in explicitly for PostgreSQL tests
 os.environ.setdefault("DATABASE_URL", "")  # never connect to the developer's default database
+os.environ.setdefault("TRACKER_LEARNING_ENABLED", "0")  # no background ingest in unit tests
 
 import gateway  # noqa: F401  # construct the default app before per-test DSNs
 from tests.stub import StubServer

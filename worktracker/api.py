@@ -794,6 +794,19 @@ async def refresh_now(request: Request):
     return result
 
 
+@router.post("/outcomes/rebuild", dependencies=[Depends(Auth("admin"))])
+async def rebuild_outcomes(request: Request, days: int = 30):
+    """Recompute task rewards from usage history (admin only).
+
+    ``days=0`` rebuilds all history.  The upsert never downgrades a stored
+    reward version, so a rebuild over pruned data cannot erase a usable reward.
+    """
+    from .jobs import run_outcomes
+
+    store = _store(request)
+    return await _run(run_outcomes, store, _int(days, 30, 0, 3650))
+
+
 @router.get("/rejected", dependencies=[Depends(Auth("read"))])
 async def rejected(request: Request, limit: int = 100):
     return {"rejected": await _run(_store(request).rejected, _int(limit, 100, 1, 1000))}

@@ -16,14 +16,22 @@ import json
 import math
 import pathlib
 import tempfile
+import time
 from typing import Any
 
 import httpx
 
+from admission import load_probes, probe_config, probe_is_fresh, probe_quarantined
 from catalog import Catalog, Model
 
 DEFAULT_EXCLUDES = ["embed", "whisper", "tts", "moderation", "rerank",
-                    "dall-e", "stable-diffusion", "flux", "audio"]
+                    "dall-e", "stable-diffusion", "flux", "audio",
+                    # embedding families whose ids do not contain "embed"
+                    "-e5-", "embedding", "bge-"]
+# `mode`/`type` values that describe a conversational endpoint. Anything else
+# (audio_transcription, embeddings, rerank, ...) is not routable as a chat model.
+CHAT_MODES = frozenset({"chat", "completion", "vision"})
+DEFAULT_MAX_OUTPUT_CAP = 262144
 
 
 def _dig(obj, *path):
@@ -45,11 +53,45 @@ def _number(value) -> float | None:
     return number if math.isfinite(number) and number >= 0 else None
 
 
-def _metadata(item: dict, dconf: dict) -> dict:
+def _first_limit(*values) -> float | None:
+    """First positive numeric limit; a zero width means "not reported"."""
+    for value in values:
+        number = _number(value)
+        if number is not None and number > 0:
+            return number
+    return None
+
+
+def _chat_like(item: dict) -> bool:
+    """True when the record's `mode`/`type` is absent or chat-like.
+
+    Providers that expose embeddings/transcriptions next to chat models tag
+    them with `mode` (e-Infra) or `type` (other OpenAI-compatible servers).
+    A missing mode is treated as chat for backwards compatibility.
+    """
+    raw = item.get("mode")
+    if raw is None or raw == "":
+        raw = item.get("type")
+    if raw is None or raw == "":
+        return True
+    return str(raw).strip().lower() in CHAT_MODES
+
+
+def _metadata(item: dict, dconf: dict,
+              max_output_cap: int = DEFAULT_MAX_OUTPUT_CAP) -> dict:
     """Extract pricing/limits/capabilities from an OpenAI-style model record.
 
     Providers expose this differently. Missing or invalid prices deliberately
     fall back to the provider's `default_cost_*` safety value, not zero.
+
+    Context prefers `limit.context`, then `max_input_tokens` (e-Infra), then the
+    legacy `context_length` / `context_window` / `max_context_length` keys.
+    Completion limits prefer `limit.output`, then `max_output_tokens`, then
+    `max_completion_tokens`. The reported output is clamped to the context
+    window and to `discovery.max_output_cap`, because some providers (e-Infra)
+    echo their input window back as `max_output_tokens`, which is nonsense as a
+    completion limit. Zero/negative limits count as absent: they fall back to
+    the provider defaults, never to zero unless that default is configured 0.
     """
     cost = item.get("cost") or {}
     cost_in = _number(_dig(cost, "text", "input", "price"))
@@ -70,13 +112,11 @@ def _metadata(item: dict, dconf: dict) -> dict:
         if cost_out is None and completion is not None:
             cost_out = completion * 1_000_000
 
-    context = _number(_dig(item, "limit", "context"))
-    if context is None:
-        context = _number(item.get("context_length") or item.get("context_window")
-                          or item.get("max_context_length"))
-    output = _number(_dig(item, "limit", "output"))
-    if output is None:
-        output = _number(item.get("max_output_tokens") or item.get("max_completion_tokens"))
+    context = _first_limit(_dig(item, "limit", "context"), item.get("max_input_tokens"),
+                           item.get("context_length"), item.get("context_window"),
+                           item.get("max_context_length"))
+    output = _first_limit(_dig(item, "limit", "output"), item.get("max_output_tokens"),
+                          item.get("max_completion_tokens"))
 
     tools = _dig(item, "capabilities", "tools", "supported")
     if not isinstance(tools, bool):
@@ -90,12 +130,22 @@ def _metadata(item: dict, dconf: dict) -> dict:
         image = any(str(m).lower() == "image" or str(m).lower().startswith("image/")
                     for m in modalities)
 
+    context_tokens = int(context) if context is not None else int(dconf.get("default_context", 32768))
+    output_tokens = int(output) if output is not None else int(dconf.get("default_output", 8192))
+    cap = int(max_output_cap) if max_output_cap else DEFAULT_MAX_OUTPUT_CAP
+    if context_tokens > 0:
+        output_tokens = min(output_tokens, context_tokens)
+    output_tokens = min(output_tokens, cap)
+
     return {
         "cost_in": cost_in if cost_in is not None else float(dconf.get("default_cost_in", 999)),
         "cost_out": cost_out if cost_out is not None else float(dconf.get("default_cost_out", 999)),
-        "context": int(context) if context is not None else int(dconf.get("default_context", 32768)),
-        "output": int(output) if output is not None else int(dconf.get("default_output", 8192)),
+        "context": context_tokens,
+        "output": output_tokens,
         "tools": tools if tools is not None else bool(dconf.get("default_tools", True)),
+        # remember whether the provider actually declared tools; the probe may
+        # then revoke an optimistic default without overruling a declaration
+        "tools_declared": tools is not None,
         "image": image if image is not None else bool(dconf.get("default_image", False)),
     }
 
@@ -124,8 +174,9 @@ def sync_discovered(catalog: Catalog, state_dir: pathlib.Path,
                     client: httpx.Client) -> dict:
     """Fetch /models for enabled providers; merge per provider (failures keep old)."""
     pol = (catalog.policy.get("discovery") or {})
-    excludes = [p.lower() for p in pol.get("exclude_patterns", DEFAULT_EXCLUDES)]
+    excludes = [str(p).lower() for p in pol.get("exclude_patterns", DEFAULT_EXCLUDES)]
     seed = float(pol.get("seed_rank", 30))
+    max_output_cap = int(pol.get("max_output_cap", DEFAULT_MAX_OUTPUT_CAP))
     path = state_dir / "discovered.json"
     old: dict[str, Any] = {"models": {}, "providers": {}}
     if path.exists():
@@ -151,23 +202,30 @@ def sync_discovered(catalog: Catalog, state_dir: pathlib.Path,
         discovered = {mid: m for mid, m in discovered.items()
                       if isinstance(m, dict) and m.get("provider") != pid}
         dconf = prov.discovery or {}
+        exclude_ids = {str(x) for x in (dconf.get("exclude_ids") or [])}
         by_id = {item["id"]: item for item in items}
         added = 0
+        excluded = 0
         for mid in sorted(by_id):
+            if mid in exclude_ids or not _chat_like(by_id[mid]):
+                excluded += 1
+                continue
             low = mid.lower()
             if any(x in low for x in excludes):
+                excluded += 1
                 continue
             rid = f"{pid}/{mid}"
             if rid in catalog.models:  # curated entry wins
                 continue
             discovered[rid] = {
                 "id": rid, "provider": pid, "upstream": mid,
-                **_metadata(by_id[mid], dconf),
+                **_metadata(by_id[mid], dconf, max_output_cap),
                 "seed_rank": seed,
                 "source": "discovered",
             }
             added += 1
         providers_out[pid] = {"ok": True, "listed": len(by_id), "used": added,
+                              "excluded": excluded,
                               "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
 
     out = {"version": 1,
@@ -181,13 +239,20 @@ def sync_discovered(catalog: Catalog, state_dir: pathlib.Path,
 
 
 def load_discovered(state_dir: pathlib.Path,
-                    catalog: Catalog | None = None) -> dict[str, Model]:
+                    catalog: Catalog | None = None,
+                    *, now: float | None = None) -> dict[str, Model]:
     """Load discovered models.
 
     When `catalog` is provided, drop entries that cannot be routed anyway:
     disabled providers, and duplicates of a curated model (same provider +
     upstream, e.g. curated `e-infra/kimi` vs discovered `e_infra/kimi`). Without
     this, duplicate entries can burn every failover attempt on one provider.
+
+    Fresh admission-probe results are applied too (`admission.py`): a model
+    whose chat probe failed is quarantined, and a model that failed the tools
+    probe loses tool capability unless the provider declared tools. Stale probe
+    results are ignored so a model can recover after the TTL. A failed JSON
+    probe never removes a model.
     """
     path = state_dir / "discovered.json"
     if not path.exists():
@@ -199,7 +264,11 @@ def load_discovered(state_dir: pathlib.Path,
     models = {mid: Model(cfg) for mid, cfg in (data.get("models") or {}).items()}
     if catalog is None:
         return models
+    probe_settings = probe_config(catalog)
+    probe_entries = load_probes(state_dir).get("models") or {}
+    current = time.time() if now is None else float(now)
     curated = {(m.provider, m.upstream) for m in catalog.models.values()}
+    raw_models = data.get("models") or {}
     out: dict[str, Model] = {}
     for mid, m in models.items():
         prov = catalog.providers.get(m.provider)
@@ -207,5 +276,16 @@ def load_discovered(state_dir: pathlib.Path,
             continue
         if (m.provider, m.upstream) in curated:
             continue
+        entry = probe_entries.get(mid)
+        if probe_quarantined(entry, current):
+            continue
+        if isinstance(entry, dict) and probe_is_fresh(
+                entry, probe_settings["ttl_hours"], current):
+            if entry.get("ok") is False:
+                continue
+            checks = entry.get("checks") or {}
+            declared = bool((raw_models.get(mid) or {}).get("tools_declared"))
+            if checks.get("tool_call") is False and not declared:
+                m.tools = False
         out[mid] = m
     return out

@@ -103,6 +103,12 @@ async def scheduler_loop(store: Any, config_dir: str | pathlib.Path,
 
 
 def start_scheduler(app: Any) -> asyncio.Task | None:
+    """Start the model/cost/benchmark refresh loop, or ``None`` when disabled.
+
+    Learning (ingest/outcomes/prune/bandit) is deliberately *not* started here:
+    it is owned by :func:`worktracker.jobs.start_scheduler`, so toggling
+    ``TRACKER_REFRESH_ENABLED`` never stops the learning loop.
+    """
     import os
 
     if (os.environ.get("TRACKER_REFRESH_ENABLED", "1").strip().lower()

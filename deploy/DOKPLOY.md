@@ -80,6 +80,16 @@ do not expose them to an untrusted network without a key.
 - `ROUTER_HOST`: bind address; Docker defaults to `0.0.0.0`.
 - `PORT`: HTTP port, default `4141`.
 - `ROUTER_TITLES_CMD`: leave empty in containers without the OpenCode CLI.
+- `TRACKER_LEARNING_ENABLED`: default `1`; enables the in-process learning loop
+  (ingest, rewards, shadow bandit, prune) when a tracker database is present.
+- `TRACKER_LEARNING_INITIAL_DELAY`: seconds before the first learning tick
+  (default `10`).
+- `TRACKER_DECISIONS_INTERVAL_SECONDS`, `TRACKER_OUTCOMES_INTERVAL_SECONDS`,
+  `TRACKER_BANDIT_INTERVAL_SECONDS`, `TRACKER_PRUNE_INTERVAL_SECONDS`: learning
+  job intervals (defaults `60`, `300`, `300`, `86400`).
+
+Learning requires the tracker database (`TRACKER_DATABASE_URL`/`DATABASE_URL`);
+with none, or in `APP_MODE=router`, the loop never starts.
 
 If no database URL is set, routing and today's JSON aggregates still work, but
 history endpoints return `503` and the live page clearly reports that durable
@@ -146,6 +156,36 @@ usage event to `<TRACKER_REMOTE_URL>/worktracker/api/usage` and evaluates budget
 via `<TRACKER_REMOTE_URL>/worktracker/api/budget/check`. If the tracker is
 unreachable the budget check **fails open** by default; set
 `TRACKER_BUDGET_FAIL_CLOSED=true` to block requests instead.
+
+**Share the state volume in split mode.** The router writes
+`$ROUTER_STATE_DIR/decisions.jsonl` (and `probes.json`) locally, and the tracker's
+learning loop ingests that file from its own `ROUTER_STATE_DIR`. If the two
+containers do not mount the same volume, `router_decisions` stays empty: shadow
+bandit state, the OPE report and any promotion decision are silently inert even
+though both apps look healthy. Mount one volume at `/data` in both applications:
+
+```yaml
+services:
+  router:
+    environment:
+      APP_MODE: router
+      ROUTER_STATE_DIR: /data   # default; keep it explicit
+    volumes:
+      - router-state:/data
+  worktracker:
+    environment:
+      APP_MODE: tracker
+      ROUTER_STATE_DIR: /data   # same volume -> ingest sees decisions.jsonl
+    volumes:
+      - router-state:/data
+
+volumes:
+  router-state:
+```
+
+If the volume cannot be shared, forward decisions to the tracker instead; without
+one of the two, the learning loop logs a single warning naming the missing path
+and keeps serving unchanged.
 
 ## 6. Schema migrations and backfill
 

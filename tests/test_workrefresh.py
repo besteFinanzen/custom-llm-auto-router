@@ -258,6 +258,29 @@ def test_start_scheduler_toggle_and_invalid_interval(tmp_path, monkeypatch) -> N
     monkeypatch.setattr(asyncio, "create_task", fake_create_task)
     assert refresh_scheduler.start_scheduler(App()) is not None
     assert seen["locals"]["initial_delay"] == 999.0
+    # Learning is owned by worktracker.jobs, not by the refresh toggle: `all`
+    # mode starts the learning loop even when refresh is switched off.
+    import gateway
+
+    started: list[str] = []
+
+    def capture(coro):
+        frame = coro.cr_frame.f_locals
+        started.append("learning" if "decision_interval_s" in frame else "refresh")
+        coro.close()
+        return object()
+
+    monkeypatch.setattr(asyncio, "create_task", capture)
+    monkeypatch.setenv("TRACKER_REFRESH_ENABLED", "0")
+    monkeypatch.setenv("TRACKER_LEARNING_ENABLED", "1")
+    tasks = gateway.start_background_tasks(App())
+    assert len(tasks) == 1  # learning only; refresh stayed off
+    assert started == ["learning"]
+
+    started.clear()
+    monkeypatch.setenv("TRACKER_LEARNING_ENABLED", "0")
+    assert gateway.start_background_tasks(App()) == []
+    assert started == []  # neither loop starts when learning is off
 
 
 def test_start_scheduler_parses_custom_interval(monkeypatch, tmp_path) -> None:
