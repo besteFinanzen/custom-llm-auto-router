@@ -972,3 +972,121 @@ def test_jobs_and_refresh_endpoints_still_work(api):
                              headers=headers)).status_code == 200
     assert run(client.get("/worktracker/api/refresh", headers=headers)).status_code == 200
     assert run(client.get("/worktracker/api/rejected", headers=headers)).status_code == 200
+
+
+def test_merge_multiple_projects_moves_all_references(store):
+    source_a = "path:/repo/merge-a"
+    source_b = "path:/repo/merge-b"
+    target = "path:/repo/merge-target"
+    for key, name in ((source_a, "Merge A"), (source_b, "Merge B"), (target, "Merge Target")):
+        store.resolve_project(key, root=f"/repo/{key.rsplit('/', 1)[-1]}", display_name=name)
+
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    for key, cost in ((source_a, 1), (source_b, 2), (target, 3)):
+        store.record_usage_event(_usage(str(uuid.uuid4()), project_id=key,
+                                        project_root=None, cost=cost, ts=now))
+    store.upsert_budget({"project_key": source_a, "metric": "cost",
+                         "period": "monthly", "limit": 10})
+    store.upsert_budget({"project_key": source_b, "metric": "tokens",
+                         "period": "weekly", "limit": 1000})
+    store.upsert_budget({"project_key": target, "metric": "requests",
+                         "period": "total", "limit": 50})
+
+    feature_a = store.create_feature(source_a, "Shared")
+    feature_b = store.create_feature(source_b, "Shared")
+    feature_c = store.create_feature(target, "Shared")
+    store.link_feature(feature_a["id"], "branch", "a-branch")
+    store.link_feature(feature_b["id"], "branch", "b-branch")
+    store.link_feature(feature_c["id"], "branch", "c-branch")
+
+    store.record_commit({"project": source_a, "sha": "same-sha", "committed_at": now,
+                         "subject": "A commit", "files": [{"path": "a.py"}]})
+    store.record_commit({"project": source_b, "sha": "b-sha", "committed_at": now,
+                         "subject": "B commit", "files": [{"path": "b.py"}]})
+    store.record_commit({"project": target, "sha": "same-sha", "committed_at": now,
+                         "subject": "Target commit", "files": [{"path": "c.py"}]})
+
+    store.record_heartbeat({"time": now, "project": source_a, "project_key": source_a,
+                            "entity": "/repo/merge-a/a.py", "duration_s": 60})
+    store.record_heartbeat({"time": now, "project": source_b, "project_key": source_b,
+                            "entity": "/repo/merge-b/b.py", "duration_s": 60})
+    store.record_rejected({"project_key": source_a, "path": "/repo/merge-a/a.py",
+                           "missing": ["project"], "session": "rejected-a"})
+    store.upsert_presence({"session": "presence-a", "project_key": source_a})
+    store.upsert_presence({"session": "presence-b", "project_key": source_b})
+    share_a = store.create_share_link(source_a, "A share")
+    share_b = store.create_share_link(source_b, "B share")
+
+    result = store.merge_projects([source_a, source_b], target)
+    assert result["ok"] is True
+    assert result["target"] == target
+    assert result["sources"] == [source_a, source_b]
+    assert result["moved"] > 0
+
+    projects = {row["key"]: row for row in store.list_projects(0)}
+    assert set(projects) == {target}
+    assert projects[target]["requests"] == 3
+    assert projects[target]["cost"] == pytest.approx(6)
+    assert projects[target]["active_s"] == 120
+    assert store.lookup_project(source_a)["key"] == target
+    assert store.lookup_project(source_b)["key"] == target
+    assert store.lookup_project("/repo/merge-a")["key"] == target
+    assert store.lookup_project("/repo/merge-b")["key"] == target
+    aliases = {row["value"] for row in store.project_aliases(target) if row["kind"] == "merged"}
+    assert aliases == {source_a, source_b}
+    detail = store.project_detail(source_a, 0)
+    assert detail["project"]["key"] == target
+    assert detail["totals"]["requests"] == 3
+    assert detail["totals"]["cost"] == pytest.approx(6)
+
+    features = store.list_features(target)
+    assert len(features) == 1 and features[0]["slug"] == "shared"
+    assert {link["value"] for link in features[0]["links"]} == {
+        "a-branch", "b-branch", "c-branch"}
+    assert len(store.list_budgets(target)) == 3
+
+    commits = {row["sha"] for row in store.commits(target, 0, 100)}
+    assert commits == {"same-sha", "b-sha"}
+    files = {row["path"] for row in store.project_files(target, 0, 100)}
+    assert files == {"a.py", "b.py", "c.py"}
+
+    assert store.resolve_share_link(share_a["token"])["project_key"] == target
+    assert store.resolve_share_link(share_b["token"])["project_key"] == target
+    assert {row["project_key"] for row in store.rejected()} == {target}
+    presence = {row["session_id"]: row["project_key"] for row in store.presence()}
+    assert presence["presence-a"] == target and presence["presence-b"] == target
+
+
+def test_merge_project_api_validates_and_accepts_sources(api):
+    store, client, _app = api
+    headers = {"authorization": "Bearer admin"}
+    a, b, c, d = ("path:/repo/api-a", "path:/repo/api-b", "path:/repo/api-c",
+                  "path:/repo/api-d")
+    for key in (a, b, c, d):
+        store.resolve_project(key)
+
+    empty = run(client.post("/worktracker/api/projects/merge", headers=headers,
+                            json={"sources": [], "target": c}))
+    assert empty.status_code == 400
+    shorthand = run(client.post("/worktracker/api/projects/merge", headers=headers,
+                                json={"sources": d, "target": c}))
+    assert shorthand.status_code == 200  # a single string is a convenient shorthand
+    missing_target = run(client.post("/worktracker/api/projects/merge", headers=headers,
+                                     json={"sources": [a]}))
+    assert missing_target.status_code == 400
+    unknown = run(client.post("/worktracker/api/projects/merge", headers=headers,
+                              json={"sources": ["path:/repo/nope"], "target": c}))
+    assert unknown.status_code == 404
+    too_many = run(client.post("/worktracker/api/projects/merge", headers=headers,
+                               json={"sources": [f"p{i}" for i in range(101)], "target": c}))
+    assert too_many.status_code == 400
+
+    merged = run(client.post("/worktracker/api/projects/merge", headers=headers,
+                             json={"sources": [b], "target": c}))
+    assert merged.status_code == 200 and merged.json()["target"] == c
+    assert store.lookup_project(b)["key"] == c
+
+    legacy = run(client.post("/worktracker/api/projects/merge", headers=headers,
+                             json={"source": a, "target": c}))
+    assert legacy.status_code == 200
+    assert store.lookup_project(a)["key"] == c

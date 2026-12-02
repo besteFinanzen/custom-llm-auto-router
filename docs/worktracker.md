@@ -123,6 +123,22 @@ Uncommitted work is shown as *uncommitted spend* and can be recomputed:
 Project and commit routes are query-addressed (`?key=…`) so project keys with
 slashes (e.g. `path:/repo/demo`) never break routing.
 
+## Merging projects
+
+WakaTime imports and attribution can create several project keys for the same
+work — for example one per repository subdirectory or editor machine. Projects →
+**Merge projects** folds any number of source projects into a target in one
+irreversible transaction (`POST /worktracker/api/projects/merge` with
+`{"sources": ["…"], "target": "…"}`; the legacy single `source` field still
+works).
+
+The merge moves usage, heartbeats, snapshots, tool events, commits, budgets,
+features, share links, presence and rejected requests. Duplicate commit SHAs
+keep the target commit and combine its files and attribution links; features
+with the same slug are combined and their links and budgets follow. Source keys,
+roots and remotes become aliases of the target, so late requests cannot recreate
+the old projects. Use a database backup before a large cleanup.
+
 ## Spend health and alerts
 
 `worktracker/attention.py` is the single evaluator behind Home and email alerts,

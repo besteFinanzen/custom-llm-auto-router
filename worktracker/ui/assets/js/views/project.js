@@ -426,7 +426,7 @@ function renameDialog(project, reload) {
 }
 
 export async function render(host, ctx) {
-  const key = ctx.params.key;
+  let key = ctx.params.key;
   if (!key) {
     host.innerHTML = errorBox({ message: "A project key is required: /p?key=…" });
     return;
@@ -441,6 +441,12 @@ export async function render(host, ctx) {
       + errorBox(error, `<a class="btn" href="/projects" data-link>Back to projects</a>`);
     return;
   }
+  // Old keys and roots are aliases after a merge; use the canonical key for
+  // child requests, links and actions so an old bookmark still works fully.
+  key = project.project.key;
+  document.title = `${project.project.display_name || key} · NikTrack`;
+  const crumb = document.querySelector("#crumbs strong");
+  if (crumb) crumb.textContent = shortKey(key);
   const [featuresData, suggestionsData, check, sessionsData] = await Promise.all([
     api.get(`/features?project_key=${encodeURIComponent(key)}&days=${days}`).catch(() => ({ features: [] })),
     api.get(`/features/suggest?project_key=${encodeURIComponent(key)}`).catch(() => ({ suggestions: [] })),

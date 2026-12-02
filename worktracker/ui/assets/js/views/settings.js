@@ -332,7 +332,7 @@ async function renderBackup(host) {
   <div style="margin-top:16px">${card({ title: "What gets restored", body: `
     <div class="grid g3" style="gap:12px">
       ${miniCard("Coding time", "Heartbeats drive human time, project activity, heatmaps and the calendar.")}
-      ${miniCard("Projects", "Unknown project names are created automatically; existing keys and aliases are reused.")}
+      ${miniCard("Projects", "Unknown project names are created automatically; existing keys and aliases are reused. Merge duplicates under Projects → Merge projects.")}
       ${miniCard("Not model spend", "WakaTime backups contain editor activity, not LLM requests. Router usage stays untouched.")}
     </div>` })}</div>`;
 

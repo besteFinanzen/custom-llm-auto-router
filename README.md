@@ -206,7 +206,10 @@ end, and outlier requests above the 7-day p99 and/or a hard cost cap. Alerts are
 deduped per budget period; SMTP is configured under **Settings → Alerts** (or
 `TRACKER_SMTP_*`). Features are explicit per-project entities with branch,
 commit and session links; branches named `feature/…`, `feat/…`, `fix/…` and
-similar are suggested automatically, and budgets can target a feature.
+similar are suggested automatically, and budgets can target a feature. If an
+import or attribution creates several keys for the same work, **Projects → Merge
+projects** folds any number of them into one; old keys, roots and remotes keep
+resolving to the target, so late requests cannot recreate them.
 
 Existing editor history can be moved with **Settings → Backup**: download a
 WakaTime-style JSON or CSV heartbeat backup, or upload one. Imports accept a

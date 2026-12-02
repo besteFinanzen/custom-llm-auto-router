@@ -379,6 +379,17 @@ table.tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size
 .list-item .li-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
 .list-item .li-title { font-weight: 550; font-size: 12.5px; display: flex; align-items: center; gap: 7px; }
 .list-item .li-sub { color: var(--faint); font-size: 11.5px; }
+.merge-list { display: flex; flex-direction: column; gap: 7px; max-height: 250px; overflow: auto; }
+.merge-option {
+  display: flex; gap: 10px; align-items: center; padding: 9px 11px;
+  border: 1px solid var(--line); border-radius: 8px; cursor: pointer;
+}
+.merge-option:hover { background: var(--hover); }
+.merge-option input { margin: 0; }
+.merge-option .merge-name { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.merge-option .merge-name strong { font-size: 12.5px; font-weight: 550; }
+.merge-option .merge-name span { color: var(--faint); font-size: 11px; }
+.merge-option .merge-meta { margin-left: auto; text-align: right; white-space: nowrap; }
 .kv { display: grid; grid-template-columns: minmax(90px, .8fr) 1.2fr; gap: 7px 14px; font-size: 12px; }
 .kv dt { color: var(--faint); }
 .kv dd { margin: 0; overflow-wrap: anywhere; }

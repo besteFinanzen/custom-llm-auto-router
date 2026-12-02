@@ -84,6 +84,8 @@ test("money, percent and duration formatting stay compact", async () => {
   assert.equal(lib.integer(12345), "12,345");
   assert.equal(lib.dur(3660), "1h 1m");
   assert.equal(lib.dur(90), "1m");
+  assert.equal(lib.dur(90000), "25h");
+  assert.equal(lib.dur(93600), "26h");
   assert.equal(lib.ratio(25, 100), 25);
 });
 

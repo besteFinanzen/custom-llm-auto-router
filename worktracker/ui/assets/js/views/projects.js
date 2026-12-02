@@ -1,11 +1,11 @@
 import { api } from "../api.js";
 import {
   card, pageHead, stat, pill, dot, ring, table, bindTable, empty, modal, toast,
-  errorBox, bar, field,
+  errorBox, bar, field, select,
 } from "../ui.js";
 import {
   usd, compact, dur, ago, pct, integer, budgetTone, projectPath, shortKey,
-  rangeDays, spendPath, dateShort,
+  rangeDays, spendPath, dateShort, esc, attr,
 } from "../lib.js";
 import { navigate } from "../router.js";
 
@@ -38,6 +38,69 @@ function newProjectDialog(reload) {
     ],
   });
   return dialog;
+}
+
+function mergeProjectsDialog(projects, reload) {
+  const options = projects.map((project) => ({
+    value: project.key,
+    label: `${project.display_name || project.key} · ${usd(project.cost)}`,
+  }));
+  const dialog = modal({
+    title: "Merge projects",
+    subtitle: "Fold several projects into one and keep their requests, commits, budgets and features.",
+    body: `<div class="stack" style="gap:14px">
+      ${field("Keep this project", select("merge-target", options, projects[0].key),
+        "Everything selected below is moved into this project.")}
+      <div class="field">
+        <label>Projects to merge</label>
+        <div id="merge-list" class="merge-list"></div>
+        <span class="hint">Source projects are deleted. Their keys, roots and remotes keep resolving here, so late requests cannot recreate them. This cannot be undone.</span>
+      </div>
+    </div>`,
+    actions: [
+      { label: "Cancel" },
+      { label: "Merge projects", class: "danger", onClick: async (dialogRoot) => {
+        const target = dialogRoot.querySelector('[name="merge-target"]').value;
+        const sources = [...dialogRoot.querySelectorAll('[name="merge-source"]:checked')]
+          .map((input) => input.value);
+        if (!sources.length) {
+          toast("Select at least one project to merge", "err");
+          return false;
+        }
+        try {
+          const result = await api.post("/projects/merge", { sources, target });
+          const count = result.sources?.length || sources.length;
+          toast(`Merged ${count} project${count === 1 ? "" : "s"}`, "good");
+          reload();
+        } catch (error) {
+          toast(error.message, "err");
+          return false;
+        }
+      } },
+    ],
+  });
+  const target = dialog.root.querySelector('[name="merge-target"]');
+  const list = dialog.root.querySelector("#merge-list");
+  const paint = () => {
+    const keep = target.value;
+    const checked = new Set([...dialog.root.querySelectorAll('[name="merge-source"]:checked')]
+      .map((input) => input.value));
+    list.innerHTML = projects.filter((project) => project.key !== keep).map((project) => `
+      <label class="merge-option">
+        <input type="checkbox" name="merge-source" value="${attr(project.key)}"
+          ${checked.has(project.key) ? "checked" : ""}>
+        <span class="merge-name">
+          <strong>${esc(project.display_name || project.key)}</strong>
+          <span class="mono">${esc(shortKey(project.key))}</span>
+        </span>
+        <span class="merge-meta">
+          <span class="num">${usd(project.cost)}</span>
+          <div class="sub">${integer(project.commits)} commits</div>
+        </span>
+      </label>`).join("");
+  };
+  target.addEventListener("change", paint);
+  paint();
 }
 
 export async function render(host, ctx) {
@@ -111,6 +174,7 @@ export async function render(host, ctx) {
     actions: `<div class="row">
       <input id="project-filter" placeholder="Filter projects" value="${(ctx.params.q || "").replace(/"/g, "&quot;")}" style="width:190px">
       <a class="btn sm" href="/spend?range=${range}" data-link>Spend</a>
+      ${list.length > 1 ? `<button class="btn sm" id="merge-projects">Merge projects</button>` : ""}
       <button class="btn sm primary" id="new-project">New project</button></div>`,
   }) + `
   <div class="stat-grid">
@@ -125,6 +189,7 @@ export async function render(host, ctx) {
 
   bindTable(host, built);
   host.querySelector("#new-project").addEventListener("click", () => newProjectDialog(() => ctx.reload()));
+  host.querySelector("#merge-projects")?.addEventListener("click", () => mergeProjectsDialog(list, () => ctx.reload()));
   const input = host.querySelector("#project-filter");
   let debounce = null;
   input.addEventListener("input", () => {

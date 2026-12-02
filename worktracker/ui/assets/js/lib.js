@@ -102,9 +102,7 @@ export function dur(seconds) {
   if (minutes < 60) return `${minutes}m`;
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
-  if (hours < 24) return rest ? `${hours}h ${rest}m` : `${hours}h`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ${hours % 24}h`;
+  return rest ? `${hours}h ${rest}m` : `${hours}h`;
 }
 
 export function dateTime(value) {

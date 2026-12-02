@@ -697,31 +697,150 @@ class TrackerStore:
             raise KeyError(key)
         return row
 
-    def merge_projects(self, source: str, target: str) -> dict:
-        if source == target:
-            return {"ok": True, "source": source, "target": target, "moved": 0}
-        self.resolve_project(source)
-        self.resolve_project(target)
+    def merge_projects(self, sources: str | Iterable[str], target: str) -> dict:
+        """Fold one or more projects into ``target`` and keep their aliases.
+
+        Usage, heartbeats, commits, budgets, features, share links and audit
+        rows move to the target. Source projects are deleted, but their project
+        keys, roots and remotes keep resolving to the target so late requests
+        cannot recreate them.
+        """
+        requested = [sources] if isinstance(sources, str) else [
+            str(source) for source in sources]
+        requested = [source.strip() for source in requested if source and source.strip()]
+        target = (target or "").strip()
+        if not target:
+            raise ValueError("target is required")
+        target_row = self.lookup_project(target)
+        if not target_row:
+            raise KeyError(f"unknown project {target}")
+        target = target_row["key"]
+
+        resolved: list[str] = []
+        for source in requested:
+            row = self.lookup_project(source)
+            if not row:
+                raise KeyError(f"unknown project {source}")
+            key = row["key"]
+            if key != target and key not in resolved:
+                resolved.append(key)
+        if not resolved:
+            return {"ok": True, "source": requested[0] if requested else "",
+                    "sources": [], "target": target, "moved": 0}
+
         moved = 0
         with self._lock, self._conn.transaction():
-            for table, column in (
-                ("usage_events", "project_id"),
-                ("tracker_heartbeats", "project_key"),
-                ("tracker_git_snapshots", "project_key"),
-                ("tracker_tool_events", "project_key"),
-                ("tracker_commits", "project_key"),
-                ("tracker_budgets", "project_key"),
-                ("tracker_presence", "project_key"),
-            ):
-                cur = self._conn.execute(
-                    f"UPDATE {table} SET {column} = %s WHERE {column} = %s", (target, source))
-                moved += cur.rowcount
+            for source in resolved:
+                moved += self._merge_project_into(source, target)
+        return {"ok": True, "source": resolved[0], "sources": resolved,
+                "target": target, "moved": moved}
+
+    def _merge_project_into(self, source: str, target: str) -> int:
+        """Merge one canonical project key into another inside a transaction."""
+        source_row = self._fetchone("SELECT * FROM tracker_projects WHERE key = %s", (source,))
+        if not source_row:
+            raise KeyError(f"unknown project {source}")
+        moved = 0
+
+        # Preserve key/root/remote lookups before the source row is deleted.
+        self._conn.execute(
+            """INSERT INTO tracker_project_aliases (project_key, kind, value)
+               SELECT %s, kind, value FROM tracker_project_aliases
+               WHERE project_key = %s
+               ON CONFLICT (kind, value) DO UPDATE
+                 SET project_key = EXCLUDED.project_key""",
+            (target, source))
+
+        # Features collide on (project_key, slug); merge their links instead of
+        # failing the whole project merge.
+        for feature in self._fetchall(
+                "SELECT id, slug FROM tracker_features WHERE project_key = %s", (source,)):
+            existing = self._fetchone(
+                "SELECT id FROM tracker_features WHERE project_key = %s AND slug = %s",
+                (target, feature["slug"]))
+            if existing:
+                self._conn.execute(
+                    """INSERT INTO tracker_feature_links
+                         (id, feature_id, kind, value, source)
+                       SELECT gen_random_uuid(), %s, kind, value, source
+                       FROM tracker_feature_links WHERE feature_id = %s
+                       ON CONFLICT (feature_id, kind, value) DO NOTHING""",
+                    (existing["id"], feature["id"]))
+                self._conn.execute(
+                    "DELETE FROM tracker_feature_links WHERE feature_id = %s",
+                    (feature["id"],))
+                self._conn.execute(
+                    "UPDATE tracker_budgets SET feature_id = %s WHERE feature_id = %s",
+                    (existing["id"], feature["id"]))
+                self._conn.execute(
+                    "DELETE FROM tracker_features WHERE id = %s", (feature["id"],))
+            else:
+                self._conn.execute(
+                    "UPDATE tracker_features SET project_key = %s WHERE id = %s",
+                    (target, feature["id"]))
+            moved += 1
+
+        # Commits conflict on (project_key, sha). Keep the target commit and
+        # move attribution links and file rows onto it before deleting the
+        # duplicate.
+        for commit in self._fetchall(
+                """SELECT s.id AS source_id, t.id AS target_id
+                   FROM tracker_commits s
+                   JOIN tracker_commits t ON t.sha = s.sha AND t.project_key = %s
+                   WHERE s.project_key = %s""", (target, source)):
             self._conn.execute(
-                """INSERT INTO tracker_project_aliases (project_key, kind, value)
-                   VALUES (%s, 'merged', %s) ON CONFLICT (kind, value) DO NOTHING""",
+                """INSERT INTO tracker_commit_usage
+                     (commit_id, usage_event_id, kind, attribution, weight,
+                      confidence, evidence)
+                   SELECT %s, usage_event_id, kind, attribution, weight,
+                          confidence, evidence
+                   FROM tracker_commit_usage WHERE commit_id = %s
+                   ON CONFLICT (commit_id, usage_event_id) DO NOTHING""",
+                (commit["target_id"], commit["source_id"]))
+            self._conn.execute(
+                """INSERT INTO tracker_commit_files
+                     (commit_id, path, status, additions, deletions, is_binary)
+                   SELECT %s, f.path, f.status, f.additions, f.deletions, f.is_binary
+                   FROM tracker_commit_files f
+                   WHERE f.commit_id = %s
+                     AND NOT EXISTS (SELECT 1 FROM tracker_commit_files x
+                                     WHERE x.commit_id = %s AND x.path = f.path)""",
+                (commit["target_id"], commit["source_id"], commit["target_id"]))
+            self._conn.execute(
+                "DELETE FROM tracker_commits WHERE id = %s", (commit["source_id"],))
+            moved += 1
+
+        for table, column in (
+            ("usage_events", "project_id"),
+            ("tracker_heartbeats", "project_key"),
+            ("tracker_git_snapshots", "project_key"),
+            ("tracker_tool_events", "project_key"),
+            ("tracker_commits", "project_key"),
+            ("tracker_budgets", "project_key"),
+            ("tracker_presence", "project_key"),
+            ("tracker_share_links", "project_key"),
+            ("tracker_rejected_requests", "project_key"),
+        ):
+            cur = self._conn.execute(
+                f"UPDATE {table} SET {column} = %s WHERE {column} = %s",
                 (target, source))
-            self._conn.execute("DELETE FROM tracker_projects WHERE key = %s", (source,))
-        return {"ok": True, "source": source, "target": target, "moved": moved}
+            moved += cur.rowcount
+
+        self._conn.execute(
+            """INSERT INTO tracker_project_aliases (project_key, kind, value)
+               VALUES (%s, 'merged', %s) ON CONFLICT (kind, value) DO NOTHING""",
+            (target, source))
+        self._conn.execute(
+            """UPDATE tracker_projects
+               SET root_path = COALESCE(root_path, %s),
+                   repo_remote = COALESCE(repo_remote, %s),
+                   color = COALESCE(color, %s),
+                   updated_at = now()
+               WHERE key = %s""",
+            (source_row.get("root_path"), source_row.get("repo_remote"),
+             source_row.get("color"), target))
+        self._conn.execute("DELETE FROM tracker_projects WHERE key = %s", (source,))
+        return moved
 
     def project_registry(self) -> list[dict]:
         """Read-only canonical projects plus aliases for dashboard sync.
@@ -1193,7 +1312,8 @@ class TrackerStore:
     def uncommitted(self, project_key: str) -> dict:
         commits = self._fetchall(
             """SELECT branch, max(committed_at) AS last_commit FROM tracker_commits
-               WHERE project_key = %s GROUP BY branch""", (project_key,))
+               WHERE project_key = %s AND branch IS NOT NULL GROUP BY branch""",
+            (project_key,))
         latest = {row["branch"]: row["last_commit"] for row in commits}
         branches = set(latest)
         branches.update(row["branch"] for row in self._fetchall(
@@ -1753,8 +1873,9 @@ class TrackerStore:
         project = self.get_project(key) or self.lookup_project(key)
         if not project:
             return None
-        clause, params = self._scope(days, key)
-        hb_clause, hb_params = self._scope(days, key, project_column="project_key")
+        canonical = project["key"]
+        clause, params = self._scope(days, canonical)
+        hb_clause, hb_params = self._scope(days, canonical, project_column="project_key")
         usage = require(self._fetchone(
             """SELECT COALESCE(sum(tokens_in),0) tokens_in, COALESCE(sum(tokens_out),0) tokens_out,
                       count(*) requests, COALESCE(sum(cost_usd),0) cost
@@ -1793,14 +1914,14 @@ class TrackerStore:
                 "tokens": int(usage["tokens_in"]) + int(usage["tokens_out"]),
                 "cost": float(usage["cost"]),
                 "active_s": float(hb["active_s"]),
-                "commits": len(self.commits(key, days, 1000)),
+                "commits": len(self.commits(canonical, days, 1000)),
             },
             "branches": branches, "models": models, "devices": devices,
             "tools": tools, "sessions": sessions,
-            "commits": self.commits(key, days),
-            "uncommitted": self.uncommitted(key),
-            "budgets": self.list_budgets(key),
-            "heatmap": self.heatmap(days, key),
+            "commits": self.commits(canonical, days),
+            "uncommitted": self.uncommitted(canonical),
+            "budgets": self.list_budgets(canonical),
+            "heatmap": self.heatmap(days, canonical),
         }
 
     def time_breakdown(self, days: int = 30, project_key: str | None = None) -> dict:

@@ -612,11 +612,26 @@ async def _projects_create(request: Request):
 
 async def _projects_merge(request: Request):
     body = await _json(request)
-    source, target = body.get("source"), body.get("target")
-    if not source or not target:
-        raise HTTPException(400, "source and target are required")
+    if not isinstance(body, Mapping):
+        raise HTTPException(400, "body must be an object")
+    raw_sources = body.get("sources")
+    if raw_sources is None and body.get("source") is not None:
+        raw_sources = [body.get("source")]
+    if isinstance(raw_sources, str):
+        raw_sources = [raw_sources]
+    if not isinstance(raw_sources, list) or not all(
+            isinstance(source, str) for source in raw_sources):
+        raise HTTPException(400, "sources must be a list of project keys")
+    sources = [source.strip() for source in raw_sources if source.strip()]
+    if not sources:
+        raise HTTPException(400, "at least one source project is required")
+    if len(sources) > 100:
+        raise HTTPException(400, "at most 100 projects can be merged at once")
+    target = str(body.get("target") or "").strip()
+    if not target:
+        raise HTTPException(400, "target is required")
     try:
-        return await _run(_store(request).merge_projects, source, target)
+        return await _run(_store(request).merge_projects, sources, target)
     except Exception as exc:
         raise _bad(exc) from exc
 
