@@ -1090,3 +1090,61 @@ def test_merge_project_api_validates_and_accepts_sources(api):
                              json={"source": a, "target": c}))
     assert legacy.status_code == 200
     assert store.lookup_project(a)["key"] == c
+
+
+def test_recompute_heartbeat_durations_uses_gaps(store):
+    project = "path:/repo/recompute"
+    store.resolve_project(project)
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    for offset, name in ((1000, "a.py"), (100, "b.py"), (0, "c.py")):
+        store.record_heartbeat({
+            "time": (now + dt.timedelta(seconds=offset)).isoformat(),
+            "project": project, "entity": f"/repo/recompute/{name}",
+            "duration_s": 1,
+        })
+    result = store.recompute_heartbeat_durations(project)
+    assert result["heartbeats"] == 3
+    assert result["projects"] == 1
+    assert result["active_s"] == 340
+    durations = sorted(row["duration_s"] for row in store.heartbeats(0, project, 10))
+    assert durations == [100, 120, 120]
+    # Running it again is a no-op and keeps the same totals.
+    again = store.recompute_heartbeat_durations(project)
+    assert again["updated"] == 0
+    assert again["active_s"] == 340
+
+
+def test_list_projects_reports_range_and_all_time_active(store):
+    project = "path:/repo/range-active"
+    store.resolve_project(project)
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    store.record_heartbeat({"time": now.isoformat(), "project": project,
+                            "entity": "/repo/range-active/today.py", "duration_s": 30})
+    store.record_heartbeat({"time": (now - dt.timedelta(days=90)).isoformat(),
+                            "project": project, "entity": "/repo/range-active/old.py",
+                            "duration_s": 45})
+    recent = next(item for item in store.list_projects(1) if item["key"] == project)
+    assert recent["active_s"] == 30
+    assert recent["active_s_total"] == 75
+    detail = store.project_detail(project, 1)
+    assert detail["totals"]["active_s"] == 30
+    assert detail["totals"]["active_s_total"] == 75
+
+
+def test_recompute_endpoint_is_admin_only(api):
+    store, client, _app = api
+    headers = {"authorization": "Bearer admin"}
+    project = "path:/repo/api-recompute"
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    for offset in (0, 60, 180):
+        store.record_heartbeat({"time": (now + dt.timedelta(seconds=offset)).isoformat(),
+                                "project": project, "entity": f"/repo/api-recompute/{offset}.py",
+                                "duration_s": 1})
+    denied = run(client.post("/worktracker/api/settings/backups/wakatime/recompute",
+                             headers={"authorization": "Bearer read"}))
+    assert denied.status_code == 403
+    result = run(client.post("/worktracker/api/settings/backups/wakatime/recompute",
+                             params={"project_key": project}, headers=headers))
+    assert result.status_code == 200
+    payload = result.json()
+    assert payload["heartbeats"] == 3 and payload["active_s"] == 300

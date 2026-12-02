@@ -118,18 +118,37 @@ export async function render(host, ctx) {
   }
   const list = (projects.projects || []).map((project) => {
     const extra = attention.get(project.key) || {};
-    return { ...project, ...extra };
+    // Attention evaluates budgets over its own 30-day window. Only borrow the
+    // budget fields; spend/activity must stay scoped to the selected range.
+    return { ...project,
+      budget_pct: extra.budget_pct ?? null,
+      budget_projected_pct: extra.budget_projected_pct ?? null,
+      budget_status: extra.budget_status ?? null,
+      budget_period: extra.budget_period ?? null,
+      budget_limit: extra.budget_limit ?? null };
   });
   const filter = (ctx.params.q || "").toLowerCase();
   const visible = filter
     ? list.filter((project) => `${project.display_name} ${project.key}`.toLowerCase().includes(filter))
     : list;
   const totalCost = list.reduce((total, project) => total + Number(project.cost || 0), 0);
+  const totalActive = list.reduce((total, project) => total + Number(project.active_s || 0), 0);
+  const totalActiveAll = list.reduce((total, project) =>
+    total + Number(project.active_s_total ?? project.active_s ?? 0), 0);
+  const activeOutsideRange = days > 0 && totalActive === 0 && totalActiveAll > 0;
   const budgeted = list.filter((project) => project.budget_pct != null);
   const over = budgeted.filter((project) => Number(project.budget_pct) >= 100);
 
   const rows = visible.map((project) => {
     const tone = budgetTone(project.budget_pct, 80);
+    const active = Number(project.active_s || 0);
+    const allTime = Number(project.active_s_total || 0);
+    const activeCell = active < 1 && allTime > active
+      ? `<div class="stack" style="gap:1px;align-items:flex-end">
+           <span class="num">${dur(active)}</span>
+           <span class="sub">${dur(allTime)} all time</span>
+         </div>`
+      : `<span class="num">${dur(active)}</span>`;
     return {
       href: projectPath(project.key, { range }),
       cells: [
@@ -148,7 +167,7 @@ export async function render(host, ctx) {
         project.budget_projected_pct == null
           ? "—"
           : `<span class="num">${pct(project.budget_projected_pct)}</span>`,
-        `<span class="num">${dur(project.active_s)}</span>`,
+        activeCell,
         `<span class="num">${integer(project.commits)}</span>`,
         `<span class="num">${integer(featureCounts.get(project.key) || 0)}</span>`,
         `<span class="muted">${project.last_activity ? ago(project.last_activity) : "—"}</span>`,
@@ -177,12 +196,19 @@ export async function render(host, ctx) {
       ${list.length > 1 ? `<button class="btn sm" id="merge-projects">Merge projects</button>` : ""}
       <button class="btn sm primary" id="new-project">New project</button></div>`,
   }) + `
+  ${activeOutsideRange ? `<div class="alert notice" style="margin-bottom:16px;cursor:default">
+    <div class="a-main">
+      <div class="a-title">Imported coding time is outside this range</div>
+      <div class="a-detail">These projects have ${dur(totalActiveAll)} of heartbeat activity all time, but none in the last ${days} day${days === 1 ? "" : "s"}.</div>
+    </div>
+    <a class="btn sm" href="/projects?range=all" data-link>Show all time</a>
+  </div>` : ""}
   <div class="stat-grid">
     ${stat({ label: "Total spend", value: usd(totalCost), sub: `${integer(list.length)} projects` })}
     ${stat({ label: "Budgeted", value: `${budgeted.length}/${list.length}`, sub: "projects with a budget" })}
     ${stat({ label: "Over budget", value: integer(over.length), sub: over.length ? over.map((item) => item.display_name).slice(0, 2).join(", ") : "all clear" })}
     ${stat({ label: "Commits", value: integer(list.reduce((total, project) => total + Number(project.commits || 0), 0)), sub: "in this range" })}
-    ${stat({ label: "Active time", value: dur(list.reduce((total, project) => total + Number(project.active_s || 0), 0)), sub: "human + AI" })}
+    ${stat({ label: "Active time", value: dur(totalActive), sub: activeOutsideRange ? `${dur(totalActiveAll)} all time` : "human + AI" })}
   </div>
   <div style="margin-top:16px">${card({ title: "All projects", meta: filter ? `${visible.length} of ${list.length}` : `${list.length} rows`,
     body: built.html, flush: true })}</div>`;

@@ -5,7 +5,7 @@ import {
 } from "../ui.js";
 import {
   esc, usd, integer, pct, dateTime, dateShort, ago, qs, compact, projectPath,
-  rangeDays, sharePath,
+  rangeDays, sharePath, dur,
 } from "../lib.js";
 import { navigate } from "../router.js";
 
@@ -328,6 +328,12 @@ async function renderBackup(host) {
         <div id="backup-result"></div>
         <span class="hint">Upload a NikTrack export, a WakaTime heartbeat array, a <span class="mono">{"data": […]}</span> response or a CSV with a <span class="mono">time</span> column. Duplicate heartbeats are skipped, so importing the same file twice is safe. Large backups are uploaded in 512 KB slices; maximum 100 MB.</span>
       </div>` })}
+    ${card({ title: "Repair active time", meta: "heartbeat gaps",
+      body: `<div class="stack" style="gap:10px">
+        <p class="muted" style="margin:0;font-size:12px">WakaTime exports contain heartbeat timestamps but no duration. This recalculates coding time from the gap to the next heartbeat in each project, capped at the heartbeat interval. Useful after importing a large history.</p>
+        <div><button class="btn" id="backup-recompute">Recompute active time</button></div>
+        <span class="hint">Idempotent. It changes heartbeat durations only; LLM spend, projects and commits stay untouched.</span>
+      </div>` })}
   </div>
   <div style="margin-top:16px">${card({ title: "What gets restored", body: `
     <div class="grid g3" style="gap:12px">
@@ -428,6 +434,34 @@ async function renderBackup(host) {
   };
   host.querySelector("#backup-preview").addEventListener("click", () => runImport(true));
   host.querySelector("#backup-import").addEventListener("click", () => runImport(false));
+  host.querySelector("#backup-recompute").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    const confirmed = await confirmDialog({
+      title: "Recompute active time?",
+      body: "Heartbeat durations will be recalculated from the gaps between heartbeats. Imported WakaTime history usually becomes more accurate; this can change existing active-time totals.",
+      confirmLabel: "Recompute",
+    });
+    if (!confirmed) return;
+    button.disabled = true;
+    try {
+      const result = await api.post("/settings/backups/wakatime/recompute");
+      resultHost.innerHTML = `<div class="card pad" style="margin-top:2px">
+        <div class="eyebrow">Recompute complete</div>
+        <div class="row" style="gap:6px;margin-top:8px">
+          ${pill(`${integer(result.heartbeats)} heartbeats`)}
+          ${pill(`${integer(result.projects)} projects`, "good")}
+          ${pill(`${dur(result.active_s)} active`, "good")}
+        </div>
+        <div class="hint" style="margin-top:6px">${integer(result.updated)} heartbeat duration${result.updated === 1 ? "" : "s"} changed.</div>
+      </div>`;
+      toast(`Recomputed ${integer(result.heartbeats)} heartbeats`, "good");
+    } catch (error) {
+      resultHost.innerHTML = errorBox(error, "Active time was not changed.");
+      toast(error.message, "err");
+    } finally {
+      button.disabled = false;
+    }
+  });
 }
 
 async function renderKeys(host) {

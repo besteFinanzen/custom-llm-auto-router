@@ -257,6 +257,7 @@ class TrackerStore:
                    metadata jsonb NOT NULL DEFAULT '{}'::jsonb)""",
             "CREATE INDEX IF NOT EXISTS tracker_heartbeats_day_idx ON tracker_heartbeats (day)",
             "CREATE INDEX IF NOT EXISTS tracker_heartbeats_project_day_idx ON tracker_heartbeats (project_key, day)",
+            "CREATE INDEX IF NOT EXISTS tracker_heartbeats_project_ts_idx ON tracker_heartbeats (project_key, ts)",
             """CREATE TABLE IF NOT EXISTS tracker_git_snapshots (
                    id text PRIMARY KEY,
                    ts timestamptz NOT NULL,
@@ -866,6 +867,13 @@ class TrackerStore:
         start = (dt.datetime.now(self.settings.tz).date() - dt.timedelta(days=days - 1)
                  if days > 0 else None)
         projects = self._fetchall("SELECT * FROM tracker_projects ORDER BY display_name")
+        totals = {
+            row["project_key"]: float(row["active_s"] or 0)
+            for row in self._fetchall(
+                """SELECT project_key, COALESCE(sum(duration_s),0) AS active_s
+                   FROM tracker_heartbeats WHERE project_key IS NOT NULL
+                   GROUP BY project_key""")
+        }
         out: list[dict] = []
         for p in projects:
             key = p["key"]
@@ -898,6 +906,7 @@ class TrackerStore:
                 "requests": int(u["requests"]),
                 "cost": float(u["cost"]),
                 "active_s": float(h["active_s"]),
+                "active_s_total": totals.get(key, 0.0),
                 "commits": int(c["commits"]),
                 "last_activity": _iso(last),
             })
@@ -997,6 +1006,53 @@ class TrackerStore:
         duplicates = max(0, len(prepared) - inserted - insert_failed)
         return {"imported": inserted, "duplicates": duplicates, "failed": failed,
                 "errors": errors[:20]}
+
+    def recompute_heartbeat_durations(self, project_key: str | None = None) -> dict:
+        """Derive coding time from the gap to the next heartbeat in each project.
+
+        WakaTime account exports contain timestamps but usually no duration. A
+        fixed interval per heartbeat is wrong for long gaps; here each heartbeat
+        gets the time until the next heartbeat in the same project, capped at
+        the configured heartbeat interval. The final heartbeat of a project
+        gets one interval so a lone heartbeat still represents coding time.
+        """
+        where = " WHERE project_key = %s" if project_key else ""
+        params: list[Any] = [project_key] if project_key else []
+        interval = float(self.settings.heartbeat_interval_s)
+        with self._lock, self._conn.transaction(), self._conn.cursor() as cur:
+            cur.execute(
+                """WITH ordered AS (
+                       SELECT id, ts, project_key,
+                              LEAD(ts) OVER (PARTITION BY project_key
+                                             ORDER BY ts, id) AS next_ts
+                       FROM tracker_heartbeats""" + where + """
+                   ), calc AS (
+                       SELECT id, project_key,
+                              CASE WHEN next_ts IS NULL THEN %s
+                                   WHEN next_ts <= ts THEN 0
+                                   ELSE LEAST(EXTRACT(EPOCH FROM (next_ts - ts)), %s)
+                              END AS duration_s
+                       FROM ordered
+                   )
+                   UPDATE tracker_heartbeats h
+                      SET duration_s = calc.duration_s
+                     FROM calc
+                    WHERE h.id = calc.id
+                      AND h.duration_s IS DISTINCT FROM calc.duration_s
+                  RETURNING h.project_key""",
+                [*params, interval, interval])
+            updated = len(cur.fetchall())
+            cur.execute(
+                "SELECT count(*) AS heartbeats, COALESCE(sum(duration_s),0) AS active_s, "
+                "count(DISTINCT project_key) AS projects FROM tracker_heartbeats" + where,
+                params)
+            totals = require(cur.fetchone())
+        return {
+            "updated": updated,
+            "heartbeats": int(totals["heartbeats"]),
+            "projects": int(totals["projects"]),
+            "active_s": float(totals["active_s"]),
+        }
 
     def export_wakatime_heartbeats(self, days: int = 0,
                                    project_key: str | None = None) -> list[dict]:
@@ -1883,6 +1939,9 @@ class TrackerStore:
         hb = require(self._fetchone(
             """SELECT COALESCE(sum(duration_s),0) active_s FROM tracker_heartbeats""" +
             hb_clause, hb_params))
+        hb_total = require(self._fetchone(
+            """SELECT COALESCE(sum(duration_s),0) active_s
+               FROM tracker_heartbeats WHERE project_key = %s""", (canonical,)))
         branches = self._fetchall(
             """SELECT COALESCE(branch,'(unknown)') branch, count(*) requests,
                       sum(tokens_in+tokens_out) tokens, sum(cost_usd) cost,
@@ -1914,6 +1973,7 @@ class TrackerStore:
                 "tokens": int(usage["tokens_in"]) + int(usage["tokens_out"]),
                 "cost": float(usage["cost"]),
                 "active_s": float(hb["active_s"]),
+                "active_s_total": float(hb_total["active_s"]),
                 "commits": len(self.commits(canonical, days, 1000)),
             },
             "branches": branches, "models": models, "devices": devices,

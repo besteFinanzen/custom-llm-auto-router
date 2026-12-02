@@ -1689,6 +1689,14 @@ async def import_wakatime_chunk(request: Request, upload_id: str, index: int,
     return {**result, "upload_id": upload_id, "complete": True, "chunks": total}
 
 
+@router.post("/settings/backups/wakatime/recompute",
+             dependencies=[Depends(Auth("admin"))])
+async def recompute_wakatime_durations(request: Request, project_key: str | None = None):
+    """Replace imported per-heartbeat defaults with gap-based coding time."""
+    result = await _run(_store(request).recompute_heartbeat_durations, project_key)
+    return result
+
+
 # ---------------------------------------------------------------- WakaTime API
 def _format_duration(seconds: float) -> str:
     total = int(max(0, seconds))

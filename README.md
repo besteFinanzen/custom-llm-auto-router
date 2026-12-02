@@ -219,7 +219,10 @@ created, duplicate heartbeats are skipped, and a preview validates a file
 without writing. Large files upload in
 512 KB slices (up to 100 MB), so reverse-proxy body limits and request timeouts
 do not abort the restore. This restores coding time only — LLM usage and spend
-are separate and are never rewritten.
+are separate and are never rewritten. Imported WakaTime history often has
+timestamps but no durations; **Settings → Backup → Repair active time** derives
+them from heartbeat gaps, and the Projects page shows all-time active time when
+the selected range contains none.
 
 The gateway's `/v1/*` endpoints require a bearer key (OpenCode sends it via
 `settings.apiKey`). Set `ROUTER_API_KEY` (or `ROUTER_API_KEYS`) in `.env`, or

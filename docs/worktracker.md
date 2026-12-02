@@ -211,6 +211,16 @@ abort the whole file; the last slice assembles and imports it. The UI accepts
 files up to 100 MB this way. Direct single-request API uploads remain available
 and are capped at 20 MB.
 
+WakaTime account exports contain timestamps but usually no per-heartbeat
+duration, so imported coding time initially uses the configured heartbeat
+interval. Settings → Backup → **Repair active time**
+(`POST /settings/backups/wakatime/recompute?project_key=…`, admin) derives each
+duration from the gap to the next heartbeat in the same project, capped at the
+heartbeat interval. It is idempotent and changes heartbeat durations only. The
+Projects page always reports all-time active time (`active_s_total`) alongside
+the range value, so imported history outside the selected range is visible
+instead of looking like zero activity.
+
 ## Data model additions
 
 - `tracker_owner` — the single owner password hash.
@@ -265,8 +275,9 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `APP_MODE=all`), `GET/PUT /settings/alerts`, `POST /settings/alerts/test`,
   `POST /settings/alerts/send`, `GET /benchmarks`
 - WakaTime backups (admin): `GET /settings/backups/wakatime` (`format=json|csv`,
-  `days`, `project_key`), `POST /settings/backups/wakatime` (`dry_run`) and
-  `POST /settings/backups/wakatime/chunk` for sliced uploads
+  `days`, `project_key`), `POST /settings/backups/wakatime` (`dry_run`),
+  `POST /settings/backups/wakatime/chunk` for sliced uploads and
+  `POST /settings/backups/wakatime/recompute` to derive active time from gaps
 - Projects: create, merge, list, aliases, rename, commits, commit detail,
   recompute
 - Ingestion: `heartbeats`, `snapshots`, `tool-events`, `commits`, `presence`,

@@ -169,11 +169,14 @@ function renderOverview(project, budgetCheck, days, bucket = "day", range = `${d
 
   const uncommitted = (project.uncommitted || {}).branches || [];
   const uncommittedCost = uncommitted.reduce((total, row) => total + Number(row.cost || 0), 0);
+  const active = Number(project.totals.active_s || 0);
+  const activeTotal = Number(project.totals.active_s_total ?? active);
 
   return `
   <div class="stat-grid">
     ${stat({ label: "Spend", value: usd(project.totals.cost), sub: `${integer(project.totals.requests)} requests` })}
-    ${stat({ label: "Active time", value: dur(project.totals.active_s), sub: "human + AI" })}
+    ${stat({ label: "Active time", value: dur(active),
+      sub: active < 1 && activeTotal > active ? `${dur(activeTotal)} all time` : "human + AI" })}
     ${stat({ label: "Commits", value: integer(project.totals.commits), sub: `${(project.commits || []).length} loaded` })}
     ${stat({ label: "Uncommitted", value: usd(uncommittedCost), sub: `${uncommitted.length} branch${uncommitted.length === 1 ? "" : "es"} with unattributed work` })}
     ${stat({ label: "Budget", value: budgets.length ? budgetLabel((budgetCheck.budgets.some((b) => b.pct >= 100) ? "over" : budgetCheck.budgets.some((b) => b.pct >= b.warn_pct) ? "warning" : "ok")) : "not set",
@@ -486,10 +489,14 @@ export async function render(host, ctx) {
   if (tab === "budgets") body = renderBudgets(project, check, features, days);
 
   const showBucket = tab === "overview" || tab === "features";
+  const rangeActive = Number(project.totals.active_s || 0);
+  const totalActive = Number(project.totals.active_s_total ?? rangeActive);
+  const activeNote = rangeActive < 1 && totalActive > rangeActive
+    ? `${dur(totalActive)} all time` : `${dur(rangeActive)} active`;
   host.innerHTML = pageHead({
     eyebrow: "Project",
     title: project.project.display_name || key,
-    subtitle: `<span class="mono">${key}</span> · ${dur(project.totals.active_s)} active · ${integer(project.totals.commits)} commits`,
+    subtitle: `<span class="mono">${key}</span> · ${activeNote} · ${integer(project.totals.commits)} commits`,
     actions: `<div class="row">
       ${showBucket ? bucketSeg.html : ""}
       <a class="btn sm" href="/spend?range=${ctx.range}" data-link>Spend</a>
