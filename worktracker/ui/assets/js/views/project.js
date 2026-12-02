@@ -1,12 +1,13 @@
 import { api } from "../api.js";
 import {
   card, pageHead, stat, pill, dot, ring, bar, table, bindTable, empty, modal, toast,
-  openInspector, kv, field, select, lineChart, bindChart, heatmap, errorBox, confirmDialog,
+  openInspector, kv, field, select, segmented, lineChart, bindChart, heatmap, errorBox,
+  confirmDialog,
 } from "../ui.js";
 import {
   usd, compact, dur, ago, pct, integer, budgetTone, budgetLabel, projectPath,
   rangeDays, dayLabel, weekLabel, monthLabel, dateTime, dateShort, shortKey, qs,
-  sharePath, addDays, isoDay,
+  sharePath, addDays, isoDay, bucketCells,
 } from "../lib.js";
 import { navigate } from "../router.js";
 
@@ -18,8 +19,17 @@ const TABS = [
   { key: "budgets", label: "Budgets" },
 ];
 
-function tabHref(key, tab, range) {
-  return projectPath(key, { tab, range });
+const BUCKETS = [
+  { key: "day", label: "Daily" },
+  { key: "week", label: "Weekly" },
+  { key: "month", label: "Monthly" },
+];
+
+const BUCKET_DATA = { day: "daily", week: "weekly", month: "monthly" };
+const BUCKET_X = { day: dayLabel, week: weekLabel, month: monthLabel };
+
+function tabHref(key, tab, range, bucket = "day") {
+  return projectPath(key, { tab, range, bucket: bucket === "day" ? undefined : bucket });
 }
 
 async function openCommit(key, sha, reload) {
@@ -76,19 +86,20 @@ async function openCommit(key, sha, reload) {
   }
 }
 
-async function openFeature(featureId, days) {
+async function openFeature(featureId, days, bucket = "day") {
   try {
     const data = await api.get(`/features/${featureId}?days=${days}`);
     const feature = data.feature;
-    const bucketTable = (rows, formatter) => table({
+    const rows = data[BUCKET_DATA[bucket]] || data.daily || [];
+    const label = BUCKETS.find((item) => item.key === bucket)?.label || "Daily";
+    const bucketTable = table({
       columns: [{ label: "Period" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Cost", num: true }],
-      rows: rows.slice(-12).map((row) => [formatter(row.bucket), `<span class="num">${integer(row.requests)}</span>`,
+      rows: rows.slice(-12).map((row) => [BUCKET_X[bucket](row.bucket),
+        `<span class="num">${integer(row.requests)}</span>`,
         `<span class="num">${compact(row.tokens)}</span>`, `<span class="num">${usd(row.cost)}</span>`]),
       compact: true,
       empty: empty({ title: "No spend yet" }),
     });
-    const weekly = bucketTable(data.weekly, weekLabel);
-    const monthly = bucketTable(data.monthly, monthLabel);
     const branches = table({
       columns: [{ label: "Branch" }, { label: "Requests", num: true }, { label: "Cost", num: true }],
       rows: data.branches.map((row) => [`<span class="mono">${row.name}</span>`,
@@ -98,13 +109,12 @@ async function openFeature(featureId, days) {
     });
     openInspector({
       title: feature.name,
-      subtitle: `${feature.slug} · ${(feature.links || []).length} link(s)`,
+      subtitle: `${feature.slug} · ${(feature.links || []).length} link(s) · ${label.toLowerCase()} buckets`,
       body: `<div class="stat-grid" style="grid-template-columns:repeat(2,1fr)">
         ${stat({ label: "Spend", value: usd(data.totals.cost), sub: `last ${days} days` })}
         ${stat({ label: "Requests", value: integer(data.totals.requests) })}
       </div>
-      ${card({ title: "Weekly", body: weekly.html, flush: true, class: "pad" })}
-      ${card({ title: "Monthly", body: monthly.html, flush: true, class: "pad" })}
+      ${card({ title: label, body: bucketTable.html, flush: true, class: "pad" })}
       ${card({ title: "Branches", body: branches.html, flush: true, class: "pad" })}`,
       actions: `<a class="btn sm" href="/spend?range=${days}d" data-link>Open spend</a>`,
     });
@@ -113,11 +123,14 @@ async function openFeature(featureId, days) {
   }
 }
 
-function renderOverview(project, budgetCheck, days) {
+function renderOverview(project, budgetCheck, days, bucket = "day", range = `${days}d`) {
   const budgets = (budgetCheck.budgets || []);
   const cells = (project.calendar || {}).cells || [];
-  const chart = lineChart(cells.map((cell) => ({ date: cell.date, cost: cell.cost, tokens: cell.tokens, requests: cell.requests })),
-    { hrefFor: (row) => `/spend?day=${row.date}`, height: 220 });
+  const buckets = bucketCells(cells, bucket);
+  const label = BUCKETS.find((item) => item.key === bucket)?.label || "Daily";
+  const chart = lineChart(buckets.map((cell) => ({ date: cell.date, cost: cell.cost, tokens: cell.tokens, requests: cell.requests })),
+    { hrefFor: bucket === "day" ? (row) => `/spend?day=${row.date}` : null,
+      xFormat: BUCKET_X[bucket], height: 220 });
   const models = table({
     columns: [{ label: "Model" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Cost", num: true }],
     rows: (project.models || []).map((row) => [
@@ -152,7 +165,7 @@ function renderOverview(project, budgetCheck, days) {
       ${ring(budget.pct, tone)}
     </div>`;
   }).join("")}</div>` : empty({ title: "No budget set", sub: "Add one in the Budgets tab to get alerts before you overspend.",
-    action: `<a class="btn sm" href="${tabHref(project.project.key, "budgets", `${days}d`)}" data-link>Add a budget</a>` });
+    action: `<a class="btn sm" href="${tabHref(project.project.key, "budgets", range)}" data-link>Add a budget</a>` });
 
   const uncommitted = (project.uncommitted || {}).branches || [];
   const uncommittedCost = uncommitted.reduce((total, row) => total + Number(row.cost || 0), 0);
@@ -167,7 +180,7 @@ function renderOverview(project, budgetCheck, days) {
       sub: budgets.length ? `${budgets.length} budget${budgets.length === 1 ? "" : "s"}` : "open the Budgets tab" })}
   </div>
   <div class="grid g-side" style="margin-top:16px">
-    ${card({ title: "Spend over time", meta: `last ${days} days`, body: chart })}
+    ${card({ title: "Spend over time", meta: `${label.toLowerCase()} · last ${days} days`, body: chart })}
     ${card({ title: "Budgets", body: budgetRings, flush: true })}
   </div>
   <div class="grid g2" style="margin-top:16px">
@@ -238,13 +251,13 @@ function renderSessions(sessions, project) {
   return card({ title: "Sessions", meta: `${sessions.length} in range`, body: built.html, flush: true });
 }
 
-function renderFeatures(project, features, suggestions, days) {
+function renderFeatures(project, features, suggestions, days, bucket = "day", range = `${days}d`) {
   const total = features.reduce((sum, feature) => sum + Number((feature.totals || {}).cost || 0), 0);
   const built = table({
     columns: [{ label: "Feature" }, { label: "Branches", num: true }, { label: "Requests", num: true },
       { label: "Spend", num: true }, { label: "Share", num: true }],
     rows: features.map((feature) => ({
-      href: `${projectPath(project.project.key, { tab: "features", range: `${days}d` })}&feature=${encodeURIComponent(feature.slug)}`,
+      href: projectPath(project.project.key, { tab: "features", range, bucket: bucket === "day" ? undefined : bucket, feature: feature.slug }),
       cells: [
         `<div class="stack" style="gap:1px"><span class="primary">${feature.name}</span>
           <span class="sub mono">${feature.slug}</span></div>`,
@@ -433,6 +446,7 @@ export async function render(host, ctx) {
   }
   const days = rangeDays(ctx.range);
   const tab = TABS.some((item) => item.key === ctx.params.tab) ? ctx.params.tab : "overview";
+  const bucket = BUCKETS.some((item) => item.key === ctx.params.bucket) ? ctx.params.bucket : "day";
   let project;
   try {
     project = await api.get(`/project?key=${encodeURIComponent(key)}&days=${days}`);
@@ -447,6 +461,9 @@ export async function render(host, ctx) {
   document.title = `${project.project.display_name || key} · NikTrack`;
   const crumb = document.querySelector("#crumbs strong");
   if (crumb) crumb.textContent = shortKey(key);
+  const bucketSeg = segmented(BUCKETS, bucket, (value) => navigate(projectPath(key, {
+    tab, range: ctx.range, bucket: value === "day" ? undefined : value,
+  })));
   const [featuresData, suggestionsData, check, sessionsData] = await Promise.all([
     api.get(`/features?project_key=${encodeURIComponent(key)}&days=${days}`).catch(() => ({ features: [] })),
     api.get(`/features/suggest?project_key=${encodeURIComponent(key)}`).catch(() => ({ suggestions: [] })),
@@ -457,20 +474,24 @@ export async function render(host, ctx) {
   const suggestions = suggestionsData.suggestions || [];
   const sessions = sessionsData.sessions || [];
   const tabs = `<div class="tabs">${TABS.map((item) =>
-    `<a href="${tabHref(key, item.key, ctx.range)}" data-link class="${tab === item.key ? "active" : ""}">${item.label}</a>`).join("")}</div>`;
+    `<a href="${tabHref(key, item.key, ctx.range, bucket)}" data-link class="${tab === item.key ? "active" : ""}">${item.label}</a>`).join("")}</div>`;
 
   let body = "";
-  if (tab === "overview") body = renderOverview(project, check, days);
+  if (tab === "overview") body = renderOverview(project, check, days, bucket, ctx.range);
   if (tab === "commits") body = renderCommits(project);
   if (tab === "sessions") body = renderSessions(sessions, project);
-  if (tab === "features") body = renderFeatures(project, features, suggestions, days);
+  if (tab === "features") {
+    body = renderFeatures(project, features, suggestions, days, bucket, ctx.range);
+  }
   if (tab === "budgets") body = renderBudgets(project, check, features, days);
 
+  const showBucket = tab === "overview" || tab === "features";
   host.innerHTML = pageHead({
     eyebrow: "Project",
     title: project.project.display_name || key,
     subtitle: `<span class="mono">${key}</span> · ${dur(project.totals.active_s)} active · ${integer(project.totals.commits)} commits`,
     actions: `<div class="row">
+      ${showBucket ? bucketSeg.html : ""}
       <a class="btn sm" href="/spend?range=${ctx.range}" data-link>Spend</a>
       <button class="btn sm" id="share-project">Share</button>
       <button class="btn sm" id="rename-project">Rename</button></div>`,
@@ -483,6 +504,7 @@ export async function render(host, ctx) {
     }
   });
   bindChart(host);
+  if (showBucket) bucketSeg.bind(host);
   host.querySelector("#share-project").addEventListener("click", () => shareDialog(project, () => ctx.reload()));
   host.querySelector("#rename-project").addEventListener("click", () => renameDialog(project, () => ctx.reload()));
 
@@ -518,7 +540,7 @@ export async function render(host, ctx) {
     [...host.querySelectorAll("#features-known tbody tr")].forEach((row, index) => {
       const feature = features[index];
       if (!feature) return;
-      row.addEventListener("click", () => openFeature(feature.id, days));
+      row.addEventListener("click", () => openFeature(feature.id, days, bucket));
     });
     const newButton = host.querySelector("#new-feature");
     if (newButton) newButton.addEventListener("click", () => {

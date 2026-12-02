@@ -187,7 +187,7 @@ number drills down:
 | `/` | Am I spending too much right now? Today vs daily budget, month-to-date vs target, projection, top spenders, attention list, live strip, heatmap and year calendar. |
 | `/live` | What is happening this minute? Request feed, active sessions, last-hour chart, per-session inspector. |
 | `/spend` | Where did the money go? Range and group-by controls (project, model, provider, kind, device, tool, branch, job, day), cumulative chart, project × model matrix, time split. |
-| `/projects`, `/p?key=…` | Per-project overview, commits, features and budgets; read-only share links. |
+| `/projects`, `/p?key=…` | Per-project overview, commits, features and budgets, with daily/weekly/monthly chart buckets; read-only share links. |
 | `/models` | Provider and model usage, cost/latency/success, catalog and preset editing, benchmarks. |
 | `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup and runtime/refresh. |
 | `/share/<token>` | Public, read-only project summary with weekly and monthly intervals plus spend by feature. |

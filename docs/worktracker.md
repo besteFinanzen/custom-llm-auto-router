@@ -35,7 +35,7 @@ number drills into a row, page or right-side inspector.
 | `/live` | Minute buckets, request feed, active sessions/presence, per-request inspector. |
 | `/spend` | Range/group-by/cumulative controls, breakdown table, project × model matrix, human/AI/mixed time, outlier view (`?sort=cost`), single-day view (`?day=YYYY-MM-DD`). |
 | `/projects` | Project table with budget health, local filter (`?q=`), create dialog. |
-| `/p?key=…` | Project tabs: Overview, Commits, Features, Sessions, Budgets; share dialog. |
+| `/p?key=…` | Project tabs: Overview, Commits, Features, Sessions, Budgets; daily/weekly/monthly chart and feature buckets (`?bucket=`); share dialog. |
 | `/models` | Provider cards and model detail (`?model=…`), catalog/preset editor, benchmarks. |
 | `/settings` | General, Security, Alerts, Sharing, Backup, API keys, Jobs, Attribution, Runtime. |
 | `/share/<token>` | Standalone read-only project summary: daily/weekly/monthly spend and feature breakdowns. |
