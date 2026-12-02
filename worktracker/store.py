@@ -788,16 +788,29 @@ class TrackerStore:
         return out
 
     # ------------------------------------------------------------------ heartbeats
-    def record_heartbeat(self, payload: Mapping, return_inserted: bool = False,
-                         touch_presence: bool = True) -> str | tuple[str, bool]:
+    _HEARTBEAT_INSERT = """INSERT INTO tracker_heartbeats
+               (id, ts, day, session_id, project_key, branch, device, tool, editor, entity,
+                language, category, is_write, source, duration_s, metadata)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+               ON CONFLICT (id) DO NOTHING"""
+
+    def _heartbeat_values(self, payload: Mapping,
+                          project_cache: dict[tuple, dict] | None = None) -> tuple:
         ts = parse_ts(payload.get("time") or payload.get("ts"))
         entity = str(payload.get("entity") or payload.get("file") or "")[:2000] or None
         project_name = payload.get("project") or payload.get("project_id")
-        project = self.resolve_project(
-            payload.get("project_key") or project_name,
-            root=payload.get("project_root"),
-            remote=payload.get("repo_remote"),
-            display_name=payload.get("project_display_name"))
+        cache_key = (payload.get("project_key") or project_name,
+                     payload.get("project_root"), payload.get("repo_remote"),
+                     payload.get("project_display_name"))
+        project = project_cache.get(cache_key) if project_cache is not None else None
+        if project is None:
+            project = self.resolve_project(
+                payload.get("project_key") or project_name,
+                root=payload.get("project_root"),
+                remote=payload.get("repo_remote"),
+                display_name=payload.get("project_display_name"))
+            if project_cache is not None:
+                project_cache[cache_key] = project
         branch = payload.get("branch")
         device = str(payload.get("machine_name") or payload.get("device") or "unknown")[:200]
         raw_id = "|".join(str(x) for x in (device, ts.isoformat(), entity or "",
@@ -805,30 +818,66 @@ class TrackerStore:
         hb_id = payload.get("id") or hashlib.sha1(raw_id.encode()).hexdigest()
         duration = float(payload.get("duration_s") or self.settings.heartbeat_interval_s)
         category = payload.get("category") or ("coding" if payload.get("is_write") else None)
-        inserted = self._execute_count(
-            """INSERT INTO tracker_heartbeats
-               (id, ts, day, session_id, project_key, branch, device, tool, editor, entity,
-                language, category, is_write, source, duration_s, metadata)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (id) DO NOTHING""",
-            (str(hb_id)[:200], ts, ts.astimezone(self.settings.tz).date(),
-             payload.get("session") or payload.get("session_id"), project["key"], branch,
-             device, payload.get("tool") or "wakatime",
-             payload.get("editor") or payload.get("user_agent"),
-             entity, payload.get("language"), category, bool(payload.get("is_write")),
-             payload.get("source") or "wakatime", duration,
-             Jsonb(_clean_metadata(payload.get("metadata") or {}))))
+        return (str(hb_id)[:200], ts, ts.astimezone(self.settings.tz).date(),
+                payload.get("session") or payload.get("session_id"), project["key"], branch,
+                device, payload.get("tool") or "wakatime",
+                payload.get("editor") or payload.get("user_agent"),
+                entity, payload.get("language"), category, bool(payload.get("is_write")),
+                payload.get("source") or "wakatime", duration,
+                Jsonb(_clean_metadata(payload.get("metadata") or {})))
+
+    def record_heartbeat(self, payload: Mapping, return_inserted: bool = False,
+                         touch_presence: bool = True) -> str | tuple[str, bool]:
+        values = self._heartbeat_values(payload)
+        inserted = self._execute_count(self._HEARTBEAT_INSERT, values)
         if touch_presence:
             self.upsert_presence({
-                "session": payload.get("session") or payload.get("session_id") or hb_id,
-                "project_key": project["key"], "branch": branch, "device": device,
+                "session": payload.get("session") or payload.get("session_id") or values[0],
+                "project_key": values[4], "branch": values[5], "device": values[6],
                 "tool": payload.get("tool") or "wakatime",
                 "editor": payload.get("editor") or "VS Code",
-                "file": entity, "status": "active",
+                "file": values[9], "status": "active",
                 "metadata": {"source": payload.get("source") or "wakatime"},
             })
-        result = str(hb_id)
+        result = str(values[0])
         return (result, inserted > 0) if return_inserted else result
+
+    def import_heartbeats(self, entries: Iterable[tuple[int, Mapping]]) -> dict:
+        """Insert many heartbeats with one round trip and report per-row problems."""
+        prepared: list[tuple[int, tuple]] = []
+        errors: list[dict] = []
+        failed = 0
+        cache: dict[tuple, dict] = {}
+        for line, payload in entries:
+            try:
+                prepared.append((line, self._heartbeat_values(payload, cache)))
+            except Exception as exc:
+                failed += 1
+                errors.append({"row": line, "error": str(exc)[:200]})
+
+        inserted = 0
+        insert_failed = 0
+        if prepared:
+            with self._lock:
+                try:
+                    with self._conn.transaction(), self._conn.cursor() as cur:
+                        cur.executemany(self._HEARTBEAT_INSERT,
+                                        [values for _, values in prepared])
+                        inserted = cur.rowcount
+                except Exception:
+                    # One bad row must not discard the whole backup; retry singly
+                    # and keep the per-row diagnostics.
+                    inserted = 0
+                    for line, values in prepared:
+                        try:
+                            inserted += self._execute_count(self._HEARTBEAT_INSERT, values)
+                        except Exception as exc:
+                            insert_failed += 1
+                            failed += 1
+                            errors.append({"row": line, "error": str(exc)[:200]})
+        duplicates = max(0, len(prepared) - inserted - insert_failed)
+        return {"imported": inserted, "duplicates": duplicates, "failed": failed,
+                "errors": errors[:20]}
 
     def export_wakatime_heartbeats(self, days: int = 0,
                                    project_key: str | None = None) -> list[dict]:

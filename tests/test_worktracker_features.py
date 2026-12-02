@@ -737,6 +737,36 @@ def test_settings_alerts_catalog_benchmarks_and_pages(api):
     assert run(client.get("/healthz")).status_code == 200
 
 
+def test_wakatime_account_export_is_accepted(api):
+    store, client, _app = api
+    headers = {"authorization": "Bearer admin"}
+    stamp = dt.datetime.now(dt.timezone.utc).timestamp()
+    export = {
+        "user": {"id": "owner", "timezone": "Europe/Berlin"},
+        "range": {"start": stamp - 3600, "end": stamp},
+        "days": [
+            {"date": "2020-01-01", "heartbeats": []},
+            {"date": "2020-01-02", "heartbeats": [{
+                "id": "wakatime-export-1", "time": stamp, "project": "Docs site",
+                "branch": "main", "entity": "/repo/demo/export.py",
+                "language": "Python", "is_write": False, "category": "Coding",
+                "machine_name_id": "machine-1", "user_agent_id": "agent-1",
+                "type": "file",
+            }]},
+        ],
+    }
+    response = run(client.post(
+        "/worktracker/api/settings/backups/wakatime",
+        content=json.dumps(export).encode(),
+        headers={**headers, "content-type": "application/json"}))
+    assert response.status_code == 200
+    report = response.json()
+    assert report["parsed"] == 1 and report["valid"] == 1
+    assert report["imported"] == 1
+    assert report["projects"] == ["Docs site"]
+    assert store.heartbeats(0, None, 10)[0]["entity"] == "/repo/demo/export.py"
+
+
 def test_wakatime_backup_round_trip(api):
     store, client, _app = api
     headers = {"authorization": "Bearer admin"}

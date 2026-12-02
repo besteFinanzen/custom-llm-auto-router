@@ -210,9 +210,10 @@ similar are suggested automatically, and budgets can target a feature.
 
 Existing editor history can be moved with **Settings → Backup**: download a
 WakaTime-style JSON or CSV heartbeat backup, or upload one. Imports accept a
-NikTrack export, a WakaTime heartbeat array, a `{"data": […]}` response or a CSV
-with a `time` column; unknown projects are created, duplicate heartbeats are
-skipped, and a preview validates a file without writing. Large files upload in
+NikTrack export, a WakaTime heartbeat array, a WakaTime account export (`days`),
+a `{"data": […]}` response or a CSV with a `time` column; unknown projects are
+created, duplicate heartbeats are skipped, and a preview validates a file
+without writing. Large files upload in
 512 KB slices (up to 100 MB), so reverse-proxy body limits and request timeouts
 do not abort the restore. This restores coding time only — LLM usage and spend
 are separate and are never rewritten.

@@ -1465,6 +1465,14 @@ def _wakatime_json_rows(data: Any) -> list[Any]:
     if isinstance(data, list):
         return data
     if isinstance(data, Mapping):
+        # WakaTime's account export groups heartbeats by day.
+        days = data.get("days")
+        if isinstance(days, list):
+            rows: list[Any] = []
+            for day in days:
+                if isinstance(day, Mapping) and isinstance(day.get("heartbeats"), list):
+                    rows.extend(day["heartbeats"])
+            return rows
         for key in ("heartbeats", "data", "items"):
             value = data.get(key)
             if isinstance(value, (list, Mapping)):
@@ -1517,7 +1525,7 @@ def _wakatime_entries(raw: bytes) -> list[tuple[int, Any]]:
 
 def _import_wakatime(store: TrackerStore, entries: list[tuple[int, Any]],
                      dry_run: bool) -> dict:
-    valid: list[dict[str, Any]] = []
+    valid: list[tuple[int, dict[str, Any]]] = []
     errors: list[dict[str, Any]] = []
     for line, payload in entries:
         if not isinstance(payload, Mapping):
@@ -1543,29 +1551,26 @@ def _import_wakatime(store: TrackerStore, entries: list[tuple[int, Any]],
         except (TypeError, ValueError):
             errors.append({"row": line, "error": "duration_s must be a positive number"})
             continue
-        valid.append(copied)
+        valid.append((line, copied))
 
     imported = 0
+    duplicates = 0
     write_failed = 0
-    if not dry_run:
-        for copied in valid:
-            try:
-                result = store.record_heartbeat(copied, return_inserted=True,
-                                                touch_presence=False)
-                inserted = result[1] if isinstance(result, tuple) else True
-                imported += 1 if inserted else 0
-            except Exception as exc:  # one malformed row must not abort the backup
-                write_failed += 1
-                errors.append({"row": None, "error": str(exc)[:200]})
+    if not dry_run and valid:
+        report = store.import_heartbeats(valid)
+        imported = report["imported"]
+        duplicates = report["duplicates"]
+        write_failed = report["failed"]
+        errors.extend(report["errors"])
     projects = sorted({str(item.get("project_key") or item.get("project") or "").strip()
-                       for item in valid} - {""})
+                       for _, item in valid} - {""})
     invalid = len(entries) - len(valid)
     return {
         "dry_run": dry_run,
         "parsed": len(entries),
         "valid": len(valid),
         "imported": imported,
-        "duplicates": (len(valid) - imported - write_failed) if not dry_run else 0,
+        "duplicates": duplicates,
         "would_import": len(valid) if dry_run else imported,
         "skipped": invalid + write_failed,
         "projects": projects,

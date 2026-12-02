@@ -178,7 +178,10 @@ Settings → Backup moves existing editor history into or out of NikTrack.
 and original id for an exact round trip.
 
 `POST /settings/backups/wakatime` (admin) accepts the same JSON envelope, a raw
-heartbeat array, a `{"data": [...]}` response, or CSV with a `time`/`ts` column.
+heartbeat array, a WakaTime account export (top-level `days` with per-day
+`heartbeats`), a `{"data": [...]}` response, or CSV with a `time`/`ts` column.
+Large imports are inserted in one batch; 33,000 heartbeats take seconds rather
+than minutes.
 `?dry_run=1` validates without writing. Rows are validated individually,
 invalid rows are reported with their line number, and duplicate heartbeat ids
 are skipped, so re-uploading a backup is safe. Unknown project names are created
