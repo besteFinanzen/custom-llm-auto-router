@@ -105,6 +105,37 @@ def _slug(value: str) -> str:
     return "-".join(part for part in cleaned.split("-") if part)[:80] or "project"
 
 
+FEATURE_PREFIXES = ("feature/", "feat/", "bugfix/", "fix/", "chore/", "refactor/",
+                    "perf/", "docs/", "test/", "ci/")
+
+
+def feature_slug(branch: str) -> str:
+    """Derive a stable feature slug from a branch name.
+
+    ``feat/checkout-v2`` -> ``checkout-v2``; ``main`` -> ``main``.
+    """
+    name = branch.strip()
+    for prefix in FEATURE_PREFIXES:
+        if name.lower().startswith(prefix):
+            name = name[len(prefix):]
+            break
+    # keep the first meaningful path segment, e.g. feat/checkout/v2 -> checkout
+    name = name.split("/", 1)[0] if "/" in name and not name.startswith("path:") else name
+    return _slug(name)
+
+
+def feature_name(branch: str) -> str:
+    """Human label for an auto-suggested feature."""
+    name = branch.strip()
+    for prefix in FEATURE_PREFIXES:
+        if name.lower().startswith(prefix):
+            name = name[len(prefix):]
+            break
+    name = name.split("/", 1)[0] if "/" in name else name
+    words = name.replace("_", "-").split("-")
+    return " ".join(word for word in words if word).title()[:80] or branch[:80]
+
+
 def _merge_intervals(intervals: Iterable[tuple[float, float]]) -> list[tuple[float, float]]:
     ordered = sorted((a, b) for a, b in intervals if b > a)
     out: list[tuple[float, float]] = []
@@ -373,6 +404,65 @@ class TrackerStore:
                    expires_at timestamptz,
                    revoked_at timestamptz)""",
             "CREATE INDEX IF NOT EXISTS tracker_api_keys_scope_idx ON tracker_api_keys (scope, revoked_at)",
+            "CREATE INDEX IF NOT EXISTS usage_events_ts_idx ON usage_events (ts DESC)",
+            "CREATE INDEX IF NOT EXISTS usage_events_model_ts_idx ON usage_events (model, ts)",
+            "CREATE INDEX IF NOT EXISTS usage_events_session_idx ON usage_events (session_id)",
+            """CREATE TABLE IF NOT EXISTS tracker_owner (
+                   id integer PRIMARY KEY CHECK (id = 1),
+                   password_hash text NOT NULL,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   updated_at timestamptz NOT NULL DEFAULT now())""",
+            """CREATE TABLE IF NOT EXISTS tracker_web_sessions (
+                   id uuid PRIMARY KEY,
+                   token_hash text NOT NULL UNIQUE,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   last_seen_at timestamptz NOT NULL DEFAULT now(),
+                   expires_at timestamptz NOT NULL,
+                   user_agent text,
+                   ip text)""",
+            "CREATE INDEX IF NOT EXISTS tracker_web_sessions_expiry_idx ON tracker_web_sessions (expires_at)",
+            """CREATE TABLE IF NOT EXISTS tracker_features (
+                   id uuid PRIMARY KEY,
+                   project_key text NOT NULL,
+                   name text NOT NULL,
+                   slug text NOT NULL,
+                   color text,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   archived_at timestamptz,
+                   UNIQUE (project_key, slug))""",
+            """CREATE TABLE IF NOT EXISTS tracker_feature_links (
+                   id uuid PRIMARY KEY,
+                   feature_id uuid NOT NULL REFERENCES tracker_features(id) ON DELETE CASCADE,
+                   kind text NOT NULL,
+                   value text NOT NULL,
+                   source text NOT NULL DEFAULT 'manual',
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   UNIQUE (feature_id, kind, value))""",
+            "CREATE INDEX IF NOT EXISTS tracker_feature_links_lookup_idx "
+            "ON tracker_feature_links (kind, value)",
+            """CREATE TABLE IF NOT EXISTS tracker_share_links (
+                   id uuid PRIMARY KEY,
+                   project_key text NOT NULL,
+                   token_hash text NOT NULL UNIQUE,
+                   prefix text NOT NULL,
+                   label text,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   expires_at timestamptz,
+                   revoked_at timestamptz,
+                   last_viewed_at timestamptz)""",
+            "CREATE INDEX IF NOT EXISTS tracker_share_links_project_idx "
+            "ON tracker_share_links (project_key, revoked_at)",
+            """CREATE TABLE IF NOT EXISTS tracker_alert_log (
+                   id bigserial PRIMARY KEY,
+                   ts timestamptz NOT NULL DEFAULT now(),
+                   kind text NOT NULL,
+                   dedupe_key text NOT NULL,
+                   channel text NOT NULL DEFAULT 'email',
+                   status text NOT NULL DEFAULT 'sent',
+                   detail jsonb NOT NULL DEFAULT '{}'::jsonb)""",
+            "CREATE INDEX IF NOT EXISTS tracker_alert_log_dedupe_idx "
+            "ON tracker_alert_log (dedupe_key, ts DESC)",
+            "ALTER TABLE tracker_budgets ADD COLUMN IF NOT EXISTS feature_id uuid",
         ]
         with self._lock:
             for statement in statements:
@@ -390,6 +480,10 @@ class TrackerStore:
     def _execute(self, sql: str, params: Iterable[Any] = ()) -> None:
         with self._lock:
             self._conn.execute(sql, tuple(params))
+
+    def _execute_count(self, sql: str, params: Iterable[Any] = ()) -> int:
+        with self._lock:
+            return self._conn.execute(sql, tuple(params)).rowcount
 
     def _scope(self, days: int, project_key: str | None = None,
                column: str = "day", project_column: str = "project_id") -> tuple[str, list[Any]]:
@@ -694,7 +788,8 @@ class TrackerStore:
         return out
 
     # ------------------------------------------------------------------ heartbeats
-    def record_heartbeat(self, payload: Mapping) -> str:
+    def record_heartbeat(self, payload: Mapping, return_inserted: bool = False,
+                         touch_presence: bool = True) -> str | tuple[str, bool]:
         ts = parse_ts(payload.get("time") or payload.get("ts"))
         entity = str(payload.get("entity") or payload.get("file") or "")[:2000] or None
         project_name = payload.get("project") or payload.get("project_id")
@@ -710,7 +805,7 @@ class TrackerStore:
         hb_id = payload.get("id") or hashlib.sha1(raw_id.encode()).hexdigest()
         duration = float(payload.get("duration_s") or self.settings.heartbeat_interval_s)
         category = payload.get("category") or ("coding" if payload.get("is_write") else None)
-        self._execute(
+        inserted = self._execute_count(
             """INSERT INTO tracker_heartbeats
                (id, ts, day, session_id, project_key, branch, device, tool, editor, entity,
                 language, category, is_write, source, duration_s, metadata)
@@ -723,15 +818,56 @@ class TrackerStore:
              entity, payload.get("language"), category, bool(payload.get("is_write")),
              payload.get("source") or "wakatime", duration,
              Jsonb(_clean_metadata(payload.get("metadata") or {}))))
-        self.upsert_presence({
-            "session": payload.get("session") or payload.get("session_id") or hb_id,
-            "project_key": project["key"], "branch": branch, "device": device,
-            "tool": payload.get("tool") or "wakatime",
-            "editor": payload.get("editor") or "VS Code",
-            "file": entity, "status": "active",
-            "metadata": {"source": payload.get("source") or "wakatime"},
-        })
-        return str(hb_id)
+        if touch_presence:
+            self.upsert_presence({
+                "session": payload.get("session") or payload.get("session_id") or hb_id,
+                "project_key": project["key"], "branch": branch, "device": device,
+                "tool": payload.get("tool") or "wakatime",
+                "editor": payload.get("editor") or "VS Code",
+                "file": entity, "status": "active",
+                "metadata": {"source": payload.get("source") or "wakatime"},
+            })
+        result = str(hb_id)
+        return (result, inserted > 0) if return_inserted else result
+
+    def export_wakatime_heartbeats(self, days: int = 0,
+                                   project_key: str | None = None) -> list[dict]:
+        """Heartbeats in a WakaTime-compatible shape for backup/export."""
+        where: list[str] = []
+        params: list[Any] = []
+        if days > 0:
+            where.append("h.day >= %s")
+            params.append(dt.datetime.now(self.settings.tz).date()
+                          - dt.timedelta(days=days - 1))
+        if project_key:
+            where.append("h.project_key = %s")
+            params.append(project_key)
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        rows = self._fetchall(
+            """SELECT h.id, h.ts, h.session_id, h.project_key, p.display_name,
+                      h.branch, h.device, h.tool, h.editor, h.entity, h.language,
+                      h.category, h.is_write, h.source, h.duration_s, h.metadata
+               FROM tracker_heartbeats h
+               LEFT JOIN tracker_projects p ON p.key = h.project_key""" + clause +
+            " ORDER BY h.ts ASC", params)
+        return [{
+            "id": row["id"],
+            "time": _iso(row["ts"]),
+            "project": row["display_name"] or row["project_key"],
+            "project_key": row["project_key"],
+            "branch": row["branch"],
+            "entity": row["entity"],
+            "language": row["language"],
+            "category": row["category"],
+            "is_write": bool(row["is_write"]),
+            "machine_name": row["device"],
+            "user_agent": row["editor"] or row["tool"],
+            "tool": row["tool"],
+            "duration_s": float(row["duration_s"] or 0),
+            "source": row["source"],
+            "session": row["session_id"],
+            "metadata": row["metadata"] or {},
+        } for row in rows]
 
     def heartbeats(self, days: int = 7, project_key: str | None = None,
                    limit: int = 500) -> list[dict]:
@@ -1104,10 +1240,16 @@ class TrackerStore:
             used = self._usage_value(project_key, b["branch"], b["metric"], start, end)
             limit = float(b["limit_value"])
             pct = (used / limit * 100) if limit > 0 else 100.0
+            span = (end - start).total_seconds()
+            fraction = 1.0 if b["period"] == "total" or span <= 0 else min(
+                1.0, max(0.01, (now - start).total_seconds() / span))
+            projected = used if b["period"] == "total" else used / fraction
             item = {
                 "id": b["id"], "project_key": b["project_key"], "branch": b["branch"],
                 "metric": b["metric"], "period": b["period"], "limit": limit,
                 "used": round(used, 10), "pct": round(pct, 2),
+                "fraction": round(fraction, 4), "projected": round(projected, 10),
+                "projected_pct": round(projected / limit * 100, 2) if limit > 0 else 100.0,
                 "warn_pct": b["warn_pct"], "hard_block": b["hard_block"],
                 "period_start": _iso(start), "period_end": _iso(end),
             }
@@ -1471,6 +1613,8 @@ class TrackerStore:
             "totals": {
                 "requests": int(usage["requests"]),
                 "tokens": int(usage["tokens_in"]) + int(usage["tokens_out"]),
+                "tokens_in": int(usage["tokens_in"]),
+                "tokens_out": int(usage["tokens_out"]),
                 "cost": float(usage["cost"]),
                 "active_s": float(hb["active_s"]),
                 "heartbeats": int(hb["heartbeats"]),
@@ -1838,6 +1982,97 @@ class TrackerStore:
                  "tokens": int(row["tokens"] or 0), "cost": float(row["cost"] or 0)}
                 for row in rows]
 
+    def spend_between(self, start: dt.datetime, end: dt.datetime) -> dict:
+        usage = require(self._fetchone(
+            """SELECT count(*) requests, COALESCE(sum(tokens_in),0) tokens_in,
+                      COALESCE(sum(tokens_out),0) tokens_out,
+                      COALESCE(sum(cost_usd),0) cost
+               FROM usage_events WHERE ts >= %s AND ts < %s""", (start, end)))
+        return {"requests": int(usage["requests"]),
+                "tokens": int(usage["tokens_in"]) + int(usage["tokens_out"]),
+                "tokens_in": int(usage["tokens_in"]),
+                "tokens_out": int(usage["tokens_out"]),
+                "cost": float(usage["cost"]), "start": _iso(start), "end": _iso(end)}
+
+    def cost_percentile(self, days: int = 7, quantile: float = 0.99) -> float:
+        row = require(self._fetchone(
+            """SELECT percentile_cont(%s) WITHIN GROUP (ORDER BY cost_usd) AS q
+               FROM usage_events
+               WHERE ts >= now() - (%s || ' days')::interval AND cost_usd > 0""",
+            (quantile, days)))
+        return float(row["q"]) if row["q"] is not None else 0.0
+
+    def outlier_requests(self, threshold: float, hours: int = 24,
+                         limit: int = 20) -> list[dict]:
+        rows = self._fetchall(
+            """SELECT id, ts, session_id, project_id, branch, model, provider, kind,
+                      tokens_in, tokens_out, cost_usd, latency_ms, device, tool
+               FROM usage_events
+               WHERE ts >= now() - (%s || ' hours')::interval AND cost_usd >= %s
+               ORDER BY cost_usd DESC LIMIT %s""",
+            (hours, max(threshold, 0.0), min(limit, 200)))
+        return [{**row, "id": str(row["id"]), "ts": _iso(row["ts"]),
+                 "cost": float(row["cost_usd"])} for row in rows]
+
+    def recent_window(self, minutes: int = 60, bucket_minutes: int = 1,
+                      project_key: str | None = None, limit: int = 60) -> dict:
+        """Totals, minute buckets and the newest events for the live screens."""
+        minutes = max(1, min(minutes, 60 * 24 * 7))
+        since = utcnow() - dt.timedelta(minutes=minutes)
+        clause = "ts >= %s"
+        params: list[Any] = [since]
+        if project_key:
+            clause += " AND project_id = %s"
+            params.append(project_key)
+        rows = self._fetchall(
+            """SELECT id, ts, session_id, project_id, branch, provider, model, kind,
+                      tokens_in, tokens_out, cost_usd, latency_ms, ttft_ms, device, tool,
+                      outcome, job
+               FROM usage_events WHERE """ + clause + " ORDER BY ts DESC", params)
+        bucket_minutes = max(1, min(bucket_minutes, 60))
+        buckets: dict[str, dict] = {}
+        totals = {"requests": 0, "tokens": 0, "cost": 0.0, "errors": 0}
+        for row in rows:
+            ts = row["ts"].astimezone(dt.timezone.utc)
+            slot = ts.replace(second=0, microsecond=0)
+            slot -= dt.timedelta(minutes=slot.minute % bucket_minutes)
+            key = slot.isoformat()
+            item = buckets.setdefault(key, {"t": key, "requests": 0, "tokens": 0,
+                                            "cost": 0.0, "errors": 0})
+            tokens = int(row["tokens_in"] or 0) + int(row["tokens_out"] or 0)
+            cost = float(row["cost_usd"] or 0)
+            item["requests"] += 1
+            item["tokens"] += tokens
+            item["cost"] += cost
+            totals["requests"] += 1
+            totals["tokens"] += tokens
+            totals["cost"] += cost
+            if row["outcome"] and row["outcome"] != "success":
+                item["errors"] += 1
+                totals["errors"] += 1
+        for item in buckets.values():
+            item["cost"] = round(item["cost"], 10)
+        recent = [{**row, "id": str(row["id"]), "ts": _iso(row["ts"]),
+                   "cost": float(row["cost_usd"] or 0),
+                   "tokens": int(row["tokens_in"] or 0) + int(row["tokens_out"] or 0)}
+                  for row in rows[:min(limit, 200)]]
+        totals["cost"] = round(totals["cost"], 10)
+        return {"minutes": minutes, "bucket_minutes": bucket_minutes,
+                "totals": totals, "buckets": [buckets[k] for k in sorted(buckets)],
+                "recent": recent}
+
+    def project_model_matrix(self, days: int = 30) -> list[dict]:
+        clause, params = self._scope(days)
+        rows = self._fetchall(
+            """SELECT COALESCE(project_id, '(unassigned)') AS project,
+                      COALESCE(model, '(unknown)') AS model,
+                      count(*) AS requests, COALESCE(sum(cost_usd), 0) AS cost
+               FROM usage_events""" + clause +
+            " GROUP BY 1, 2 ORDER BY cost DESC NULLS LAST LIMIT 500", params)
+        return [{"project": row["project"], "model": row["model"],
+                 "requests": int(row["requests"]), "cost": float(row["cost"])}
+                for row in rows]
+
     def today_summary(self) -> dict:
         today = dt.datetime.now(self.settings.tz).date()
         usage = require(self._fetchone(
@@ -2007,6 +2242,401 @@ class TrackerStore:
             "observed": self.observed_metrics().get(model),
         }
 
+    # ------------------------------------------------------------------ web auth
+    def owner_hash(self) -> str | None:
+        row = self._fetchone("SELECT password_hash FROM tracker_owner WHERE id = 1")
+        return str(row["password_hash"]) if row else None
+
+    def has_owner(self) -> bool:
+        return self.owner_hash() is not None
+
+    def set_owner_password(self, password_hash: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO tracker_owner (id, password_hash) VALUES (1, %s)
+                   ON CONFLICT (id) DO UPDATE SET password_hash = EXCLUDED.password_hash,
+                     updated_at = now()""",
+                (password_hash,))
+
+    def create_web_session(self, token_hash: str, expires_at: dt.datetime,
+                           user_agent: str | None = None, ip: str | None = None) -> dict:
+        session_id = uuid.uuid4()
+        row = require(self._fetchone(
+            """INSERT INTO tracker_web_sessions
+               (id, token_hash, expires_at, user_agent, ip)
+               VALUES (%s,%s,%s,%s,%s) RETURNING *""",
+            (session_id, token_hash, expires_at, (user_agent or "")[:400] or None, ip)))
+        session_id_ = row["id"]
+        self._execute("DELETE FROM tracker_web_sessions WHERE expires_at < now()")
+        return {**row, "id": str(session_id_)}
+
+    def resolve_web_session(self, token_hash: str) -> dict | None:
+        return self._fetchone(
+            """SELECT * FROM tracker_web_sessions
+               WHERE token_hash = %s AND expires_at > now()""", (token_hash,))
+
+    def touch_web_session(self, session_id: str) -> None:
+        self._execute(
+            """UPDATE tracker_web_sessions SET last_seen_at = now()
+               WHERE id = %s AND last_seen_at < now() - interval '1 minute'""",
+            (session_id,))
+
+    def list_web_sessions(self) -> list[dict]:
+        rows = self._fetchall(
+            """SELECT id, created_at, last_seen_at, expires_at, user_agent, ip
+               FROM tracker_web_sessions WHERE expires_at > now()
+               ORDER BY last_seen_at DESC""")
+        return [{**row, "id": str(row["id"]), "created_at": _iso(row["created_at"]),
+                 "last_seen_at": _iso(row["last_seen_at"]),
+                 "expires_at": _iso(row["expires_at"])} for row in rows]
+
+    def revoke_web_session(self, session_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tracker_web_sessions WHERE id = %s", (session_id,))
+            return cur.rowcount > 0
+
+    def revoke_other_web_sessions(self, keep_id: str) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tracker_web_sessions WHERE id <> %s", (keep_id,))
+            return cur.rowcount
+
+    # ------------------------------------------------------------------ settings
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        row = self._fetchone("SELECT value FROM tracker_settings WHERE key = %s", (key,))
+        return row["value"] if row else default
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO tracker_settings (key, value) VALUES (%s, %s)
+                   ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value""",
+                (key, Jsonb(value)))
+
+    def delete_setting(self, key: str) -> None:
+        self._execute("DELETE FROM tracker_settings WHERE key = %s", (key,))
+
+    # ------------------------------------------------------------------ features
+    def list_features(self, project_key: str | None = None) -> list[dict]:
+        if project_key:
+            rows = self._fetchall(
+                """SELECT * FROM tracker_features WHERE project_key = %s
+                   ORDER BY archived_at NULLS FIRST, name""", (project_key,))
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM tracker_features ORDER BY project_key, name")
+        return [self._feature(row, self._feature_links(feature_id=row["id"])) for row in rows]
+
+    def _feature(self, row: Mapping, links: list[dict] | None = None) -> dict:
+        return {
+            "id": str(row["id"]), "project_key": row["project_key"],
+            "name": row["name"], "slug": row["slug"], "color": row.get("color"),
+            "created_at": _iso(row.get("created_at")),
+            "archived_at": _iso(row.get("archived_at")),
+            "links": links or [],
+        }
+
+    def _feature_links(self, feature_id: Any = None,
+                       project_key: str | None = None) -> list[dict]:
+        if feature_id is not None:
+            rows = self._fetchall(
+                """SELECT * FROM tracker_feature_links WHERE feature_id = %s
+                   ORDER BY kind, value""", (feature_id,))
+        elif project_key:
+            rows = self._fetchall(
+                """SELECT l.* FROM tracker_feature_links l
+                   JOIN tracker_features f ON f.id = l.feature_id
+                   WHERE f.project_key = %s ORDER BY l.kind, l.value""", (project_key,))
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM tracker_feature_links ORDER BY kind, value")
+        return [{"id": str(r["id"]), "feature_id": str(r["feature_id"]),
+                 "kind": r["kind"], "value": r["value"], "source": r["source"],
+                 "created_at": _iso(r["created_at"])} for r in rows]
+
+    def create_feature(self, project_key: str, name: str,
+                       color: str | None = None, slug: str | None = None) -> dict:
+        project_key = project_key.strip()
+        name = name.strip()
+        if not project_key or not name:
+            raise ValueError("project_key and name are required")
+        self.resolve_project(project_key)
+        candidate = _slug(slug or name) or "feature"
+        existing = {r["slug"] for r in self._fetchall(
+            "SELECT slug FROM tracker_features WHERE project_key = %s", (project_key,))}
+        base, index = candidate, 2
+        while candidate in existing:
+            candidate = f"{base}-{index}"
+            index += 1
+        created = require(self._fetchone(
+            """INSERT INTO tracker_features (id, project_key, name, slug, color)
+               VALUES (%s,%s,%s,%s,%s) RETURNING *""",
+            (uuid.uuid4(), project_key, name, candidate, color)))
+        return self._feature(created)
+
+    def update_feature(self, feature_id: str, payload: Mapping) -> dict:
+        row = require(self._fetchone(
+            "SELECT * FROM tracker_features WHERE id = %s", (feature_id,)))
+        name = str(payload.get("name") or row["name"]).strip()
+        color = payload.get("color", row.get("color"))
+        archived = bool(payload.get("archived"))
+        updated = require(self._fetchone(
+            """UPDATE tracker_features SET name = %s, color = %s,
+                 archived_at = CASE WHEN %s THEN now() ELSE NULL END
+               WHERE id = %s RETURNING *""",
+            (name, color, archived, feature_id)))
+        return self._feature(updated, self._feature_links(feature_id=feature_id))
+
+    def delete_feature(self, feature_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tracker_features WHERE id = %s", (feature_id,))
+            return cur.rowcount > 0
+
+    def link_feature(self, feature_id: str, kind: str, value: str,
+                     source: str = "manual") -> dict:
+        if kind not in {"branch", "commit", "session"}:
+            raise ValueError("link kind must be branch, commit or session")
+        value = value.strip()
+        if not value:
+            raise ValueError("link value is required")
+        require(self._fetchone(
+            "SELECT id FROM tracker_features WHERE id = %s", (feature_id,)))
+        row = require(self._fetchone(
+            """INSERT INTO tracker_feature_links (id, feature_id, kind, value, source)
+               VALUES (%s,%s,%s,%s,%s)
+               ON CONFLICT (feature_id, kind, value) DO UPDATE SET source = EXCLUDED.source
+               RETURNING *""",
+            (uuid.uuid4(), feature_id, kind, value, source)))
+        return {"id": str(row["id"]), "feature_id": str(row["feature_id"]),
+                "kind": row["kind"], "value": row["value"], "source": row["source"],
+                "created_at": _iso(row["created_at"])}
+
+    def unlink_feature(self, feature_id: str, link_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tracker_feature_links WHERE feature_id = %s AND id = %s",
+                (feature_id, link_id))
+            return cur.rowcount > 0
+
+    def feature_usage(self, feature_id: str, days: int = 30) -> dict | None:
+        feature = self._fetchone(
+            "SELECT * FROM tracker_features WHERE id = %s", (feature_id,))
+        if not feature:
+            return None
+        links = self._feature_links(feature_id=feature_id)
+        project_key = feature["project_key"]
+        groups: dict[str, list[str]] = {"branch": [], "git_head": [], "session_id": []}
+        for link in links:
+            column = {"branch": "branch", "commit": "git_head",
+                      "session": "session_id"}.get(link["kind"])
+            if column:
+                groups[column].append(link["value"])
+        selects = [f"{column} = ANY(%s)" for column, values in groups.items() if values]
+        if not selects:
+            return {"feature": self._feature(feature, links), "range": {"days": days},
+                    "totals": {"requests": 0, "tokens": 0, "cost": 0.0, "active_s": 0.0},
+                    "daily": [], "weekly": [], "monthly": [],
+                    "branches": [], "commits": [], "sessions": []}
+        params: list[Any] = [project_key]
+        params.extend(values for values in groups.values() if values)
+        where = "project_id = %s AND (" + " OR ".join(selects) + ")"
+        if days > 0:
+            where += " AND ts >= %s"
+            params.append(utcnow() - dt.timedelta(days=days))
+        totals = require(self._fetchone(
+            """SELECT count(*) requests, COALESCE(sum(tokens_in+tokens_out),0) tokens,
+                      COALESCE(sum(cost_usd),0) cost, COALESCE(sum(latency_ms),0) latency_ms
+               FROM usage_events WHERE """ + where, params))
+
+        def buckets(expr: str) -> list[dict]:
+            rows = self._fetchall(
+                f"""SELECT {expr} AS bucket, count(*) requests,
+                          COALESCE(sum(tokens_in+tokens_out),0) tokens,
+                          COALESCE(sum(cost_usd),0) cost
+                    FROM usage_events WHERE {where}
+                    GROUP BY 1 ORDER BY 1""", params)
+            return [{"bucket": row["bucket"].isoformat() if hasattr(row["bucket"], "isoformat")
+                     else str(row["bucket"]), "requests": int(row["requests"]),
+                     "tokens": int(row["tokens"]), "cost": float(row["cost"])}
+                    for row in rows]
+
+        branches = self._fetchall(
+            """SELECT COALESCE(branch,'(unknown)') name, count(*) requests,
+                      COALESCE(sum(cost_usd),0) cost, max(ts) last_seen
+               FROM usage_events WHERE """ + where +
+            " GROUP BY 1 ORDER BY cost DESC", params)
+        sessions = self._fetchall(
+            """SELECT session_id, count(*) requests, COALESCE(sum(cost_usd),0) cost,
+                      max(ts) last_seen FROM usage_events WHERE """ + where +
+            " GROUP BY 1 ORDER BY last_seen DESC LIMIT 50", params)
+        commits: list[dict] = []
+        if groups["git_head"]:
+            commits = self._fetchall(
+                """SELECT sha, subject, branch, committed_at, additions, deletions
+                   FROM tracker_commits WHERE project_key = %s AND sha = ANY(%s)
+                   ORDER BY committed_at DESC""",
+                (project_key, groups["git_head"]))
+        return {
+            "feature": self._feature(feature, links), "range": {"days": days},
+            "totals": {"requests": int(totals["requests"]), "tokens": int(totals["tokens"]),
+                       "cost": float(totals["cost"])},
+            "daily": buckets("date_trunc('day', ts)"),
+            "weekly": buckets("date_trunc('week', ts)"),
+            "monthly": buckets("date_trunc('month', ts)"),
+            "branches": [{"name": row["name"], "requests": int(row["requests"]),
+                          "cost": float(row["cost"]), "last_seen": _iso(row["last_seen"])}
+                         for row in branches],
+            "commits": [{**row, "committed_at": _iso(row["committed_at"])}
+                        for row in commits],
+            "sessions": [{"session_id": row["session_id"],
+                          "requests": int(row["requests"]), "cost": float(row["cost"]),
+                          "last_seen": _iso(row["last_seen"])} for row in sessions],
+        }
+
+    def feature_totals(self, project_key: str, days: int = 30) -> dict[str, dict]:
+        """Spend per feature in one scan, using commit > session > branch precedence."""
+        cutoff = utcnow() - dt.timedelta(days=days) if days > 0 else None
+        params: list[Any] = [project_key, project_key, project_key, project_key]
+        time_clause = ""
+        if cutoff:
+            time_clause = " AND u.ts >= %s"
+            params.append(cutoff)
+        rows = self._fetchall(
+            """WITH resolved AS (
+                 SELECT u.id, u.tokens_in + u.tokens_out AS tokens, u.cost_usd,
+                   COALESCE(
+                     (SELECT l.feature_id FROM tracker_feature_links l
+                        JOIN tracker_features f ON f.id = l.feature_id
+                       WHERE f.project_key = %s AND l.kind = 'commit' AND l.value = u.git_head
+                       LIMIT 1),
+                     (SELECT l.feature_id FROM tracker_feature_links l
+                        JOIN tracker_features f ON f.id = l.feature_id
+                       WHERE f.project_key = %s AND l.kind = 'session' AND l.value = u.session_id
+                       LIMIT 1),
+                     (SELECT l.feature_id FROM tracker_feature_links l
+                        JOIN tracker_features f ON f.id = l.feature_id
+                       WHERE f.project_key = %s AND l.kind = 'branch' AND l.value = u.branch
+                       LIMIT 1)
+                   ) AS feature_id
+                 FROM usage_events u WHERE u.project_id = %s""" + time_clause + """
+               )
+               SELECT feature_id, count(*) requests, COALESCE(sum(tokens),0) tokens,
+                      COALESCE(sum(cost_usd),0) cost
+               FROM resolved WHERE feature_id IS NOT NULL GROUP BY 1""",
+            params)
+        return {str(row["feature_id"]): {
+            "requests": int(row["requests"]), "tokens": int(row["tokens"]),
+            "cost": float(row["cost"])} for row in rows}
+
+    def suggest_features(self, project_key: str, days: int = 90) -> list[dict]:
+        """Unlinked branches grouped into candidate features by name prefix."""
+        cutoff = utcnow() - dt.timedelta(days=days) if days > 0 else None
+        sql = ("""SELECT branch, count(*) requests, COALESCE(sum(cost_usd),0) cost,
+                         max(ts) last_seen
+                  FROM usage_events
+                  WHERE project_id = %s AND branch IS NOT NULL AND branch <> ''""")
+        params: list[Any] = [project_key]
+        if cutoff:
+            sql += " AND ts >= %s"
+            params.append(cutoff)
+        sql += " GROUP BY branch ORDER BY cost DESC LIMIT 200"
+        existing = {f["slug"] for f in self.list_features(project_key)}
+        linked = {link["value"] for link in self._feature_links(project_key=project_key)
+                  if link["kind"] == "branch"}
+        groups: dict[str, dict] = {}
+        for row in self._fetchall(sql, params):
+            branch = str(row["branch"])
+            if branch in linked:
+                continue
+            slug = _slug(feature_slug(branch))
+            if not slug or slug in existing:
+                continue
+            item = groups.setdefault(slug, {
+                "slug": slug, "name": feature_name(branch), "branches": [],
+                "requests": 0, "cost": 0.0, "last_seen": row["last_seen"]})
+            item["branches"].append(branch)
+            item["requests"] += int(row["requests"])
+            item["cost"] += float(row["cost"])
+            if row["last_seen"] and (not item["last_seen"] or row["last_seen"] > item["last_seen"]):
+                item["last_seen"] = row["last_seen"]
+        out = sorted(groups.values(), key=lambda x: x["cost"], reverse=True)
+        for item in out:
+            item["cost"] = round(item["cost"], 10)
+            item["last_seen"] = _iso(item["last_seen"])
+        return out
+
+    # ------------------------------------------------------------------ share links
+    def create_share_link(self, project_key: str, label: str | None = None,
+                          expires_at: str | None = None) -> dict:
+        project = self.get_project(project_key) or self.lookup_project(project_key)
+        if not project:
+            raise ValueError(f"unknown project {project_key}")
+        token = "shr_" + secrets.token_urlsafe(24)
+        row = require(self._fetchone(
+            """INSERT INTO tracker_share_links
+               (id, project_key, token_hash, prefix, label, expires_at)
+               VALUES (%s,%s,%s,%s,%s,%s) RETURNING *""",
+            (uuid.uuid4(), project["key"], hashlib.sha256(token.encode()).hexdigest(),
+             token[:12] + "…", label, expires_at)))
+        return {**self._share(row), "token": token, "url": f"/share/{token}"}
+
+    def _share(self, row: Mapping) -> dict:
+        return {"id": str(row["id"]), "project_key": row["project_key"],
+                "prefix": row["prefix"], "label": row.get("label"),
+                "created_at": _iso(row.get("created_at")),
+                "expires_at": _iso(row.get("expires_at")),
+                "revoked_at": _iso(row.get("revoked_at")),
+                "last_viewed_at": _iso(row.get("last_viewed_at"))}
+
+    def list_share_links(self, project_key: str | None = None) -> list[dict]:
+        if project_key:
+            rows = self._fetchall(
+                "SELECT * FROM tracker_share_links WHERE project_key = %s "
+                "ORDER BY created_at DESC", (project_key,))
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM tracker_share_links ORDER BY created_at DESC")
+        return [self._share(row) for row in rows]
+
+    def resolve_share_link(self, token: str) -> dict | None:
+        row = self._fetchone(
+            """UPDATE tracker_share_links SET last_viewed_at = now()
+               WHERE token_hash = %s AND revoked_at IS NULL
+                 AND (expires_at IS NULL OR expires_at > now())
+               RETURNING *""",
+            (hashlib.sha256(token.encode()).hexdigest(),))
+        return self._share(row) if row else None
+
+    def revoke_share_link(self, link_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE tracker_share_links SET revoked_at = now() "
+                "WHERE id = %s AND revoked_at IS NULL", (link_id,))
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------ alert log
+    def record_alert(self, kind: str, dedupe_key: str, channel: str,
+                     status: str, detail: Mapping | None = None) -> None:
+        self._execute(
+            """INSERT INTO tracker_alert_log (kind, dedupe_key, channel, status, detail)
+               VALUES (%s,%s,%s,%s,%s)""",
+            (kind, dedupe_key, channel, status, Jsonb(dict(detail or {}))))
+
+    def alert_sent_since(self, dedupe_key: str, hours: int) -> bool:
+        row = self._fetchone(
+            """SELECT 1 AS hit FROM tracker_alert_log
+               WHERE dedupe_key = %s AND status = 'sent'
+                 AND ts > now() - (%s || ' hours')::interval LIMIT 1""",
+            (dedupe_key, hours))
+        return bool(row)
+
+    def recent_alerts(self, limit: int = 50) -> list[dict]:
+        rows = self._fetchall(
+            "SELECT * FROM tracker_alert_log ORDER BY ts DESC LIMIT %s", (limit,))
+        return [{**row, "ts": _iso(row["ts"])} for row in rows]
+
     def status(self) -> dict:
         counts = require(self._fetchone(
             """SELECT (SELECT count(*) FROM usage_events) usage_events,
@@ -2025,5 +2655,7 @@ class TrackerStore:
                 "tracker_commits, tracker_commit_files, tracker_commit_usage, "
                 "tracker_budgets, tracker_presence, tracker_job_profiles, "
                 "tracker_rejected_requests, tracker_refresh_runs, tracker_api_keys, "
+                "tracker_owner, tracker_web_sessions, tracker_features, "
+                "tracker_feature_links, tracker_share_links, tracker_alert_log, "
                 "router_model_stats "
                 "RESTART IDENTITY CASCADE")

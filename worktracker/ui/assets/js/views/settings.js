@@ -1,0 +1,686 @@
+import { api, apiPath } from "../api.js";
+import {
+  card, pageHead, stat, pill, dot, table, bindTable, empty, modal, toast, field,
+  select, kv, confirmDialog, openInspector, errorBox,
+} from "../ui.js";
+import {
+  esc, usd, integer, pct, dateTime, dateShort, ago, qs, compact, projectPath,
+  rangeDays, sharePath,
+} from "../lib.js";
+import { navigate } from "../router.js";
+
+const TABS = [
+  { key: "general", label: "General" },
+  { key: "security", label: "Security" },
+  { key: "alerts", label: "Alerts" },
+  { key: "sharing", label: "Sharing" },
+  { key: "backup", label: "Backup" },
+  { key: "keys", label: "API keys" },
+  { key: "jobs", label: "Jobs" },
+  { key: "attribution", label: "Attribution" },
+  { key: "runtime", label: "Runtime" },
+];
+
+function tabHref(tab) {
+  return `/settings${qs({ tab })}`;
+}
+
+async function renderGeneral(host) {
+  const config = await api.get("/config");
+  host.innerHTML = `
+  <div class="grid g2">
+    ${card({ title: "Deployment", body: kv([
+      ["App mode", config.app_mode], ["Timezone", config.timezone],
+      ["Public URL", config.public_url || "—"], ["Auth enabled", config.auth_enabled ? "yes" : "open mode"],
+      ["Router auth", config.router_auth_enabled ? "enabled" : "open"],
+      ["Retention", config.retention_days ? `${config.retention_days} days` : "keep forever"],
+    ]) })}
+    ${card({ title: "Appearance", body: `<div class="stack" style="gap:12px">
+      ${field("Theme", `<div class="seg" id="theme-seg">
+        <button data-theme-value="dark">Dark</button>
+        <button data-theme-value="light">Light</button>
+        <button data-theme-value="auto">Auto</button></div>`)}
+      <div class="muted" style="font-size:12px">The choice is stored in this browser. Dark is the default.</div>
+      <div class="row"><button class="btn" id="sign-out">Sign out</button>
+        <button class="btn" id="reload-app">Reload app</button></div>
+    </div>` })}
+  </div>
+  <div style="margin-top:16px">${card({ title: "How NikTrack fits together", body: `
+    <div class="grid g3" style="gap:12px">
+      ${miniCard("Router", "OpenAI-compatible gateway. Every request carries attribution headers added by the OpenCode plugin.")}
+      ${miniCard("Tracker", "Immutable usage, projects, commits, sessions, budgets and features in PostgreSQL.")}
+      ${miniCard("NikTrack", "This UI: spend health first, then drill into any project, model, commit or request.")}
+    </div>` })}</div>`;
+
+  const current = localStorage.getItem("niktrack.theme") || "dark";
+  host.querySelectorAll("#theme-seg button").forEach((button) => {
+    button.classList.toggle("active", button.dataset.themeValue === current);
+    button.addEventListener("click", () => {
+      localStorage.setItem("niktrack.theme", button.dataset.themeValue);
+      window.dispatchEvent(new CustomEvent("niktrack:theme"));
+      host.querySelectorAll("#theme-seg button").forEach((item) =>
+        item.classList.toggle("active", item === button));
+    });
+  });
+  host.querySelector("#sign-out").addEventListener("click", async () => {
+    try { await api.post("/auth/logout"); window.location.assign("/"); }
+    catch (error) { toast(error.message, "err"); }
+  });
+  host.querySelector("#reload-app").addEventListener("click", () => window.location.reload());
+}
+
+function miniCard(title, body) {
+  return `<div class="card pad"><div class="eyebrow" style="margin-bottom:6px">${title}</div>
+    <div class="muted" style="font-size:12px">${body}</div></div>`;
+}
+
+async function renderSecurity(host) {
+  const [sessions] = await Promise.all([
+    api.get("/auth/sessions").catch(() => ({ sessions: [] })),
+    api.get("/auth/status").catch(() => ({})),
+  ]);
+  const rows = (sessions.sessions || []).map((session) => [
+    session.current ? `${pill("this device", "good")} <span class="mono">${session.ip || ""}</span>` : `<span class="mono">${session.ip || "—"}</span>`,
+    `<span class="truncate muted" style="display:block;max-width:320px">${session.user_agent || "—"}</span>`,
+    dateTime(session.created_at),
+    ago(session.last_seen_at),
+    dateTime(session.expires_at),
+    session.current ? "" : `<button class="btn sm danger" data-revoke="${session.id}">Revoke</button>`,
+  ]);
+  const sessionTable = table({
+    columns: [{ label: "Device" }, { label: "User agent" }, { label: "Created" }, { label: "Last seen" },
+      { label: "Expires" }, { label: "" }],
+    rows, compact: true,
+    empty: empty({ title: "No active sessions" }),
+  });
+  host.innerHTML = `
+  <div class="grid g2">
+    ${card({ title: "Password", body: `<div class="stack" style="gap:10px">
+      ${field("Current password", `<input id="pw-current" type="password" autocomplete="current-password">`)}
+      ${field("New password", `<input id="pw-new" type="password" autocomplete="new-password">`, "At least 10 characters.")}
+      ${field("Confirm new password", `<input id="pw-confirm" type="password" autocomplete="new-password">`)}
+      <div class="row"><button class="btn primary" id="pw-save">Change password</button>
+        <span class="muted" style="font-size:11px">Changing it signs out every other device.</span></div>
+    </div>` })}
+    ${card({ title: "Stronger sign-in", body: `<div class="stack" style="gap:12px">
+      ${stagedMethod("Passkeys", "WebAuthn with Touch ID / Windows Hello. Stored per device, no shared secret.", "Stage 2")}
+      ${stagedMethod("GitHub", "Link one GitHub account. Useful when you lose the password.", "Stage 3")}
+      <div class="muted" style="font-size:11.5px">Password + cookie is active today. The two cards above are the agreed next stages, not silent placeholders.</div>
+    </div>` })}
+  </div>
+  <div style="margin-top:16px">${card({ title: "Active sessions", meta: `${rows.length} device${rows.length === 1 ? "" : "s"}`,
+    body: sessionTable.html, flush: true })}</div>`;
+  bindTable(host, sessionTable);
+  host.querySelectorAll("[data-revoke]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (!(await confirmDialog({ title: "Revoke this session?", body: "That device has to sign in again.", confirmLabel: "Revoke", danger: true }))) return;
+      try { await api.del(`/auth/sessions/${button.dataset.revoke}`); toast("Session revoked"); window.dispatchEvent(new CustomEvent("niktrack:reload")); }
+      catch (error) { toast(error.message, "err"); }
+    });
+  });
+  host.querySelector("#pw-save").addEventListener("click", async () => {
+    const current = host.querySelector("#pw-current").value;
+    const next = host.querySelector("#pw-new").value;
+    const confirm = host.querySelector("#pw-confirm").value;
+    if (next !== confirm) { toast("New passwords do not match", "err"); return; }
+    try {
+      await api.post("/auth/password", { current, new: next });
+      toast("Password changed", "good");
+      host.querySelectorAll("input[type=password]").forEach((input) => { input.value = ""; });
+    } catch (error) { toast(error.message, "err"); }
+  });
+}
+
+function stagedMethod(title, body, stage) {
+  return `<div class="list-item" style="padding:12px 0">
+    <div class="li-main"><div class="li-title">${title} ${pill(stage, "warn")}</div>
+      <div class="li-sub">${body}</div></div>
+  </div>`;
+}
+
+async function renderAlerts(host) {
+  const data = await api.get("/settings/alerts");
+  const smtp = data.smtp || {};
+  const limits = data.thresholds || {};
+  host.innerHTML = `
+  <div class="grid g-side">
+    ${card({ title: "Email delivery", meta: smtp.enabled ? "enabled" : "disabled", body: `
+      <div class="stack" style="gap:10px">
+        <label class="row" style="font-size:12px"><input type="checkbox" id="smtp-enabled" ${smtp.enabled ? "checked" : ""}>
+          Send spend alerts by email</label>
+        <div class="field-row">
+          ${field("SMTP host", `<input id="smtp-host" value="${smtp.host || ""}" placeholder="smtp.example.com">`)}
+          ${field("Port", `<input id="smtp-port" type="number" value="${smtp.port || 587}">`)}
+          ${field("Security", select("smtp-security", [
+            { value: "starttls", label: "STARTTLS" }, { value: "ssl", label: "SSL/TLS" },
+            { value: "none", label: "None" }], smtp.security || "starttls"))}
+        </div>
+        <div class="field-row">
+          ${field("Username", `<input id="smtp-user" value="${smtp.username || ""}" autocomplete="off">`)}
+          ${field("Password", `<input id="smtp-pass" type="password" autocomplete="new-password"
+            placeholder="${smtp.has_password ? "unchanged" : "app password"}">`)}
+        </div>
+        <div class="field-row">
+          ${field("From", `<input id="smtp-sender" value="${smtp.sender || ""}" placeholder="niktrack@example.com">`)}
+          ${field("To", `<input id="smtp-recipient" value="${smtp.recipient || ""}" placeholder="you@example.com">`)}
+          ${field("Cooldown (hours)", `<input id="smtp-cooldown" type="number" value="${smtp.cooldown_hours || 20}">`)}
+        </div>
+        <div class="row"><button class="btn primary" id="smtp-save">Save</button>
+          <button class="btn" id="smtp-test">Send test email</button>
+          <button class="btn" id="smtp-send">Send pending alerts</button></div>
+        <div class="muted" style="font-size:11.5px">The password is stored in the tracker database. Prefer an app-specific password.</div>
+      </div>` })}
+    ${card({ title: "Thresholds", body: `<div class="stack" style="gap:10px">
+      ${field("Warn at % of budget", `<input id="th-warn" type="number" value="${limits.warn_pct ?? 80}">`)}
+      ${field("Outlier floor ($)", `<input id="th-floor" type="number" step="0.01" value="${limits.outlier_floor_usd ?? 0.25}">`, "Requests below this are never called outliers.")}
+      ${field("Hard outlier cap ($)", `<input id="th-cap" type="number" step="0.01" value="${limits.outlier_cap_usd ?? 2}">`, "Anything above this is always an outlier.")}
+      ${field("p99 multiplier", `<input id="th-ratio" type="number" step="0.1" value="${limits.outlier_min_ratio ?? 1}">`)}
+      ${field("Lookback (hours)", `<input id="th-hours" type="number" value="${limits.outlier_hours ?? 24}">`)}
+      <button class="btn" id="th-save">Save thresholds</button>
+    </div>` })}
+  </div>
+  <div style="margin-top:16px">${card({ title: "Delivery log", body: table({
+    columns: [{ label: "When" }, { label: "Kind" }, { label: "Channel" }, { label: "Status" }, { label: "Key" }],
+    rows: (data.log || []).map((entry) => [dateTime(entry.ts), entry.kind, entry.channel,
+      entry.status === "sent" ? pill("sent", "good") : pill(entry.status, "bad"),
+      `<span class="mono">${entry.dedupe_key}</span>`]),
+    compact: true, empty: empty({ title: "No emails sent yet" }),
+  }).html, flush: true })}</div>`;
+
+  const collect = () => ({
+    smtp: {
+      enabled: host.querySelector("#smtp-enabled").checked,
+      host: host.querySelector("#smtp-host").value.trim(),
+      port: Number(host.querySelector("#smtp-port").value),
+      security: host.querySelector("#smtp-security").value,
+      username: host.querySelector("#smtp-user").value.trim(),
+      password: host.querySelector("#smtp-pass").value,
+      sender: host.querySelector("#smtp-sender").value.trim(),
+      recipient: host.querySelector("#smtp-recipient").value.trim(),
+      cooldown_hours: Number(host.querySelector("#smtp-cooldown").value),
+    },
+  });
+  host.querySelector("#smtp-save").addEventListener("click", async () => {
+    try { await api.put("/settings/alerts", collect()); toast("Email settings saved", "good"); }
+    catch (error) { toast(error.message, "err"); }
+  });
+  host.querySelector("#smtp-test").addEventListener("click", async () => {
+    try {
+      await api.put("/settings/alerts", collect());
+      const result = await api.post("/settings/alerts/test");
+      toast(`Test email sent to ${result.recipient}`, "good");
+    } catch (error) { toast(error.message, "err"); }
+  });
+  host.querySelector("#smtp-send").addEventListener("click", async () => {
+    try {
+      const result = await api.post("/settings/alerts/send");
+      toast(result.sent ? `Sent ${result.sent} alert${result.sent === 1 ? "" : "s"}` : "Nothing pending", "good");
+    } catch (error) { toast(error.message, "err"); }
+  });
+  host.querySelector("#th-save").addEventListener("click", async () => {
+    try {
+      await api.put("/settings/alerts", { thresholds: {
+        warn_pct: Number(host.querySelector("#th-warn").value),
+        outlier_floor_usd: Number(host.querySelector("#th-floor").value),
+        outlier_cap_usd: Number(host.querySelector("#th-cap").value),
+        outlier_min_ratio: Number(host.querySelector("#th-ratio").value),
+        outlier_hours: Number(host.querySelector("#th-hours").value),
+      } });
+      toast("Thresholds saved", "good");
+    } catch (error) { toast(error.message, "err"); }
+  });
+}
+
+async function renderSharing(host) {
+  const [shares, projects] = await Promise.all([
+    api.get("/settings/shares"),
+    api.get("/projects?days=0"),
+  ]);
+  const list = shares.shares || [];
+  const projectOptions = (projects.projects || []).map((project) => ({ value: project.key, label: project.display_name }));
+  const rows = list.map((share) => [
+    `<a class="link mono" href="${projectPath(share.project_key)}" data-link>${share.project_key}</a>`,
+    `<span class="mono">${share.prefix}</span>`,
+    share.label || "—",
+    dateShort(share.created_at),
+    share.expires_at ? dateShort(share.expires_at) : "never",
+    share.last_viewed_at ? ago(share.last_viewed_at) : "never",
+    share.revoked_at ? pill("revoked", "bad") : pill("active", "good"),
+    share.revoked_at ? "" : `<button class="btn sm danger" data-revoke="${share.id}">Revoke</button>`,
+  ]);
+  const built = table({
+    columns: [{ label: "Project" }, { label: "Prefix" }, { label: "Label" }, { label: "Created" },
+      { label: "Expires" }, { label: "Last viewed" }, { label: "Status" }, { label: "" }],
+    rows, compact: true,
+    empty: empty({ title: "No share links", sub: "Create a read-only link for one project." }),
+  });
+  host.innerHTML = `
+  <div class="grid g-side">
+    ${card({ title: "Share links", meta: `${list.filter((item) => !item.revoked_at).length} active`,
+      body: built.html, flush: true,
+      note: "A link exposes one project: summary, weekly and monthly intervals, features, commits and sessions." })}
+    ${card({ title: "Create a link", body: `<div class="stack" style="gap:10px">
+      ${field("Project", select("share-project", projectOptions, ""))}
+      ${field("Label", `<input id="share-label" placeholder="e.g. for Nik">`)}
+      ${field("Expires", `<input id="share-expires" type="date">`, "Optional.")}
+      <button class="btn primary" id="share-create">Create link</button>
+      <div id="share-result"></div>
+    </div>` })}
+  </div>`;
+  bindTable(host, built);
+  host.querySelectorAll("[data-revoke]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (!(await confirmDialog({ title: "Revoke this link?", body: "It stops working immediately.", confirmLabel: "Revoke", danger: true }))) return;
+      try { await api.del(`/settings/shares/${button.dataset.revoke}`); toast("Link revoked"); window.dispatchEvent(new CustomEvent("niktrack:reload")); }
+      catch (error) { toast(error.message, "err"); }
+    });
+  });
+  host.querySelector("#share-create").addEventListener("click", async () => {
+    const projectKey = host.querySelector("#share-project").value;
+    if (!projectKey) { toast("Pick a project", "err"); return; }
+    try {
+      const result = await api.post("/settings/shares", {
+        project_key: projectKey,
+        label: host.querySelector("#share-label").value.trim() || undefined,
+        expires_at: host.querySelector("#share-expires").value || undefined,
+      });
+      const url = result.share.absolute_url;
+      host.querySelector("#share-result").innerHTML = `<div class="field" style="margin-top:8px">
+        <label>Read-only link</label>
+        <div class="row"><input readonly value="${url.replace(/"/g, "&quot;")}" id="new-share-url">
+        <button class="btn sm" id="copy-share">Copy</button></div>
+        <span class="hint">The full token is only shown once.</span></div>`;
+      host.querySelector("#copy-share").addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(url); toast("Copied", "good"); }
+        catch { host.querySelector("#new-share-url").select(); }
+      });
+    } catch (error) { toast(error.message, "err"); }
+  });
+}
+
+async function renderBackup(host) {
+  const projects = await api.get("/projects?days=0").catch(() => ({ projects: [] }));
+  const projectOptions = [{ value: "", label: "All projects" },
+    ...(projects.projects || []).map((project) => ({
+      value: project.key, label: project.display_name || project.key,
+    }))];
+  host.innerHTML = `
+  <div class="grid g2">
+    ${card({ title: "Export a backup", meta: "WakaTime heartbeats",
+      body: `<div class="stack" style="gap:10px">
+        ${field("Range", select("backup-range", [
+          { value: "0", label: "All time" }, { value: "365", label: "Last 12 months" },
+          { value: "90", label: "Last 90 days" }, { value: "30", label: "Last 30 days" },
+        ], "0"))}
+        ${field("Project", select("backup-project", projectOptions, ""))}
+        <div class="row"><button class="btn primary" id="backup-json">Download JSON</button>
+          <button class="btn" id="backup-csv">Download CSV</button></div>
+        <span class="hint">JSON keeps project keys and metadata for an exact round trip. CSV is the portable WakaTime-style column set. The download includes file, language, branch, editor and duration.</span>
+      </div>` })}
+    ${card({ title: "Import existing data", meta: "JSON or CSV",
+      body: `<div class="stack" style="gap:10px">
+        <input id="backup-file" type="file" accept=".json,.csv,application/json,text/csv">
+        <div class="row"><button class="btn" id="backup-preview">Preview</button>
+          <button class="btn primary" id="backup-import">Import heartbeats</button></div>
+        <div id="backup-result"></div>
+        <span class="hint">Upload a NikTrack export, a WakaTime heartbeat array, a <span class="mono">{"data": […]}</span> response or a CSV with a <span class="mono">time</span> column. Duplicate heartbeats are skipped, so importing the same file twice is safe. Maximum 20 MB.</span>
+      </div>` })}
+  </div>
+  <div style="margin-top:16px">${card({ title: "What gets restored", body: `
+    <div class="grid g3" style="gap:12px">
+      ${miniCard("Coding time", "Heartbeats drive human time, project activity, heatmaps and the calendar.")}
+      ${miniCard("Projects", "Unknown project names are created automatically; existing keys and aliases are reused.")}
+      ${miniCard("Not model spend", "WakaTime backups contain editor activity, not LLM requests. Router usage stays untouched.")}
+    </div>` })}</div>`;
+
+  const download = (format) => {
+    const params = qs({
+      format,
+      days: host.querySelector("#backup-range").value,
+      project_key: host.querySelector("#backup-project").value,
+    });
+    const anchor = document.createElement("a");
+    anchor.href = apiPath(`/settings/backups/wakatime${params}`);
+    anchor.download = "";
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+  };
+  host.querySelector("#backup-json").addEventListener("click", () => download("json"));
+  host.querySelector("#backup-csv").addEventListener("click", () => download("csv"));
+
+  const resultHost = host.querySelector("#backup-result");
+  const showResult = (result) => {
+    const heading = result.dry_run ? "Preview only — nothing written" : "Import complete";
+    const errors = result.errors || [];
+    const errorTable = errors.length ? table({
+      columns: [{ label: "Row", num: true }, { label: "Problem" }],
+      rows: errors.map((item) => [item.row ? integer(item.row) : "—",
+        `<span class="mono">${esc(item.error)}</span>`]),
+      compact: true,
+    }).html : "";
+    resultHost.innerHTML = `<div class="card pad" style="margin-top:2px">
+      <div class="eyebrow">${heading}</div>
+      <div class="row" style="gap:6px;margin:8px 0">
+        ${pill(`${integer(result.parsed)} parsed`)}
+        ${pill(`${integer(result.valid)} valid`, "good")}
+        ${pill(result.dry_run
+          ? `${integer(result.would_import)} would import`
+          : `${integer(result.imported)} imported`, "good")}
+        ${pill(`${integer(result.skipped)} skipped`, result.skipped ? "warn" : "")}
+        ${result.duplicates ? pill(`${integer(result.duplicates)} duplicates`) : ""}
+      </div>
+      ${(result.projects || []).length ? `<div class="muted" style="font-size:12px;margin-bottom:8px">Projects: <span class="mono">${result.projects.map((key) => esc(key)).join(", ")}</span></div>` : ""}
+      ${errorTable}
+    </div>`;
+  };
+  const runImport = async (dryRun) => {
+    const file = host.querySelector("#backup-file").files[0];
+    if (!file) { toast("Choose a backup file first", "err"); return; }
+    if (file.size > 20 * 1024 * 1024) { toast("Backup is larger than 20 MB", "err"); return; }
+    try {
+      const text = await file.text();
+      const type = /\.csv$/i.test(file.name) || file.type.includes("csv")
+        ? "text/csv" : "application/json";
+      const result = await api.upload(
+        `/settings/backups/wakatime${qs({ dry_run: dryRun ? 1 : undefined })}`,
+        text, type);
+      showResult(result);
+      if (!dryRun) {
+        toast(result.imported
+          ? `Imported ${integer(result.imported)} heartbeats`
+          : "No new heartbeats to import",
+        result.imported ? "good" : "");
+      }
+    } catch (error) { toast(error.message, "err"); }
+  };
+  host.querySelector("#backup-preview").addEventListener("click", () => runImport(true));
+  host.querySelector("#backup-import").addEventListener("click", () => runImport(false));
+}
+
+async function renderKeys(host) {
+  let data;
+  try { data = await api.get("/keys"); }
+  catch (error) {
+    host.innerHTML = card({ title: "API keys", body: errorBox(error, `<a class="btn" href="/settings?tab=security" data-link>Check security</a>`) });
+    return;
+  }
+  const keys = data.keys || [];
+  const rows = keys.map((key) => [
+    `<div class="stack" style="gap:1px"><span class="primary">${key.name}</span>
+      <span class="sub mono">${key.prefix}</span></div>`,
+    `<span class="mono">${key.scope}</span>`,
+    dateShort(key.created_at),
+    key.last_used_at ? ago(key.last_used_at) : "never",
+    key.revoked_at ? pill("revoked", "bad") : key.expires_at && new Date(key.expires_at) < new Date() ? pill("expired", "bad") : pill("active", "good"),
+    key.revoked_at ? "" : `<button class="btn sm danger" data-revoke="${key.id}">Revoke</button>`,
+  ]);
+  const built = table({
+    columns: [{ label: "Name" }, { label: "Scope" }, { label: "Created" }, { label: "Last used" },
+      { label: "Status" }, { label: "" }],
+    rows, compact: true, empty: empty({ title: "No keys yet", sub: "Create one for the OpenCode plugin, git hook or editor." }),
+  });
+  host.innerHTML = card({ title: "Keys", meta: `${keys.length} keys`,
+    actions: `<button class="btn sm primary" id="new-key">Create key</button>`,
+    body: built.html, flush: true,
+    note: "Long-lived credentials for automation. Browsers use the owner password instead. The full secret is shown only once." });
+  bindTable(host, built);
+  host.querySelectorAll("[data-revoke]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (!(await confirmDialog({ title: "Revoke this key?", body: "Any client using it stops working now.", confirmLabel: "Revoke", danger: true }))) return;
+      try { await api.del(`/keys/${button.dataset.revoke}`); toast("Key revoked"); window.dispatchEvent(new CustomEvent("niktrack:reload")); }
+      catch (error) { toast(error.message, "err"); }
+    });
+  });
+  host.querySelector("#new-key").addEventListener("click", () => {
+    modal({
+      title: "Create API key",
+      body: `<div class="stack" style="gap:12px">
+        ${field("Name", `<input id="key-name" placeholder="OpenCode on laptop">`)}
+        ${field("Scope", select("key-scope", [
+          { value: "hook", label: "hook — commits and snapshots" },
+          { value: "editor", label: "editor — heartbeats and writes" },
+          { value: "read", label: "read — dashboards only" },
+          { value: "router", label: "router — inference only" },
+          { value: "admin", label: "admin — everything" }], "hook"))}
+        ${field("Expires", `<input id="key-expires" type="date">`, "Optional.")}
+      </div>`,
+      actions: [{ label: "Cancel" }, { label: "Create", class: "primary", onClick: async (root) => {
+        try {
+          const result = await api.post("/keys", {
+            name: root.querySelector("#key-name").value.trim(),
+            scope: root.querySelector("#key-scope").value,
+            expires_at: root.querySelector("#key-expires").value || undefined,
+          });
+          modal({
+            title: "Copy your key now",
+            subtitle: "It will not be shown again.",
+            body: `<div class="field"><label>API key</label>
+              <div class="row"><input readonly value="${result.key}">
+              <button class="btn sm" id="copy-key">Copy</button></div></div>`,
+            actions: [{ label: "Done" }],
+            onClose: () => window.dispatchEvent(new CustomEvent("niktrack:reload")),
+          });
+          const copy = document.getElementById("modals").querySelector("#copy-key");
+          copy.addEventListener("click", async () => {
+            try { await navigator.clipboard.writeText(result.key); toast("Copied", "good"); }
+            catch { document.getElementById("modals").querySelector("input").select(); }
+          });
+        } catch (error) { toast(error.message, "err"); return false; }
+      } }],
+    });
+  });
+}
+
+async function renderJobs(host) {
+  const data = await api.get("/jobs");
+  const jobs = data.jobs || [];
+  const rows = jobs.map((job) => [
+    `<span class="mono">${job.name}</span>`,
+    job.base_preset || "—",
+    `<span class="mono">${JSON.stringify(job.min_scores || {})}</span>`,
+    job.max_latency_p95_ms ? `${integer(job.max_latency_p95_ms)} ms` : "—",
+    job.min_success_rate != null ? pct(job.min_success_rate * 100) : "—",
+    job.on_no_match || "error",
+    job.source === "yaml" ? pill("default") : pill("override", "good"),
+  ]);
+  const built = table({
+    columns: [{ label: "Job" }, { label: "Base preset" }, { label: "Min scores" },
+      { label: "p95 limit", num: true }, { label: "Success floor", num: true }, { label: "No match" }, { label: "Source" }],
+    rows, compact: true, empty: empty({ title: "No job profiles", sub: "Jobs map an x-oc-job header to routing constraints." }),
+  });
+  host.innerHTML = card({ title: "Job profiles", meta: `${jobs.length} profiles`,
+    actions: `<button class="btn sm" id="job-export">Export</button>
+      <button class="btn sm" id="job-import">Import</button>
+      <button class="btn sm primary" id="job-new">New job</button>`,
+    body: built.html, flush: true,
+    note: "Jobs are kept for compatibility with orchestrators; the routing design is being revised." })
+    + `<div style="margin-top:16px" id="job-editor"></div>`;
+  const editor = host.querySelector("#job-editor");
+  const openEditor = (job = {}) => {
+    editor.innerHTML = card({ title: job.name ? `Edit ${job.name}` : "New job", body: `<div class="stack" style="gap:10px">
+      <div class="field-row">
+        ${field("Job name", `<input id="job-name" value="${job.name || ""}" placeholder="x-oc-job value">`)}
+        ${field("Base preset", `<input id="job-base" value="${job.base_preset || "medium"}">`)}
+        ${field("No match", select("job-nomatch", [
+          { value: "error", label: "error" }, { value: "fallback", label: "fallback" },
+          { value: "cheapest", label: "cheapest" }], job.on_no_match || "error"))}
+      </div>
+      <div class="field-row">
+        ${field("Min scores (JSON)", `<input id="job-scores" value='${JSON.stringify(job.min_scores || {})}'>`)}
+        ${field("Max p95 ms", `<input id="job-latency" type="number" value="${job.max_latency_p95_ms || ""}">`)}
+        ${field("Min success 0-1", `<input id="job-success" type="number" step="0.01" value="${job.min_success_rate ?? ""}">`)}
+      </div>
+      <div class="row"><button class="btn primary" id="job-save">Save</button>
+        <button class="btn" id="job-preview">Preview routing</button></div>
+      <textarea id="job-prompt" placeholder="Prompt to test routing"></textarea>
+      <div id="job-result"></div>
+    </div>` });
+    editor.querySelector("#job-save").addEventListener("click", async () => {
+      let scores = {};
+      try { scores = JSON.parse(editor.querySelector("#job-scores").value || "{}"); }
+      catch { toast("Min scores must be JSON", "err"); return; }
+      const name = editor.querySelector("#job-name").value.trim();
+      if (!name) { toast("Name the job", "err"); return; }
+      try {
+        await api.put(`/jobs/${encodeURIComponent(name)}`, {
+          name, base_preset: editor.querySelector("#job-base").value.trim() || "medium",
+          min_scores: scores,
+          max_latency_p95_ms: editor.querySelector("#job-latency").value ? Number(editor.querySelector("#job-latency").value) : null,
+          min_success_rate: editor.querySelector("#job-success").value ? Number(editor.querySelector("#job-success").value) : null,
+          on_no_match: editor.querySelector("#job-nomatch").value,
+        });
+        toast("Job saved", "good");
+        window.dispatchEvent(new CustomEvent("niktrack:reload"));
+      } catch (error) { toast(error.message, "err"); }
+    });
+    editor.querySelector("#job-preview").addEventListener("click", async () => {
+      try {
+        const result = await api.post("/jobs/preview", {
+          job: editor.querySelector("#job-name").value.trim() || null,
+          prompt: editor.querySelector("#job-prompt").value,
+          base_preset: editor.querySelector("#job-base").value.trim() || "medium",
+          min_scores: JSON.parse(editor.querySelector("#job-scores").value || "{}"),
+        });
+        editor.querySelector("#job-result").innerHTML = `<div class="card pad" style="margin-top:8px">
+          <div class="eyebrow">Would route to</div>
+          <div class="mono" style="margin:4px 0 10px">${result.would_route || "(none)"}</div>
+          ${table({ columns: [{ label: "Candidate" }, { label: "Score", num: true }, { label: "$/1M", num: true }],
+            rows: (result.candidates || []).map((item) => [`<span class="mono">${item.model}</span>`,
+              `<span class="num">${Number(item.score).toFixed(2)}</span>`,
+              `<span class="num">${usd(item.blended_cost, { precise: true })}</span>`]), compact: true }).html}
+        </div>`;
+      } catch (error) { toast(error.message, "err"); }
+    });
+  };
+  bindTable(host, built, (row) => {
+    const index = [...row.parentElement.children].indexOf(row);
+    if (jobs[index]) openEditor(jobs[index]);
+  });
+  host.querySelector("#job-new").addEventListener("click", () => openEditor());
+  host.querySelector("#job-export").addEventListener("click", async () => {
+    try {
+      const result = await api.get("/jobs/export");
+      const blob = new Blob([JSON.stringify(result, null, 2)], { type: "application/json" });
+      const anchor = document.createElement("a");
+      anchor.href = URL.createObjectURL(blob);
+      anchor.download = "niktrack-jobs.json";
+      anchor.click();
+    } catch (error) { toast(error.message, "err"); }
+  });
+  host.querySelector("#job-import").addEventListener("click", () => {
+    modal({
+      title: "Import jobs",
+      body: `<textarea id="jobs-json" placeholder="Paste exported JSON" style="min-height:160px"></textarea>`,
+      actions: [{ label: "Cancel" }, { label: "Import", class: "primary", onClick: async (root) => {
+        try {
+          await api.post("/jobs/import", root.querySelector("#jobs-json").value);
+          toast("Jobs imported", "good");
+          window.dispatchEvent(new CustomEvent("niktrack:reload"));
+        } catch (error) { toast(error.message, "err"); return false; }
+      } }],
+    });
+  });
+}
+
+async function renderAttribution(host) {
+  const [config, rejected] = await Promise.all([
+    api.get("/config"),
+    api.get("/rejected?limit=50").catch(() => ({ rejected: [] })),
+  ]);
+  const headers = [
+    ["x-oc-kind", "primary, compaction, title, generate"], ["x-oc-session", "OpenCode session id"],
+    ["x-oc-project", "stable project id"], ["x-oc-project-root", "canonical project directory"],
+    ["x-oc-session-directory", "per-session working directory"], ["x-oc-device", "hostname"],
+    ["x-oc-tool", "opencode, vscode, cursor, cli"], ["x-oc-branch", "current branch"],
+    ["x-oc-no-git", "set to 1 when not in git"], ["x-oc-git-head", "current commit SHA"],
+    ["x-oc-job / x-oc-agent", "job profile and agent"],
+  ];
+  const rejectedTable = table({
+    columns: [{ label: "When" }, { label: "Session" }, { label: "Project" }, { label: "Missing" }],
+    rows: (rejected.rejected || []).map((row) => [dateTime(row.ts),
+      `<span class="mono">${(row.session_id || "—").slice(0, 12)}</span>`,
+      row.project_key || "—", `<span class="mono">${(row.missing || []).join(", ")}</span>`]),
+    compact: true, empty: empty({ title: "No rejected requests", sub: "Attribution is complete." }),
+  });
+  host.innerHTML = `
+  <div class="stat-grid">
+    ${stat({ label: "Mode", value: config.attribution_mode, sub: config.attribution_mode === "enforce" ? "missing headers are rejected" : "missing headers are recorded" })}
+    ${stat({ label: "Rejected", value: integer((rejected.rejected || []).length), sub: "most recent 50" })}
+    ${stat({ label: "Timezone", value: config.timezone, sub: "day boundaries" })}
+  </div>
+  <div class="grid g2" style="margin-top:16px">
+    ${card({ title: "Required headers", body: table({
+      columns: [{ label: "Header" }, { label: "Meaning" }],
+      rows: headers.map(([header, meaning]) => [`<span class="mono">${header}</span>`, meaning]),
+      compact: true,
+    }).html, flush: true })}
+    ${card({ title: "Install the client", body: `<div class="stack" style="gap:12px">
+      ${installStep("OpenCode", "Install the router-tags plugin from <span class=\"mono\">integrations/opencode</span>. It adds every header and snapshots git state automatically.")}
+      ${installStep("Git hook", `Run <span class="mono">curl -fsSL …/integrations/git/install-hook.sh | sh</span> inside a repository. Commits are queued offline and retried.`)}
+      ${installStep("VS Code", `Install the official WakaTime extension, point its API URL at <span class="mono">${config.public_url || location.origin}</span>, and use an editor key.`)}
+    </div>` })}
+  </div>
+  <div style="margin-top:16px">${card({ title: "Missing attribution", body: rejectedTable.html, flush: true })}</div>`;
+}
+
+function installStep(title, body) {
+  return `<div><div class="eyebrow" style="margin-bottom:3px">${title}</div>
+    <div class="muted" style="font-size:12px">${body}</div></div>`;
+}
+
+async function renderRuntime(host) {
+  const [config, refresh, health] = await Promise.all([
+    api.get("/config"),
+    api.get("/refresh"),
+    fetch("/healthz").then((response) => response.ok ? response.json() : { status: "unavailable" }).catch(() => ({ status: "unreachable" })),
+  ]);
+  const configRows = Object.entries(config).map(([key, value]) => [`<span class="mono">${key}</span>`, `<span class="mono">${String(value)}</span>`]);
+  host.innerHTML = `
+  <div class="grid g-side">
+    ${card({ title: "Runtime", meta: health.status || "unknown", body: table({
+      columns: [{ label: "Setting" }, { label: "Value" }], rows: configRows, compact: true }).html, flush: true })}
+    ${card({ title: "Maintenance", body: `<div class="stack" style="gap:10px">
+      <button class="btn primary" id="do-refresh">Refresh models, costs &amp; benchmarks</button>
+      <div class="muted" style="font-size:11.5px">Runs the refresh pipeline and records every source in the runs table.</div>
+      <a class="btn" href="/models?tab=catalog" data-link>Open catalog editor</a>
+      <a class="btn" href="/models?tab=benchmarks" data-link>Open benchmark scores</a>
+    </div>` })}
+  </div>
+  <div style="margin-top:16px">${card({ title: "Refresh runs", body: table({
+    columns: [{ label: "Source" }, { label: "Status" }, { label: "Started" }, { label: "Finished" }, { label: "Counts" }],
+    rows: (refresh.runs || []).map((run) => [run.source,
+      run.status === "ok" ? pill("ok", "good") : pill(run.status, "bad"),
+      dateTime(run.started_at), dateTime(run.finished_at),
+      `<span class="mono">${JSON.stringify(run.counts || {})}</span>`]),
+    compact: true, empty: empty({ title: "No refresh runs yet" }),
+  }).html, flush: true })}</div>`;
+  host.querySelector("#do-refresh").addEventListener("click", async () => {
+    try { await api.post("/refresh"); toast("Refresh started", "good"); }
+    catch (error) { toast(error.message, "err"); }
+  });
+}
+
+export async function render(host, ctx) {
+  const tab = TABS.some((item) => item.key === ctx.params.tab) ? ctx.params.tab : "general";
+  const tabs = `<div class="tabs">${TABS.map((item) =>
+    `<a href="${tabHref(item.key)}" data-link class="${tab === item.key ? "active" : ""}">${item.label}</a>`).join("")}</div>`;
+  host.innerHTML = pageHead({
+    eyebrow: "Admin",
+    title: "Settings",
+    subtitle: "One owner account, one place for credentials, alerts and the router catalog.",
+  }) + tabs + `<div id="settings-body"></div>`;
+  const body = host.querySelector("#settings-body");
+  if (tab === "security" || tab === "keys") {
+    // these tabs render their own page heads
+  }
+  if (tab === "general") await renderGeneral(body);
+  if (tab === "security") await renderSecurity(body);
+  if (tab === "alerts") await renderAlerts(body);
+  if (tab === "sharing") await renderSharing(body);
+  if (tab === "backup") await renderBackup(body);
+  if (tab === "keys") await renderKeys(body);
+  if (tab === "jobs") await renderJobs(body);
+  if (tab === "attribution") await renderAttribution(body);
+  if (tab === "runtime") await renderRuntime(body);
+}

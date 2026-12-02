@@ -208,7 +208,9 @@ def test_gateway_usage_history_and_work_api(tmp_path, stub, monkeypatch, postgre
             "days": 30, "project": "project-a",
         })).json()
         assert history["work"]["human"] == {"seconds": 120, "events": 1}
-        assert run(client.get("/dashboard/history")).status_code == 200
+        history_page = run(client.get("/dashboard/history", follow_redirects=False))
+        assert history_page.status_code == 308
+        assert history_page.headers["location"] == "/spend"
     finally:
         run(client.aclose())
         db = PostgresUsage(postgres_url)

@@ -1,0 +1,588 @@
+import { api } from "../api.js";
+import {
+  card, pageHead, stat, pill, dot, ring, bar, table, bindTable, empty, modal, toast,
+  openInspector, kv, field, select, lineChart, bindChart, heatmap, errorBox, confirmDialog,
+} from "../ui.js";
+import {
+  usd, compact, dur, ago, pct, integer, budgetTone, budgetLabel, projectPath,
+  rangeDays, dayLabel, weekLabel, monthLabel, dateTime, dateShort, shortKey, qs,
+  sharePath, addDays, isoDay,
+} from "../lib.js";
+import { navigate } from "../router.js";
+
+const TABS = [
+  { key: "overview", label: "Overview" },
+  { key: "commits", label: "Commits" },
+  { key: "features", label: "Features" },
+  { key: "sessions", label: "Sessions" },
+  { key: "budgets", label: "Budgets" },
+];
+
+function tabHref(key, tab, range) {
+  return projectPath(key, { tab, range });
+}
+
+async function openCommit(key, sha, reload) {
+  try {
+    const detail = await api.get(`/commit?key=${encodeURIComponent(key)}&sha=${encodeURIComponent(sha)}`);
+    const usageRows = (detail.usage || []).map((item) => [
+      `<span class="mono">${item.model || "—"}</span>`,
+      `<span class="num">${compact((item.tokens_in || 0) + (item.tokens_out || 0))}</span>`,
+      `<span class="num">${usd(item.cost_usd)}</span>`,
+      `<span class="muted">${dateTime(item.ts)}</span>`,
+    ]);
+    const usage = table({
+      columns: [{ label: "Model" }, { label: "Tokens", num: true }, { label: "Cost", num: true }, { label: "When" }],
+      rows: usageRows, compact: true,
+      empty: empty({ title: "No attributed requests", sub: "Commit attribution found no matching usage." }),
+    });
+    openInspector({
+      title: (detail.message || detail.sha || "Commit").split("\n")[0],
+      subtitle: `<span class="mono">${(detail.sha || sha).slice(0, 10)}</span> · ${detail.branch || "no branch"} · ${dateTime(detail.committed_at)}`,
+      body: `
+        <div class="stat-grid" style="grid-template-columns:repeat(2,1fr)">
+          ${stat({ label: "AI cost", value: usd(detail.ai_cost || 0) })}
+          ${stat({ label: "Requests", value: integer(detail.ai_requests || 0) })}
+          ${stat({ label: "Insertions", value: integer(detail.insertions || 0), sub: `+${integer(detail.insertions || 0)}` })}
+          ${stat({ label: "Deletions", value: integer(detail.deletions || 0), sub: `−${integer(detail.deletions || 0)}` })}
+        </div>
+        ${kv([
+          ["Author", detail.author || "—"],
+          ["Branch", detail.branch || "—"],
+          ["Confidence", detail.confidence != null ? `${Math.round(Number(detail.confidence) * 100)}%` : "—"],
+          ["Files", integer(detail.files_changed || detail.files || 0)],
+        ])}
+        <div><div class="eyebrow" style="margin-bottom:8px">Attributed requests</div>${usage.html}</div>`,
+      actions: `<button class="btn sm" data-recompute>Recompute attribution</button>
+        <span class="muted" style="font-size:11px">Safe: usage history is immutable.</span>`,
+      onMount: (panel) => {
+        const button = panel.querySelector("[data-recompute]");
+        button.addEventListener("click", async () => {
+          button.disabled = true;
+          try {
+            await api.post(`/commit/recompute?key=${encodeURIComponent(key)}&sha=${encodeURIComponent(sha)}`);
+            toast("Commit attribution recomputed", "good");
+            reload();
+          } catch (error) {
+            toast(error.message, "err");
+          } finally {
+            button.disabled = false;
+          }
+        });
+      },
+    });
+  } catch (error) {
+    toast(error.message, "err");
+  }
+}
+
+async function openFeature(featureId, days) {
+  try {
+    const data = await api.get(`/features/${featureId}?days=${days}`);
+    const feature = data.feature;
+    const bucketTable = (rows, formatter) => table({
+      columns: [{ label: "Period" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Cost", num: true }],
+      rows: rows.slice(-12).map((row) => [formatter(row.bucket), `<span class="num">${integer(row.requests)}</span>`,
+        `<span class="num">${compact(row.tokens)}</span>`, `<span class="num">${usd(row.cost)}</span>`]),
+      compact: true,
+      empty: empty({ title: "No spend yet" }),
+    });
+    const weekly = bucketTable(data.weekly, weekLabel);
+    const monthly = bucketTable(data.monthly, monthLabel);
+    const branches = table({
+      columns: [{ label: "Branch" }, { label: "Requests", num: true }, { label: "Cost", num: true }],
+      rows: data.branches.map((row) => [`<span class="mono">${row.name}</span>`,
+        `<span class="num">${integer(row.requests)}</span>`, `<span class="num">${usd(row.cost)}</span>`]),
+      compact: true,
+      empty: empty({ title: "No branches linked" }),
+    });
+    openInspector({
+      title: feature.name,
+      subtitle: `${feature.slug} · ${(feature.links || []).length} link(s)`,
+      body: `<div class="stat-grid" style="grid-template-columns:repeat(2,1fr)">
+        ${stat({ label: "Spend", value: usd(data.totals.cost), sub: `last ${days} days` })}
+        ${stat({ label: "Requests", value: integer(data.totals.requests) })}
+      </div>
+      ${card({ title: "Weekly", body: weekly.html, flush: true, class: "pad" })}
+      ${card({ title: "Monthly", body: monthly.html, flush: true, class: "pad" })}
+      ${card({ title: "Branches", body: branches.html, flush: true, class: "pad" })}`,
+      actions: `<a class="btn sm" href="/spend?range=${days}d" data-link>Open spend</a>`,
+    });
+  } catch (error) {
+    toast(error.message, "err");
+  }
+}
+
+function renderOverview(project, budgetCheck, days) {
+  const budgets = (budgetCheck.budgets || []);
+  const cells = (project.calendar || {}).cells || [];
+  const chart = lineChart(cells.map((cell) => ({ date: cell.date, cost: cell.cost, tokens: cell.tokens, requests: cell.requests })),
+    { hrefFor: (row) => `/spend?day=${row.date}`, height: 220 });
+  const models = table({
+    columns: [{ label: "Model" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Cost", num: true }],
+    rows: (project.models || []).map((row) => [
+      `<a class="link" href="/models?model=${encodeURIComponent(row.model)}" data-link><span class="mono">${row.model || "—"}</span></a>`,
+      `<span class="num">${integer(row.requests)}</span>`, `<span class="num">${compact(row.tokens)}</span>`,
+      `<span class="num">${usd(row.cost)}</span>`]),
+    empty: empty({ title: "No models used" }),
+  });
+  const branches = table({
+    columns: [{ label: "Branch" }, { label: "Requests", num: true }, { label: "Tokens", num: true },
+      { label: "Cost", num: true }, { label: "Last seen" }],
+    rows: (project.branches || []).map((row) => [`<span class="mono">${row.branch || "—"}</span>`,
+      `<span class="num">${integer(row.requests)}</span>`, `<span class="num">${compact(row.tokens)}</span>`,
+      `<span class="num">${usd(row.cost)}</span>`, `<span class="muted">${ago(row.last_seen)}</span>`]),
+    empty: empty({ title: "No branches" }),
+  });
+  const files = table({
+    columns: [{ label: "File" }, { label: "Touches", num: true }, { label: "+", num: true }, { label: "−", num: true }],
+    rows: (project.files || []).slice(0, 12).map((row) => [`<span class="mono">${row.path}</span>`,
+      `<span class="num">${integer(row.touches)}</span>`, `<span class="num" style="color:var(--good)">${integer(row.additions)}</span>`,
+      `<span class="num" style="color:var(--bad)">${integer(row.deletions)}</span>`]),
+    compact: true,
+    empty: empty({ title: "No file churn", sub: "Install the git hook to record changed files." }),
+  });
+  const budgetRings = budgets.length ? `<div class="list">${budgets.map((budget) => {
+    const tone = budgetTone(budget.pct, budget.warn_pct);
+    return `<div class="list-item">
+      <div class="li-main"><div class="li-title">${budget.metric} · ${budget.period}
+        ${budget.branch ? `<span class="pill">${budget.branch}</span>` : ""}</div>
+        <div class="li-sub">${usd(budget.used)} of ${budget.metric === "cost" ? usd(budget.limit) : integer(budget.limit)}
+          · projected ${pct(budget.projected_pct)}</div></div>
+      ${ring(budget.pct, tone)}
+    </div>`;
+  }).join("")}</div>` : empty({ title: "No budget set", sub: "Add one in the Budgets tab to get alerts before you overspend.",
+    action: `<a class="btn sm" href="${tabHref(project.project.key, "budgets", `${days}d`)}" data-link>Add a budget</a>` });
+
+  const uncommitted = (project.uncommitted || {}).branches || [];
+  const uncommittedCost = uncommitted.reduce((total, row) => total + Number(row.cost || 0), 0);
+
+  return `
+  <div class="stat-grid">
+    ${stat({ label: "Spend", value: usd(project.totals.cost), sub: `${integer(project.totals.requests)} requests` })}
+    ${stat({ label: "Active time", value: dur(project.totals.active_s), sub: "human + AI" })}
+    ${stat({ label: "Commits", value: integer(project.totals.commits), sub: `${(project.commits || []).length} loaded` })}
+    ${stat({ label: "Uncommitted", value: usd(uncommittedCost), sub: `${uncommitted.length} branch${uncommitted.length === 1 ? "" : "es"} with unattributed work` })}
+    ${stat({ label: "Budget", value: budgets.length ? budgetLabel((budgetCheck.budgets.some((b) => b.pct >= 100) ? "over" : budgetCheck.budgets.some((b) => b.pct >= b.warn_pct) ? "warning" : "ok")) : "not set",
+      sub: budgets.length ? `${budgets.length} budget${budgets.length === 1 ? "" : "s"}` : "open the Budgets tab" })}
+  </div>
+  <div class="grid g-side" style="margin-top:16px">
+    ${card({ title: "Spend over time", meta: `last ${days} days`, body: chart })}
+    ${card({ title: "Budgets", body: budgetRings, flush: true })}
+  </div>
+  <div class="grid g2" style="margin-top:16px">
+    ${card({ title: "Models", body: models.html, flush: true })}
+    ${card({ title: "Branches", body: branches.html, flush: true })}
+  </div>
+  <div class="grid g2" style="margin-top:16px">
+    ${card({ title: "Work rhythm", meta: "last 28 days", body: heatmap((project.heatmap || {}).cells || []) })}
+    ${card({ title: "Files touched", meta: "by churn", body: files.html, flush: true })}
+  </div>`;
+}
+
+function renderCommits(project) {
+  const built = table({
+    columns: [{ label: "Commit" }, { label: "Branch" }, { label: "AI cost", num: true },
+      { label: "Tokens", num: true }, { label: "Committed" }],
+    rows: (project.commits || []).map((commit) => [
+      `<div class="stack" style="gap:1px"><span class="primary">${(commit.message || "").split("\n")[0] || "(no message)"}</span>
+        <span class="sub mono">${(commit.sha || "").slice(0, 10)}</span></div>`,
+      `<span class="mono">${commit.branch || "—"}</span>`,
+      `<span class="num">${usd((commit.ai || {}).cost || 0)}</span>`,
+      `<span class="num">${compact((commit.ai || {}).tokens || 0)}</span>`,
+      `<span class="muted">${dateTime(commit.committed_at)}</span>`,
+    ]),
+    onRow: (row, event) => {
+      const index = [...event.currentTarget.parentElement.children].indexOf(event.currentTarget);
+      const commit = (project.commits || [])[index];
+      if (commit) openCommit(project.project.key, commit.sha, () => window.dispatchEvent(new PopStateEvent("popstate")));
+    },
+    empty: empty({ title: "No commits in this range", sub: "Install the git post-commit hook, or widen the range." }),
+  });
+  return card({ title: "Commits", meta: `${(project.commits || []).length} in range`,
+    body: built.html, flush: true });
+}
+
+function renderSessions(sessions, project) {
+  const built = table({
+    columns: [{ label: "Session" }, { label: "Branch" }, { label: "Model" }, { label: "Device" },
+      { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Cost", num: true }, { label: "Last seen" }],
+    rows: sessions.map((session) => [
+      `<span class="mono">${(session.session_id || "—").slice(0, 12)}</span>`,
+      `<span class="mono">${session.branch || "—"}</span>`,
+      `<span class="mono">${session.model || "—"}</span>`,
+      session.device || "—",
+      `<span class="num">${integer(session.requests)}</span>`,
+      `<span class="num">${compact(session.tokens)}</span>`,
+      `<span class="num">${usd(session.cost)}</span>`,
+      `<span class="muted">${ago(session.last_seen)}</span>`,
+    ]),
+    onRow: (row, event) => {
+      const index = [...event.currentTarget.parentElement.children].indexOf(event.currentTarget);
+      const session = sessions[index];
+      if (!session) return;
+      openInspector({
+        title: session.session_id || "Session",
+        subtitle: `${project.project.display_name} · ${ago(session.last_seen)}`,
+        body: kv([
+          ["Branch", session.branch || "—"], ["Model", session.model || "—"],
+          ["Device", session.device || "—"], ["Tool", session.tool || "—"],
+          ["Job", session.job || "—"], ["Requests", integer(session.requests)],
+          ["Tokens", compact(session.tokens)], ["Cost", usd(session.cost, { precise: true })],
+          ["First seen", dateTime(session.first_seen)], ["Last seen", dateTime(session.last_seen)],
+        ]),
+      });
+    },
+    empty: empty({ title: "No sessions in this range" }),
+  });
+  return card({ title: "Sessions", meta: `${sessions.length} in range`, body: built.html, flush: true });
+}
+
+function renderFeatures(project, features, suggestions, days) {
+  const total = features.reduce((sum, feature) => sum + Number((feature.totals || {}).cost || 0), 0);
+  const built = table({
+    columns: [{ label: "Feature" }, { label: "Branches", num: true }, { label: "Requests", num: true },
+      { label: "Spend", num: true }, { label: "Share", num: true }],
+    rows: features.map((feature) => ({
+      href: `${projectPath(project.project.key, { tab: "features", range: `${days}d` })}&feature=${encodeURIComponent(feature.slug)}`,
+      cells: [
+        `<div class="stack" style="gap:1px"><span class="primary">${feature.name}</span>
+          <span class="sub mono">${feature.slug}</span></div>`,
+        `<span class="num">${integer((feature.links || []).filter((link) => link.kind === "branch").length)}</span>`,
+        `<span class="num">${integer((feature.totals || {}).requests || 0)}</span>`,
+        `<span class="num">${usd((feature.totals || {}).cost || 0)}</span>`,
+        `<div class="row" style="justify-content:flex-end"><span class="num">${pct(total ? ((feature.totals || {}).cost / total) * 100 : 0)}</span>
+          <div class="bar" style="width:56px"><i style="width:${Math.max(2, total ? ((feature.totals || {}).cost / total) * 100 : 0)}%"></i></div></div>`,
+      ],
+    })),
+    empty: empty({ title: "No features yet", sub: "Create one below, or accept a suggestion built from your branch names." }),
+  });
+  const suggestionRows = suggestions.map((suggestion) => [
+    `<div class="stack" style="gap:1px"><span class="primary">${suggestion.name}</span>
+      <span class="sub mono">${suggestion.branches.join(", ")}</span></div>`,
+    `<span class="num">${usd(suggestion.cost)}</span>`,
+    `<button class="btn sm" data-suggest="${suggestion.slug}">Create</button>`,
+  ]);
+  const suggestionTable = table({
+    columns: [{ label: "Suggested feature" }, { label: "Spend", num: true }, { label: "" }],
+    rows: suggestionRows,
+    compact: true,
+    empty: empty({ title: "No suggestions", sub: "Branches are either already linked or do not look like feature branches." }),
+  });
+  return `
+  <div class="grid g2">
+    ${card({ title: "Features", meta: `${usd(total)} grouped`,
+      actions: `<button class="btn sm primary" id="new-feature">New feature</button>`,
+      body: `<div id="features-known">${built.html}</div>`, flush: true,
+      note: "Spend is resolved commit → session → branch, so a request belongs to one feature." })}
+    ${card({ title: "From your branch names", meta: "auto-suggested",
+      body: `<div id="features-suggest">${suggestionTable.html}</div>`, flush: true,
+      note: "Creating a suggestion links every listed branch to the new feature." })}
+  </div>`;
+}
+
+function renderBudgets(project, check, features, days) {
+  const budgets = check.budgets || [];
+  const now = Date.now();
+  const projectedOf = (budget) => {
+    if (Number.isFinite(Number(budget.projected_pct))) return Number(budget.projected_pct);
+    const start = new Date(budget.period_start).getTime();
+    const end = new Date(budget.period_end).getTime();
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return 100;
+    const fraction = Math.min(1, Math.max(0.01, (now - start) / (end - start)));
+    return (Number(budget.used || 0) / fraction / Math.max(1e-9, Number(budget.limit || 0))) * 100;
+  };
+  const built = table({
+    columns: [{ label: "Scope" }, { label: "Metric" }, { label: "Period" }, { label: "Used", num: true },
+      { label: "Limit", num: true }, { label: "Burn", num: true }, { label: "Projected", num: true },
+      { label: "Enforcement" }, { label: "" }],
+    rows: budgets.map((budget) => [
+      budget.branch ? `<span class="mono">${budget.branch}</span>` : `<span class="muted">project-wide</span>`,
+      budget.metric, budget.period,
+      `<span class="num">${budget.metric === "cost" ? usd(budget.used) : integer(budget.used)}</span>`,
+      `<span class="num">${budget.metric === "cost" ? usd(budget.limit) : integer(budget.limit)}</span>`,
+      `<div class="row" style="justify-content:flex-end">${pct(budget.pct)} ${ring(budget.pct, budgetTone(budget.pct, budget.warn_pct))}</div>`,
+      `<span class="num">${pct(projectedOf(budget))}</span>`,
+      budget.hard_block ? pill("hard block", "warn") : pill("warn only"),
+      `<button class="btn sm danger" data-delete="${budget.id}">Delete</button>`,
+    ]),
+    compact: true,
+    empty: empty({ title: "No budgets", sub: "Budgets warn at the threshold and block new requests at 100%." }),
+  });
+  const featureOptions = [{ value: "", label: "Whole project" },
+    ...features.map((feature) => ({ value: feature.id, label: feature.name }))];
+  return `
+  <div class="grid g-side">
+    ${card({ title: "Budgets", body: built.html, flush: true })}
+    ${card({ title: "Add or replace a budget", body: `
+      <div class="stack" style="gap:10px">
+        <div class="field-row">
+          ${field("Branch", `<input id="budget-branch" placeholder="optional, e.g. feat/checkout">`)}
+          ${field("Feature", select("budget-feature", featureOptions, ""))}
+        </div>
+        <div class="field-row">
+          ${field("Metric", select("budget-metric", [
+            { value: "cost", label: "USD cost" }, { value: "tokens", label: "Tokens" },
+            { value: "requests", label: "Requests" }], "cost"))}
+          ${field("Period", select("budget-period", [
+            { value: "daily", label: "Daily" }, { value: "weekly", label: "Weekly" },
+            { value: "monthly", label: "Monthly" }, { value: "total", label: "Total" }], "monthly"))}
+        </div>
+        <div class="field-row">
+          ${field("Limit", `<input id="budget-limit" type="number" step="0.01" min="0" placeholder="25.00">`)}
+          ${field("Warn at %", `<input id="budget-warn" type="number" min="1" max="100" value="80">`)}
+        </div>
+        <label class="row" style="font-size:12px;color:var(--muted)">
+          <input type="checkbox" id="budget-block" checked> Hard-block new requests at 100%
+        </label>
+        <div class="row"><button class="btn primary" id="budget-save">Save budget</button>
+          <span class="muted" style="font-size:11px">Project budgets cover all branches; branch budgets only that branch.</span></div>
+      </div>`,
+      note: "Budgets are checked on every router request and cached for a few seconds." })}
+  </div>`;
+}
+
+function shareDialog(project, reload) {
+  modal({
+    title: "Share this project",
+    subtitle: "A read-only link with weekly and monthly intervals. No settings, no other projects.",
+    body: `<div class="stack" style="gap:12px" id="share-body">
+      ${field("Label", `<input id="share-label" placeholder="e.g. for Nik">`)}
+      ${field("Expires", `<input id="share-expires" type="date">`, "Leave empty for no expiry.")}
+      <div class="row"><button class="btn primary" id="share-create">Create link</button></div>
+      <div id="share-result"></div>
+      <div id="share-list" class="muted">Loading existing links…</div>
+    </div>`,
+    actions: [{ label: "Close" }],
+    onClose: reload,
+  });
+  const root = document.getElementById("modals");
+  root.querySelector("#share-create").addEventListener("click", async () => {
+    const label = root.querySelector("#share-label").value.trim();
+    const expires = root.querySelector("#share-expires").value;
+    try {
+      const result = await api.post("/settings/shares", {
+        project_key: project.project.key, label: label || undefined,
+        expires_at: expires || undefined,
+      });
+      const url = result.share.absolute_url;
+      root.querySelector("#share-result").innerHTML = `<div class="field">
+        <label>Read-only link</label>
+        <div class="row"><input id="share-url" readonly value="${url.replace(/"/g, "&quot;")}">
+        <button class="btn sm" id="share-copy">Copy</button></div>
+        <span class="hint">Anyone with this link can see this project's summary, spend, commits and sessions.</span></div>`;
+      root.querySelector("#share-copy").addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(url); toast("Link copied", "good"); }
+        catch { root.querySelector("#share-url").select(); }
+      });
+      loadShares();
+    } catch (error) {
+      toast(error.message, "err");
+    }
+  });
+  const loadShares = async () => {
+    try {
+      const data = await api.get(`/settings/shares?project_key=${encodeURIComponent(project.project.key)}`);
+      const shares = data.shares || [];
+      const host = root.querySelector("#share-list");
+      host.innerHTML = shares.length ? `<div class="eyebrow" style="margin:14px 0 6px">Existing links</div>
+        <div class="list">${shares.map((share) => `<div class="list-item">
+          <div class="li-main"><div class="li-title mono">${share.prefix}</div>
+          <div class="li-sub">${share.label || "no label"} · created ${dateShort(share.created_at)}
+            ${share.expires_at ? `· expires ${dateShort(share.expires_at)}` : ""}</div></div>
+          <button class="btn sm danger" data-revoke="${share.id}">Revoke</button></div>`).join("")}</div>` : "";
+      host.querySelectorAll("[data-revoke]").forEach((button) => {
+        button.addEventListener("click", async () => {
+          if (!(await confirmDialog({ title: "Revoke this link?", body: "The URL stops working immediately.", confirmLabel: "Revoke", danger: true }))) return;
+          try { await api.del(`/settings/shares/${button.dataset.revoke}`); toast("Link revoked"); loadShares(); }
+          catch (error) { toast(error.message, "err"); }
+        });
+      });
+    } catch (error) {
+      root.querySelector("#share-list").textContent = error.message;
+    }
+  };
+  loadShares();
+}
+
+function renameDialog(project, reload) {
+  modal({
+    title: "Rename project",
+    body: `<div class="stack" style="gap:12px">
+      ${field("Display name", `<input id="rename-name" value="${(project.project.display_name || "").replace(/"/g, "&quot;")}">`)}
+      ${field("Colour", `<input id="rename-color" value="${project.project.color || ""}" placeholder="#7c8cff">`)}
+    </div>`,
+    actions: [{ label: "Cancel" }, { label: "Save", class: "primary", onClick: async (root) => {
+      try {
+        await api.patch(`/project?key=${encodeURIComponent(project.project.key)}`, {
+          display_name: root.querySelector("#rename-name").value.trim(),
+          color: root.querySelector("#rename-color").value.trim() || null,
+        });
+        toast("Project updated", "good");
+        reload();
+      } catch (error) { toast(error.message, "err"); return false; }
+    } }],
+  });
+}
+
+export async function render(host, ctx) {
+  const key = ctx.params.key;
+  if (!key) {
+    host.innerHTML = errorBox({ message: "A project key is required: /p?key=…" });
+    return;
+  }
+  const days = rangeDays(ctx.range);
+  const tab = TABS.some((item) => item.key === ctx.params.tab) ? ctx.params.tab : "overview";
+  let project;
+  try {
+    project = await api.get(`/project?key=${encodeURIComponent(key)}&days=${days}`);
+  } catch (error) {
+    host.innerHTML = pageHead({ title: "Project not found", subtitle: shortKey(key) })
+      + errorBox(error, `<a class="btn" href="/projects" data-link>Back to projects</a>`);
+    return;
+  }
+  const [featuresData, suggestionsData, check, sessionsData] = await Promise.all([
+    api.get(`/features?project_key=${encodeURIComponent(key)}&days=${days}`).catch(() => ({ features: [] })),
+    api.get(`/features/suggest?project_key=${encodeURIComponent(key)}`).catch(() => ({ suggestions: [] })),
+    api.get(`/budget/check?project_key=${encodeURIComponent(key)}`).catch(() => ({ budgets: [] })),
+    api.get(`/sessions?days=${days}&project_key=${encodeURIComponent(key)}`).catch(() => ({ sessions: [] })),
+  ]);
+  const features = featuresData.features || [];
+  const suggestions = suggestionsData.suggestions || [];
+  const sessions = sessionsData.sessions || [];
+  const tabs = `<div class="tabs">${TABS.map((item) =>
+    `<a href="${tabHref(key, item.key, ctx.range)}" data-link class="${tab === item.key ? "active" : ""}">${item.label}</a>`).join("")}</div>`;
+
+  let body = "";
+  if (tab === "overview") body = renderOverview(project, check, days);
+  if (tab === "commits") body = renderCommits(project);
+  if (tab === "sessions") body = renderSessions(sessions, project);
+  if (tab === "features") body = renderFeatures(project, features, suggestions, days);
+  if (tab === "budgets") body = renderBudgets(project, check, features, days);
+
+  host.innerHTML = pageHead({
+    eyebrow: "Project",
+    title: project.project.display_name || key,
+    subtitle: `<span class="mono">${key}</span> · ${dur(project.totals.active_s)} active · ${integer(project.totals.commits)} commits`,
+    actions: `<div class="row">
+      <a class="btn sm" href="/spend?range=${ctx.range}" data-link>Spend</a>
+      <button class="btn sm" id="share-project">Share</button>
+      <button class="btn sm" id="rename-project">Rename</button></div>`,
+  }) + tabs + body;
+
+  // Wire tables that need row handlers (commits, sessions) and chart links.
+  host.querySelectorAll(".tbl tbody tr").forEach((row) => {
+    if (!row.dataset.clickable) {
+      row.dataset.clickable = "1";
+    }
+  });
+  bindChart(host);
+  host.querySelector("#share-project").addEventListener("click", () => shareDialog(project, () => ctx.reload()));
+  host.querySelector("#rename-project").addEventListener("click", () => renameDialog(project, () => ctx.reload()));
+
+  if (tab === "commits") {
+    const rows = [...host.querySelectorAll(".tbl tbody tr")];
+    rows.forEach((row, index) => {
+      row.addEventListener("click", () => {
+        const commit = (project.commits || [])[index];
+        if (commit) openCommit(key, commit.sha, () => ctx.reload());
+      });
+    });
+  }
+  if (tab === "sessions") {
+    [...host.querySelectorAll(".tbl tbody tr")].forEach((row, index) => {
+      const session = sessions[index];
+      if (!session) return;
+      row.addEventListener("click", () => {
+        openInspector({
+          title: session.session_id || "Session",
+          subtitle: `${project.project.display_name} · ${ago(session.last_seen)}`,
+          body: kv([
+            ["Branch", session.branch || "—"], ["Model", session.model || "—"],
+            ["Device", session.device || "—"], ["Tool", session.tool || "—"],
+            ["Job", session.job || "—"], ["Requests", integer(session.requests)],
+            ["Tokens", compact(session.tokens)], ["Cost", usd(session.cost, { precise: true })],
+            ["First seen", dateTime(session.first_seen)], ["Last seen", dateTime(session.last_seen)],
+          ]),
+        });
+      });
+    });
+  }
+  if (tab === "features") {
+    [...host.querySelectorAll("#features-known tbody tr")].forEach((row, index) => {
+      const feature = features[index];
+      if (!feature) return;
+      row.addEventListener("click", () => openFeature(feature.id, days));
+    });
+    const newButton = host.querySelector("#new-feature");
+    if (newButton) newButton.addEventListener("click", () => {
+      modal({
+        title: "New feature",
+        subtitle: "Group branches, commits and sessions under one name.",
+        body: `<div class="stack" style="gap:12px">
+          ${field("Name", `<input id="feature-name" placeholder="Checkout v2">`)}
+          ${field("Branch", `<input id="feature-branch" placeholder="feat/checkout-v2">`, "Optional; you can link more later.")}
+        </div>`,
+        actions: [{ label: "Cancel" }, { label: "Create", class: "primary", onClick: async (root) => {
+          const name = root.querySelector("#feature-name").value.trim();
+          if (!name) { toast("Name the feature", "err"); return false; }
+          try {
+            await api.post("/features", { project_key: key, name,
+              branch: root.querySelector("#feature-branch").value.trim() || undefined });
+            toast("Feature created", "good");
+            ctx.reload();
+          } catch (error) { toast(error.message, "err"); return false; }
+        } }],
+      });
+    });
+    host.querySelectorAll("[data-suggest]").forEach((button) => {
+      button.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        const suggestion = suggestions.find((item) => item.slug === button.dataset.suggest);
+        if (!suggestion) return;
+        button.disabled = true;
+        try {
+          const created = await api.post("/features", { project_key: key, name: suggestion.name, slug: suggestion.slug });
+          for (const branch of suggestion.branches) {
+            await api.post(`/features/${created.feature.id}/links`, { kind: "branch", value: branch, source: "auto" });
+          }
+          toast(`Created ${suggestion.name}`, "good");
+          ctx.reload();
+        } catch (error) {
+          toast(error.message, "err");
+          button.disabled = false;
+        }
+      });
+    });
+  }
+  if (tab === "budgets") {
+    const save = host.querySelector("#budget-save");
+    if (save) save.addEventListener("click", async () => {
+      const limit = Number(host.querySelector("#budget-limit").value);
+      if (!(limit > 0)) { toast("Enter a positive limit", "err"); return; }
+      const feature = host.querySelector("#budget-feature").value;
+      try {
+        await api.post("/budgets", {
+          project_key: key,
+          branch: host.querySelector("#budget-branch").value.trim() || null,
+          feature_id: feature || null,
+          metric: host.querySelector("#budget-metric").value,
+          period: host.querySelector("#budget-period").value,
+          limit,
+          warn_pct: Number(host.querySelector("#budget-warn").value || 80),
+          hard_block: host.querySelector("#budget-block").checked,
+        });
+        toast("Budget saved", "good");
+        ctx.reload();
+      } catch (error) { toast(error.message, "err"); }
+    });
+    host.querySelectorAll("[data-delete]").forEach((button) => {
+      button.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        if (!(await confirmDialog({ title: "Delete this budget?", body: "The router stops enforcing it immediately.", confirmLabel: "Delete", danger: true }))) return;
+        try { await api.del(`/budgets/${button.dataset.delete}`); toast("Budget deleted"); ctx.reload(); }
+        catch (error) { toast(error.message, "err"); }
+      });
+    });
+  }
+}

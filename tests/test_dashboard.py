@@ -101,35 +101,41 @@ def test_daily_history_backfilled_from_usage(tmp_path, stub, monkeypatch):
     assert hist[today]["reqs"] == 3
 
 
-def test_dashboard_html(spend_client):
-    r = run(spend_client.get("/dashboard"))
+def test_root_serves_niktrack_shell(spend_client):
+    r = run(spend_client.get("/"))
     assert r.status_code == 200
     assert r.headers["content-type"].startswith("text/html")
-    assert "llm-auto-router" in r.text
-    assert "/v1/spend" in r.text
-    assert 'id="chart"' in r.text and 'id="sessions"' in r.text
-    assert 'id="token-chart"' in r.text and 'id="token-daily"' in r.text
-    assert "tokens processed" in r.text
-    assert "x-oc-session" in r.text
-    assert 'id="all-cost"' in r.text and 'id="all-tokens"' in r.text
-    assert 'id="all-reqs"' in r.text and "/dashboard/history" in r.text
-    assert 'href="/worktracker"' in r.text
+    assert "NikTrack" in r.text
+    assert 'id="nav"' in r.text and 'id="view"' in r.text and 'id="inspector"' in r.text
+    assert "/assets/app.css" in r.text
+    assert 'src="/assets/js/app.js"' in r.text
+    assert "sessionStorage" not in r.text
+    for page in ("/live", "/spend", "/projects", "/models", "/settings"):
+        page_response = run(spend_client.get(page))
+        assert page_response.status_code == 200, page
+        assert "NikTrack" in page_response.text
 
 
-def test_history_dashboard_and_api_without_database(spend_client):
-    r = run(spend_client.get("/dashboard/history"))
-    assert r.status_code == 200
-    assert "history &amp; work" in r.text
-    for field in ('id="days"', 'id="metric"', 'id="project"', 'id="daily-chart"',
-                  'id="providers"', 'id="presets"', 'id="models"'):
-        assert field in r.text
-    assert "/v1/history" in r.text
-    assert 'href="/worktracker"' in r.text
-    response = run(spend_client.get("/v1/history"))
-    assert response.status_code == 503
+def test_legacy_dashboards_redirect_to_new_pages(spend_client):
+    dashboard = run(spend_client.get("/dashboard", follow_redirects=False))
+    assert dashboard.status_code == 308
+    assert dashboard.headers["location"] == "/"
+    history = run(spend_client.get("/dashboard/history", follow_redirects=False))
+    assert history.status_code == 308
+    assert history.headers["location"] == "/spend"
+    worktracker = run(spend_client.get("/worktracker", follow_redirects=False))
+    assert worktracker.status_code == 308
+    assert worktracker.headers["location"] == "/"
+    assert run(spend_client.get("/v1/history")).status_code == 503
 
 
-def test_root_redirects_to_dashboard(spend_client):
-    r = run(spend_client.get("/", follow_redirects=False))
-    assert r.status_code in (302, 307)
-    assert r.headers["location"] == "/dashboard"
+def test_assets_are_typed_and_path_traversal_is_blocked(spend_client):
+    css = run(spend_client.get("/assets/app.css"))
+    assert css.status_code == 200
+    assert css.headers["content-type"].startswith("text/css")
+    js = run(spend_client.get("/assets/js/app.js"))
+    assert js.status_code == 200
+    assert js.headers["content-type"].startswith("text/javascript")
+    for path in ("/assets/../api.py", "/assets/%2e%2e/api.py", "/assets/js/../../api.py"):
+        assert run(spend_client.get(path)).status_code == 404, path
+    assert run(spend_client.get("/assets/missing.js")).status_code == 404

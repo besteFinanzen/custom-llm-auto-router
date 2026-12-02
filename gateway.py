@@ -56,7 +56,7 @@ from worktracker.api import waka as worktracker_waka
 from worktracker.budgets import BudgetGate, RemoteBudgetClient
 from worktracker.budgets import payload as budget_payload
 from worktracker.config import Settings as WorktrackerSettings
-from worktracker.refresh_scheduler import start_scheduler
+from worktracker.refresh_scheduler import start_alerts, start_scheduler
 from worktracker.store import TrackerStore
 
 FAILOVER_STATUSES = {401, 403, 408, 409, 429, 500, 502, 503, 504}
@@ -718,23 +718,26 @@ def create_app(config_dir: pathlib.Path | None = None,
         return create_tracker_app(config_dir=config_dir, state_dir=state_dir)
     rt = Runtime(config_dir, state_dir, mode)
     scheduler_task: asyncio.Task | None = None
+    alert_task: asyncio.Task | None = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal scheduler_task
+        nonlocal scheduler_task, alert_task
         logging.getLogger("uvicorn.error").info("llm-auto-router: dashboard at %s", DASHBOARD_URL)
         if mode == "all":
             scheduler_task = start_scheduler(app)
+            alert_task = start_alerts(app)
         yield
-        if scheduler_task:
-            scheduler_task.cancel()
+        for task in (scheduler_task, alert_task):
+            if task:
+                task.cancel()
         if rt.worktracker:
             rt.worktracker.close()
         if rt.tracker:
             rt.tracker.close()
         await rt.client.aclose()
 
-    app = FastAPI(title="llm-auto-router", lifespan=lifespan)
+    app = FastAPI(title="NikTrack", version="2.0.0", lifespan=lifespan)
     app.state.wt_settings = rt.wt_settings
     app.state.wt_store = rt.worktracker
     app.state.wt_budget_gate = rt.budget if isinstance(rt.budget, BudgetGate) else None

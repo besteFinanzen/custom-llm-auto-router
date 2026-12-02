@@ -1,0 +1,144 @@
+import { api } from "../api.js";
+import {
+  card, pageHead, stat, pill, dot, ring, table, bindTable, empty, modal, toast,
+  errorBox, bar, field,
+} from "../ui.js";
+import {
+  usd, compact, dur, ago, pct, integer, budgetTone, projectPath, shortKey,
+  rangeDays, spendPath, dateShort,
+} from "../lib.js";
+import { navigate } from "../router.js";
+
+function newProjectDialog(reload) {
+  const dialog = modal({
+    title: "New project",
+    subtitle: "Create a project before its first request, or rename one that already exists.",
+    body: `<div class="stack" style="gap:12px">
+      ${field("Project key", `<input name="key" placeholder="path:/repo/demo or github.com/me/demo">`,
+        "The stable id used by attribution. Existing keys are renamed, not duplicated.")}
+      ${field("Display name", `<input name="display_name" placeholder="Demo app">`)}
+      ${field("Colour", `<input name="color" placeholder="#7c8cff">`, "Optional. Used for markers and charts.")}
+    </div>`,
+    actions: [
+      { label: "Cancel" },
+      { label: "Create project", class: "primary", onClick: async (dialogRoot) => {
+        const key = dialogRoot.querySelector('[name="key"]').value.trim();
+        const displayName = dialogRoot.querySelector('[name="display_name"]').value.trim();
+        if (!key) { toast("A project key is required", "err"); return false; }
+        try {
+          await api.post("/projects", { key, display_name: displayName || undefined,
+            color: dialogRoot.querySelector('[name="color"]').value.trim() || undefined });
+          toast("Project saved", "good");
+          reload();
+        } catch (error) {
+          toast(error.message, "err");
+          return false;
+        }
+      } },
+    ],
+  });
+  return dialog;
+}
+
+export async function render(host, ctx) {
+  const { range } = ctx;
+  const days = rangeDays(range);
+  const [projects, report, features] = await Promise.all([
+    api.get(`/projects?days=${days}`),
+    api.get("/attention").catch(() => ({ projects: [], budgets: [] })),
+    api.get("/features").catch(() => ({ features: [] })),
+  ]);
+  const attention = new Map((report.projects || []).map((project) => [project.key, project]));
+  const featureCounts = new Map();
+  for (const feature of features.features || []) {
+    featureCounts.set(feature.project_key, (featureCounts.get(feature.project_key) || 0) + 1);
+  }
+  const list = (projects.projects || []).map((project) => {
+    const extra = attention.get(project.key) || {};
+    return { ...project, ...extra };
+  });
+  const filter = (ctx.params.q || "").toLowerCase();
+  const visible = filter
+    ? list.filter((project) => `${project.display_name} ${project.key}`.toLowerCase().includes(filter))
+    : list;
+  const totalCost = list.reduce((total, project) => total + Number(project.cost || 0), 0);
+  const budgeted = list.filter((project) => project.budget_pct != null);
+  const over = budgeted.filter((project) => Number(project.budget_pct) >= 100);
+
+  const rows = visible.map((project) => {
+    const tone = budgetTone(project.budget_pct, 80);
+    return {
+      href: projectPath(project.key, { range }),
+      cells: [
+        `<div class="stack" style="gap:1px">
+          <span class="primary">${project.display_name || project.key}</span>
+          <span class="sub mono">${shortKey(project.key)}</span>
+        </div>`,
+        `<span class="num">${usd(project.cost)}</span>`,
+        project.budget_pct == null
+          ? `<span class="faint">not set</span>`
+          : `<div class="row" style="justify-content:flex-end">${ring(project.budget_pct, tone)}
+             <div class="stack" style="gap:1px;align-items:flex-end">
+               <span class="num">${pct(project.budget_pct)}</span>
+               <span class="sub">${project.budget_period || ""}</span>
+             </div></div>`,
+        project.budget_projected_pct == null
+          ? "—"
+          : `<span class="num">${pct(project.budget_projected_pct)}</span>`,
+        `<span class="num">${dur(project.active_s)}</span>`,
+        `<span class="num">${integer(project.commits)}</span>`,
+        `<span class="num">${integer(featureCounts.get(project.key) || 0)}</span>`,
+        `<span class="muted">${project.last_activity ? ago(project.last_activity) : "—"}</span>`,
+      ],
+    };
+  });
+  const built = table({
+    columns: [{ label: "Project" }, { label: "Spend", num: true }, { label: "Budget" },
+      { label: "Projected", num: true }, { label: "Active", num: true },
+      { label: "Commits", num: true }, { label: "Features", num: true }, { label: "Last activity" }],
+    rows,
+    onRow: (row) => { if (row.dataset.href) navigate(row.dataset.href); },
+    empty: empty({
+      title: filter ? "No project matches" : "No projects yet",
+      sub: filter ? "Try a shorter search." : "Projects appear after the first attributed request, or you can create one now.",
+    }),
+  });
+
+  host.innerHTML = pageHead({
+    eyebrow: "Analyze",
+    title: "Projects",
+    subtitle: `${list.length} project${list.length === 1 ? "" : "s"} · last ${days === 730 ? "two years" : `${days} day${days === 1 ? "" : "s"}`}`,
+    actions: `<div class="row">
+      <input id="project-filter" placeholder="Filter projects" value="${(ctx.params.q || "").replace(/"/g, "&quot;")}" style="width:190px">
+      <a class="btn sm" href="/spend?range=${range}" data-link>Spend</a>
+      <button class="btn sm primary" id="new-project">New project</button></div>`,
+  }) + `
+  <div class="stat-grid">
+    ${stat({ label: "Total spend", value: usd(totalCost), sub: `${integer(list.length)} projects` })}
+    ${stat({ label: "Budgeted", value: `${budgeted.length}/${list.length}`, sub: "projects with a budget" })}
+    ${stat({ label: "Over budget", value: integer(over.length), sub: over.length ? over.map((item) => item.display_name).slice(0, 2).join(", ") : "all clear" })}
+    ${stat({ label: "Commits", value: integer(list.reduce((total, project) => total + Number(project.commits || 0), 0)), sub: "in this range" })}
+    ${stat({ label: "Active time", value: dur(list.reduce((total, project) => total + Number(project.active_s || 0), 0)), sub: "human + AI" })}
+  </div>
+  <div style="margin-top:16px">${card({ title: "All projects", meta: filter ? `${visible.length} of ${list.length}` : `${list.length} rows`,
+    body: built.html, flush: true })}</div>`;
+
+  bindTable(host, built);
+  host.querySelector("#new-project").addEventListener("click", () => newProjectDialog(() => ctx.reload()));
+  const input = host.querySelector("#project-filter");
+  let debounce = null;
+  input.addEventListener("input", () => {
+    const query = input.value.trim().toLowerCase();
+    host.querySelectorAll(".tbl tbody tr").forEach((row) => {
+      row.hidden = Boolean(query) && !row.textContent.toLowerCase().includes(query);
+    });
+    window.clearTimeout(debounce);
+    debounce = window.setTimeout(() => {
+      const params = new URLSearchParams(window.location.search);
+      if (query) params.set("q", input.value.trim());
+      else params.delete("q");
+      const text = params.toString();
+      window.history.replaceState({}, "", `/projects${text ? `?${text}` : ""}`);
+    }, 220);
+  });
+}

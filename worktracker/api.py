@@ -8,21 +8,35 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import csv
 import datetime as dt
+import io
 import json
 import pathlib
+import time
 from collections.abc import Mapping
 from typing import Any, ClassVar
+from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+import yaml
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
 
-from . import benchmarks
+from . import attention, benchmarks, notify
+from . import auth as web_auth
 from . import jobs as job_profiles
 from .config import Settings
-from .store import TrackerStore, _iso, utcnow
+from .store import TrackerStore, _iso, parse_ts, utcnow
 
-UI_PATH = pathlib.Path(__file__).with_name("ui") / "index.html"
+UI_DIR = pathlib.Path(__file__).with_name("ui")
+UI_PATH = UI_DIR / "index.html"
+ASSET_TYPES = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json",
+    ".woff2": "font/woff2",
+}
 
 # Server-sent events: how many chunks a stream yields before closing and how
 # long to wait between them.  Kept as module constants so tests can shrink the
@@ -50,6 +64,34 @@ def _token(request: Request) -> str:
             or request.query_params.get("token") or "")
 
 
+def _session_token(request: Request) -> str:
+    return request.cookies.get(web_auth.SESSION_COOKIE, "") or ""
+
+
+async def _session(request: Request) -> dict | None:
+    """Resolve the browser session cookie, touching it at most once a minute."""
+    store = getattr(request.app.state, "wt_store", None)
+    raw = _session_token(request)
+    if store is None or not raw:
+        return None
+    try:
+        row = await _run(store.resolve_web_session, web_auth.session_hash(raw))
+        if not row:
+            return None
+        await _run(store.touch_web_session, str(row["id"]))
+        return row
+    except Exception:
+        return None
+
+
+def _origin_ok(request: Request) -> bool:
+    """Cheap CSRF defence for cookie-authenticated writes."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return True
+    return urlparse(origin).netloc == request.url.netloc
+
+
 class Auth:
     """Scope check with an explicit hierarchy.
 
@@ -59,6 +101,9 @@ class Auth:
 
     ``_ALLOWED[token_scope]`` is the set of required scopes that token scope
     satisfies.  ``admin`` satisfies everything and is short-circuited.
+
+    A valid ``niktrack_session`` cookie is equivalent to the owner's admin
+    token.  API tokens keep working unchanged for the router, hooks and scripts.
     """
 
     _ALLOWED: ClassVar[dict[str, set[str]]] = {
@@ -102,17 +147,27 @@ class Auth:
                 raise HTTPException(status_code=403,
                                     detail=f"key scope '{key['scope']}' cannot perform this action")
 
-        # 3. No token matched
+        # 3. Browser session cookie (the single owner account)
+        session = await _session(request)
+        if session:
+            if request.method not in {"GET", "HEAD", "OPTIONS"} and not _origin_ok(request):
+                raise HTTPException(status_code=403, detail="cross-origin request refused")
+            if self._allowed("admin"):
+                return "admin"
+            raise HTTPException(status_code=403, detail="the owner account cannot perform this action")
+
+        # 4. No credential matched.  A deployment with no password and no tokens
+        #    stays open, which keeps local development and the test suite simple.
         has_env = bool(settings.tokens())
         has_db = await _run(store.has_active_api_keys) if store is not None else False
-        if not has_env and not has_db:
+        has_owner = await _run(store.has_owner) if store is not None else False
+        if not has_env and not has_db and not has_owner:
             if self.require_configured:
                 raise HTTPException(status_code=409,
                                     detail="tracker not configured: set TRACKER_ADMIN_TOKEN first")
             return "open"
-        if not has_env and not has_db:
-            return "open"
-        raise HTTPException(status_code=401, detail="invalid or missing API token")
+        raise HTTPException(status_code=401, detail="invalid or missing credentials")
+
 
 
 def _store(request: Request) -> TrackerStore:
@@ -152,11 +207,251 @@ async def _json(request: Request) -> Any:
 
 
 # ---------------------------------------------------------------- overview / UI
-@page.get("/worktracker", response_class=HTMLResponse, include_in_schema=False)
-async def worktracker_ui() -> HTMLResponse:
+def _index_html() -> str:
     if not UI_PATH.exists():
-        return HTMLResponse("<h1>Worktracker UI missing</h1>", status_code=404)
-    return HTMLResponse(UI_PATH.read_text())
+        raise HTTPException(status_code=404, detail="UI assets missing")
+    return UI_PATH.read_text(encoding="utf-8")
+
+
+def _page_response(noindex: bool = False) -> HTMLResponse:
+    headers = {"Cache-Control": "no-store"}
+    if noindex:
+        headers["X-Robots-Tag"] = "noindex, nofollow"
+        headers["Referrer-Policy"] = "no-referrer"
+    return HTMLResponse(_index_html(), headers=headers)
+
+
+@page.get("/assets/{path:path}", include_in_schema=False)
+async def ui_asset(path: str):
+    root = (UI_DIR / "assets").resolve()
+    target = (root / path).resolve()
+    if root not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="asset not found")
+    media = ASSET_TYPES.get(target.suffix, "application/octet-stream")
+    return FileResponse(target, media_type=media,
+                        headers={"Cache-Control": "public, max-age=0, must-revalidate"})
+
+
+@page.get("/worktracker", include_in_schema=False)
+async def legacy_worktracker():
+    return RedirectResponse("/", status_code=308)
+
+
+@page.get("/dashboard", include_in_schema=False)
+async def legacy_dashboard():
+    return RedirectResponse("/", status_code=308)
+
+
+@page.get("/dashboard/history", include_in_schema=False)
+async def legacy_history():
+    return RedirectResponse("/spend", status_code=308)
+
+
+@page.get("/", include_in_schema=False)
+async def ui_home():
+    return _page_response()
+
+
+@page.get("/live", include_in_schema=False)
+async def ui_live():
+    return _page_response()
+
+
+@page.get("/spend", include_in_schema=False)
+async def ui_spend():
+    return _page_response()
+
+
+@page.get("/projects", include_in_schema=False)
+async def ui_projects():
+    return _page_response()
+
+
+@page.get("/p", include_in_schema=False)
+async def ui_project():
+    return _page_response()
+
+
+@page.get("/models", include_in_schema=False)
+async def ui_models():
+    return _page_response()
+
+
+@page.get("/settings", include_in_schema=False)
+async def ui_settings():
+    return _page_response()
+
+
+@page.get("/share/{token}", include_in_schema=False)
+async def ui_share(token: str):
+    return _page_response(noindex=True)
+
+
+# ---------------------------------------------------------------- browser auth
+_FAILED_LOGINS: dict[str, tuple[int, float]] = {}
+_LOGIN_WINDOW_S = 15 * 60
+_LOGIN_MAX_FAILURES = 8
+
+
+def _client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded.strip():
+        return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _check_rate(ip: str) -> None:
+    count, first = _FAILED_LOGINS.get(ip, (0, 0.0))
+    now = time.monotonic()
+    if now - first > _LOGIN_WINDOW_S:
+        _FAILED_LOGINS.pop(ip, None)
+        return
+    if count >= _LOGIN_MAX_FAILURES:
+        raise HTTPException(status_code=429,
+                            detail="too many failed sign-ins; wait 15 minutes")
+
+
+def _record_failure(ip: str) -> None:
+    count, first = _FAILED_LOGINS.get(ip, (0, time.monotonic()))
+    _FAILED_LOGINS[ip] = (count + 1, first)
+
+
+def _set_session_cookie(response: Response, request: Request, token: str,
+                        max_age: int | None) -> None:
+    response.set_cookie(
+        web_auth.SESSION_COOKIE, token, max_age=max_age, path="/",
+        httponly=True, samesite="lax",
+        secure=web_auth.is_secure_request(
+            request.url.scheme, request.headers.get("x-forwarded-proto")))
+
+
+def _login_response(request: Request, store: TrackerStore, remember: bool) -> Response:
+    token = web_auth.new_session_token()
+    expires = utcnow() + dt.timedelta(days=web_auth.SESSION_DAYS if remember else 1)
+    store.create_web_session(web_auth.session_hash(token), expires,
+                             request.headers.get("user-agent"), _client_ip(request))
+    response = Response(
+        json.dumps({"ok": True, "authenticated": True,
+                    "expires_at": _iso(expires)}),
+        media_type="application/json")
+    _set_session_cookie(response, request, token,
+                        web_auth.SESSION_DAYS * 86400 if remember else None)
+    return response
+
+
+@router.get("/auth/status")
+async def auth_status(request: Request):
+    settings = _settings(request)
+    store = getattr(request.app.state, "wt_store", None)
+    has_owner = await _run(store.has_owner) if store is not None else False
+    session = await _session(request) if store is not None else None
+    token = _token(request)
+    method = "none"
+    if session:
+        method = "session"
+    elif token and token in settings.tokens():
+        method = "token"
+    elif token and store is not None and await _run(store.resolve_api_key, token):
+        method = "key"
+    open_mode = not has_owner and not settings.tokens() and not (
+        await _run(store.has_active_api_keys) if store is not None else False)
+    if open_mode and not method:
+        method = "open"
+    return {
+        "setup_required": not has_owner,
+        "authenticated": bool(method and method != "none"),
+        "open": open_mode,
+        "method": method,
+        "database": store is not None,
+        "owner": has_owner,
+        "app_mode": getattr(request.app.state, "wt_app_mode", "all"),
+        "name": "NikTrack",
+    }
+
+
+@router.post("/auth/setup")
+async def auth_setup(request: Request):
+    store = _store(request)
+    if await _run(store.has_owner):
+        raise HTTPException(status_code=409, detail="this deployment is already set up")
+    body = await _json(request)
+    password = str(body.get("password") or "")
+    problem = web_auth.password_problem(password)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    await _run(store.set_owner_password, web_auth.hash_password(password))
+    return _login_response(request, store, True)
+
+
+@router.post("/auth/login")
+async def auth_login(request: Request):
+    store = _store(request)
+    ip = _client_ip(request)
+    _check_rate(ip)
+    body = await _json(request)
+    password = str(body.get("password") or "")
+    owner = await _run(store.owner_hash)
+    if not owner:
+        raise HTTPException(status_code=409, detail="no password is set yet")
+    if not web_auth.verify_password(password, owner):
+        _record_failure(ip)
+        raise HTTPException(status_code=401, detail="incorrect password")
+    _FAILED_LOGINS.pop(ip, None)
+    return _login_response(request, store, bool(body.get("remember", True)))
+
+
+@router.post("/auth/logout")
+async def auth_logout(request: Request):
+    store = getattr(request.app.state, "wt_store", None)
+    raw = _session_token(request)
+    if store is not None and raw:
+        row = await _run(store.resolve_web_session, web_auth.session_hash(raw))
+        if row:
+            await _run(store.revoke_web_session, str(row["id"]))
+    response = Response(json.dumps({"ok": True}), media_type="application/json")
+    response.delete_cookie(web_auth.SESSION_COOKIE, path="/")
+    return response
+
+
+@router.post("/auth/password", dependencies=[Depends(Auth("admin"))])
+async def auth_change_password(request: Request):
+    store = _store(request)
+    body = await _json(request)
+    owner = await _run(store.owner_hash)
+    if owner and not web_auth.verify_password(str(body.get("current") or ""), owner):
+        raise HTTPException(status_code=403, detail="current password is incorrect")
+    new = str(body.get("new") or "")
+    problem = web_auth.password_problem(new)
+    if problem:
+        raise HTTPException(status_code=400, detail=problem)
+    await _run(store.set_owner_password, web_auth.hash_password(new))
+    keep = _session_token(request)
+    if keep:
+        row = await _run(store.resolve_web_session, web_auth.session_hash(keep))
+        if row:
+            await _run(store.revoke_other_web_sessions, str(row["id"]))
+    return {"ok": True}
+
+
+@router.get("/auth/sessions", dependencies=[Depends(Auth("admin"))])
+async def auth_sessions(request: Request):
+    store = _store(request)
+    rows = await _run(store.list_web_sessions)
+    current = _session_token(request)
+    current_row = (await _run(store.resolve_web_session, web_auth.session_hash(current))
+                   if current else None)
+    current_id = str(current_row["id"]) if current_row else None
+    return {"sessions": [{**row, "current": row["id"] == current_id} for row in rows]}
+
+
+@router.delete("/auth/sessions/{session_id}",
+               dependencies=[Depends(Auth("admin"))])
+async def auth_revoke_session(session_id: str, request: Request):
+    store = _store(request)
+    if not await _run(store.revoke_web_session, session_id):
+        raise HTTPException(status_code=404, detail="unknown session")
+    return {"ok": True}
+
 
 
 @router.get("/overview", dependencies=[Depends(Auth("read"))])
@@ -186,7 +481,7 @@ async def config(request: Request):
     router_auth_enabled = settings.router_auth_enabled
     if store is not None:
         has_db_keys = await _run(store.has_active_api_keys)
-        auth_enabled = auth_enabled or has_db_keys
+        auth_enabled = auth_enabled or has_db_keys or await _run(store.has_owner)
         has_router_key = await _run(store.has_router_api_key)
         router_auth_enabled = router_auth_enabled or has_router_key
     return {
@@ -211,23 +506,23 @@ async def whoami(request: Request):
     settings = _settings(request)
     store = getattr(request.app.state, "wt_store", None)
     token = _token(request)
+    session = await _session(request) if store is not None else None
+    base = {"ok": True, "mode": getattr(request.app.state, "wt_app_mode", "all"),
+            "timezone": settings.timezone, "name": "NikTrack"}
+    if session is not None:
+        return {**base, "scope": "admin", "source": "session", "name": "owner",
+                "can_manage_keys": True, "app_name": "NikTrack"}
     env_scope = settings.tokens().get(token)
     if env_scope:
-        return {"ok": True, "scope": env_scope, "source": "env",
-                "mode": getattr(request.app.state, "wt_app_mode", "all"),
-                "timezone": settings.timezone,
+        return {**base, "scope": env_scope, "source": "env",
                 "can_manage_keys": env_scope == "admin"}
     if store is not None:
         key = await _run(store.resolve_api_key, token)
         if key:
-            return {"ok": True, "scope": key["scope"], "source": "key",
+            return {**base, "scope": key["scope"], "source": "key",
                     "name": key["name"], "key_id": key["id"],
-                    "mode": getattr(request.app.state, "wt_app_mode", "all"),
-                    "timezone": settings.timezone,
                     "can_manage_keys": key["scope"] == "admin"}
-    return {"ok": True, "scope": "open", "source": "open",
-            "mode": getattr(request.app.state, "wt_app_mode", "all"),
-            "timezone": settings.timezone,
+    return {**base, "scope": "open", "source": "open",
             "can_manage_keys": False}
 
 
@@ -543,6 +838,21 @@ async def stats(request: Request, days: int = 30, project_key: str | None = None
     }
 
 
+@router.get("/window", dependencies=[Depends(Auth("read"))])
+async def window(request: Request, minutes: int = 60, bucket_minutes: int = 1,
+                 project_key: str | None = None):
+    """Recent totals, minute buckets and newest events (Live and 1h views)."""
+    return await _run(_store(request).recent_window, _int(minutes, 60, 1, 10080),
+                      _int(bucket_minutes, 1, 1, 60), project_key)
+
+
+@router.get("/matrix", dependencies=[Depends(Auth("read"))])
+async def matrix(request: Request, days: int = 30):
+    """Project × model cost matrix for the Spend cross-tab."""
+    return {"cells": await _run(_store(request).project_model_matrix,
+                                _int(days, 30, 0, 730))}
+
+
 @router.get("/heatmap", dependencies=[Depends(Auth("read"))])
 async def heatmap(request: Request, days: int = 28, project_key: str | None = None):
     return await _run(_store(request).heatmap, _int(days, 28, 1, 730), project_key)
@@ -692,6 +1002,306 @@ async def budget_check(request: Request, project_key: str, branch: str | None = 
     return result
 
 
+# ---------------------------------------------------------------- spend health
+@router.get("/attention", dependencies=[Depends(Auth("read"))])
+async def attention_report(request: Request):
+    return await _run(attention.evaluate, _store(request))
+
+
+def _zero_totals() -> dict:
+    return {"requests": 0, "tokens": 0, "cost": 0.0}
+
+
+@router.get("/features", dependencies=[Depends(Auth("read"))])
+async def list_features(request: Request, project_key: str | None = None,
+                        days: int = 30):
+    store = _store(request)
+    days = _int(days, 30, 0, 730)
+    items = await _run(store.list_features, project_key)
+    totals = await _run(store.feature_totals, project_key, days) if project_key else {}
+    for feature in items:
+        feature["totals"] = totals.get(feature["id"], _zero_totals())
+    return {"features": items, "days": days, "project_key": project_key}
+
+
+@router.get("/features/suggest", dependencies=[Depends(Auth("read"))])
+async def suggest_features(request: Request, project_key: str, days: int = 90):
+    return {"suggestions": await _run(_store(request).suggest_features, project_key,
+                                      _int(days, 90, 1, 730))}
+
+
+@router.post("/features", dependencies=[Depends(Auth("editor"))])
+async def create_feature(request: Request):
+    body = await _json(request)
+    project_key = str(body.get("project_key") or "").strip()
+    if not project_key:
+        raise HTTPException(400, "project_key is required")
+    try:
+        feature = await _run(_store(request).create_feature, project_key,
+                             str(body.get("name") or ""), body.get("color"),
+                             body.get("slug"))
+        branch = str(body.get("branch") or "").strip()
+        if branch:
+            await _run(_store(request).link_feature, feature["id"], "branch", branch, "manual")
+            feature = await _run(_store(request).update_feature, feature["id"], {})
+    except Exception as exc:
+        raise _bad(exc) from exc
+    return {"feature": feature}
+
+
+@router.get("/features/{feature_id}", dependencies=[Depends(Auth("read"))])
+async def feature_detail(feature_id: str, request: Request, days: int = 90):
+    data = await _run(_store(request).feature_usage, feature_id, _int(days, 90, 1, 730))
+    if not data:
+        raise HTTPException(404, "unknown feature")
+    return data
+
+
+@router.patch("/features/{feature_id}", dependencies=[Depends(Auth("editor"))])
+async def update_feature(feature_id: str, request: Request):
+    body = await _json(request)
+    try:
+        return {"feature": await _run(_store(request).update_feature, feature_id, body)}
+    except Exception as exc:
+        raise _bad(exc) from exc
+
+
+@router.delete("/features/{feature_id}", dependencies=[Depends(Auth("editor"))])
+async def delete_feature(feature_id: str, request: Request):
+    if not await _run(_store(request).delete_feature, feature_id):
+        raise HTTPException(404, "unknown feature")
+    return {"deleted": True}
+
+
+@router.post("/features/{feature_id}/links", dependencies=[Depends(Auth("editor"))])
+async def add_feature_link(feature_id: str, request: Request):
+    body = await _json(request)
+    try:
+        link = await _run(_store(request).link_feature, feature_id,
+                          str(body.get("kind") or "branch"),
+                          str(body.get("value") or ""),
+                          str(body.get("source") or "manual"))
+    except Exception as exc:
+        raise _bad(exc) from exc
+    return {"link": link}
+
+
+@router.delete("/features/{feature_id}/links/{link_id}",
+               dependencies=[Depends(Auth("editor"))])
+async def remove_feature_link(feature_id: str, link_id: str, request: Request):
+    if not await _run(_store(request).unlink_feature, feature_id, link_id):
+        raise HTTPException(404, "unknown link")
+    return {"deleted": True}
+
+
+# ---------------------------------------------------------------- share links
+def _bucket_cells(cells: list[dict], granularity: str) -> list[dict]:
+    buckets: dict[str, dict] = {}
+    for cell in cells:
+        try:
+            day = dt.date.fromisoformat(str(cell["date"])[:10])
+        except ValueError:
+            continue
+        if granularity == "week":
+            start = day - dt.timedelta(days=day.weekday())
+        elif granularity == "month":
+            start = day.replace(day=1)
+        else:
+            start = day
+        key = start.isoformat()
+        item = buckets.setdefault(key, {"date": key, "requests": 0, "tokens": 0,
+                                        "cost": 0.0, "active_s": 0.0, "commits": 0})
+        item["requests"] += int(cell.get("requests") or 0)
+        item["tokens"] += int(cell.get("tokens") or 0)
+        item["cost"] += float(cell.get("cost") or 0)
+        item["active_s"] += float(cell.get("active_s") or 0)
+        item["commits"] += int(cell.get("commits") or 0)
+    return [dict(buckets[key], cost=round(buckets[key]["cost"], 10))
+            for key in sorted(buckets)]
+
+
+@router.get("/share/{token}")
+async def share_view(token: str, request: Request):
+    """Public, read-only project summary reached through a share token."""
+    store = _store(request)
+    link = await _run(store.resolve_share_link, token)
+    if not link:
+        raise HTTPException(404, "this link is invalid, revoked or expired")
+    key = link["project_key"]
+    project = await _run(store.project_detail, key, 365)
+    if not project:
+        raise HTTPException(404, "project no longer exists")
+    calendar = await _run(store.calendar, 365, key)
+    features = []
+    for feature in await _run(store.list_features, key):
+        usage = await _run(store.feature_usage, feature["id"], 365)
+        if not usage or not usage["totals"]["requests"]:
+            continue
+        features.append({**feature, "totals": usage["totals"],
+                         "weekly": usage["weekly"], "monthly": usage["monthly"],
+                         "branches": usage["branches"]})
+    features.sort(key=lambda item: -item["totals"]["cost"])
+    return {
+        "link": link,
+        "project": {k: v for k, v in project.items()
+                    if k not in {"budgets", "uncommitted"}},
+        "calendar": calendar["cells"],
+        "daily": _bucket_cells(calendar["cells"], "day"),
+        "weekly": _bucket_cells(calendar["cells"], "week"),
+        "monthly": _bucket_cells(calendar["cells"], "month"),
+        "features": features,
+    }
+
+
+@router.get("/settings/shares", dependencies=[Depends(Auth("admin"))])
+async def list_shares(request: Request, project_key: str | None = None):
+    return {"shares": await _run(_store(request).list_share_links, project_key)}
+
+
+@router.post("/settings/shares", dependencies=[Depends(Auth("admin"))])
+async def create_share(request: Request):
+    body = await _json(request)
+    project_key = str(body.get("project_key") or "").strip()
+    if not project_key:
+        raise HTTPException(400, "project_key is required")
+    try:
+        share = await _run(_store(request).create_share_link, project_key,
+                           body.get("label"), body.get("expires_at"))
+    except Exception as exc:
+        raise _bad(exc) from exc
+    share["absolute_url"] = (
+        (_settings(request).public_url or str(request.base_url).rstrip("/")) + share["url"])
+    return {"share": share}
+
+
+@router.delete("/settings/shares/{link_id}", dependencies=[Depends(Auth("admin"))])
+async def delete_share(link_id: str, request: Request):
+    if not await _run(_store(request).revoke_share_link, link_id):
+        raise HTTPException(404, "unknown share link")
+    return {"revoked": True}
+
+
+# ---------------------------------------------------------------- settings
+def _catalog_path(request: Request) -> pathlib.Path:
+    config_dir = getattr(request.app.state, "wt_config_dir", None) or pathlib.Path.cwd()
+    return pathlib.Path(config_dir) / "catalog.yaml"
+
+
+@router.get("/settings/catalog", dependencies=[Depends(Auth("read"))])
+async def read_catalog(request: Request):
+    path = _catalog_path(request)
+    if not path.exists():
+        return {"available": False, "models": [], "presets": {}, "providers": []}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    except yaml.YAMLError as exc:
+        raise HTTPException(400, f"catalog.yaml is not valid YAML: {exc}") from exc
+    models = data.get("models") or []
+    providers = data.get("providers") or {}
+    if isinstance(providers, dict):
+        providers = [{"name": name, **(value or {})} for name, value in providers.items()]
+    return {"available": True, "models": models,
+            "presets": data.get("presets") or {}, "providers": providers,
+            "path": str(path), "writable": getattr(request.app.state, "wt_app_mode", "") == "all"}
+
+
+@router.put("/settings/catalog", dependencies=[Depends(Auth("admin"))])
+async def write_catalog(request: Request):
+    if getattr(request.app.state, "wt_app_mode", "") != "all":
+        raise HTTPException(409, "catalog editing requires APP_MODE=all")
+    path = _catalog_path(request)
+    if not path.exists():
+        raise HTTPException(404, "catalog.yaml not found")
+    body = await _json(request)
+    models = body.get("models")
+    presets = body.get("presets")
+    if not isinstance(models, list) or not isinstance(presets, dict):
+        raise HTTPException(400, "models must be a list and presets an object")
+    seen: set[str] = set()
+    for item in models:
+        if not isinstance(item, dict):
+            raise HTTPException(400, "each model must be an object")
+        missing = [field for field in ("id", "provider", "cost_in", "cost_out")
+                   if item.get(field) in (None, "")]
+        if missing:
+            raise HTTPException(400, f"model is missing {', '.join(missing)}")
+        if item["id"] in seen:
+            raise HTTPException(400, f"duplicate model id: {item['id']}")
+        seen.add(str(item["id"]))
+        try:
+            float(item["cost_in"])
+            float(item["cost_out"])
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, f"invalid price for {item['id']}") from exc
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    data["models"] = models
+    data["presets"] = presets
+    tmp = path.with_suffix(".yaml.tmp")
+    tmp.write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    tmp.replace(path)
+    runtime = getattr(request.app.state, "wt_runtime", None)
+    reloaded = False
+    if runtime is not None:
+        try:
+            runtime.reload()
+            reloaded = True
+        except Exception as exc:
+            raise HTTPException(500, f"saved, but reload failed: {exc}") from exc
+    return {"ok": True, "reloaded": reloaded, "models": len(models)}
+
+
+@router.get("/settings/alerts", dependencies=[Depends(Auth("admin"))])
+async def read_alerts(request: Request):
+    store = _store(request)
+    return {"smtp": notify.public_config(store),
+            "thresholds": attention.thresholds(store),
+            "log": await _run(store.recent_alerts, 30)}
+
+
+@router.put("/settings/alerts", dependencies=[Depends(Auth("admin"))])
+async def write_alerts(request: Request):
+    store = _store(request)
+    body = await _json(request)
+    try:
+        smtp = notify.save_config(store, body.get("smtp") or {})
+    except (TypeError, ValueError) as exc:
+        raise _bad(exc) from exc
+    thresholds = attention.thresholds(store)
+    for key, value in (body.get("thresholds") or {}).items():
+        if key in thresholds and isinstance(value, (int, float)):
+            thresholds[key] = value
+    store.set_setting("alerts.thresholds", thresholds)
+    return {"smtp": smtp, "thresholds": thresholds}
+
+
+@router.post("/settings/alerts/test", dependencies=[Depends(Auth("admin"))])
+async def test_alerts(request: Request):
+    try:
+        return await _run(notify.test_email, _store(request))
+    except Exception as exc:
+        raise _bad(exc) from exc
+
+
+@router.post("/settings/alerts/send", dependencies=[Depends(Auth("admin"))])
+async def send_alerts(request: Request):
+    try:
+        sent = await _run(notify.deliver, _store(request))
+    except Exception as exc:
+        raise _bad(exc) from exc
+    return {"sent": len(sent), "items": sent}
+
+
+@router.get("/benchmarks", dependencies=[Depends(Auth("read"))])
+async def benchmark_scores(request: Request):
+    state_dir = getattr(request.app.state, "wt_state_dir", None) or pathlib.Path.cwd()
+    try:
+        data = benchmarks.load(state_dir)
+    except Exception as exc:
+        return {"models": {}, "sources": {}, "error": str(exc)}
+    store = getattr(request.app.state, "wt_store", None)
+    return {**data, "refresh": await _run(store.refresh_status) if store else {}}
+
+
 # ---------------------------------------------------------------- jobs
 def _preset_names(request: Request) -> set[str]:
     runtime = getattr(request.app.state, "wt_runtime", None)
@@ -797,6 +1407,177 @@ async def refresh_now(request: Request):
 @router.get("/rejected", dependencies=[Depends(Auth("read"))])
 async def rejected(request: Request, limit: int = 100):
     return {"rejected": await _run(_store(request).rejected, _int(limit, 100, 1, 1000))}
+
+
+# ------------------------------------------------- WakaTime backup/import
+MAX_WAKATIME_BACKUP_BYTES = 20 * 1024 * 1024
+WAKATIME_CSV_FIELDS = ("id", "time", "project", "project_key", "branch", "entity",
+                       "language", "category", "is_write", "machine_name",
+                       "user_agent", "tool", "duration_s", "source")
+
+
+def _wakatime_json_rows(data: Any) -> list[Any]:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, Mapping):
+        for key in ("heartbeats", "data", "items"):
+            value = data.get(key)
+            if isinstance(value, (list, Mapping)):
+                return _wakatime_json_rows(value)
+    raise ValueError("expected a heartbeat array, a NikTrack backup or a WakaTime data list")
+
+
+def _wakatime_csv_rows(text: str) -> list[Any]:
+    reader = csv.DictReader(io.StringIO(text))
+    fields = {str(name or "").strip() for name in reader.fieldnames or []}
+    if "time" not in fields and "ts" not in fields:
+        raise ValueError("CSV needs a time or ts column")
+    rows: list[dict[str, Any]] = []
+    for raw in reader:
+        row = {str(key or "").strip(): value for key, value in raw.items()
+               if key and str(value or "").strip()}
+        if not row:
+            continue
+        if "duration_s" not in row and "duration" in row:
+            row["duration_s"] = row["duration"]
+        if isinstance(row.get("is_write"), str):
+            row["is_write"] = row["is_write"].strip().lower() in {
+                "1", "true", "yes", "y", "t"}
+        for key in ("duration_s", "duration"):
+            if key in row:
+                try:
+                    row[key] = float(row[key])
+                except (TypeError, ValueError):
+                    pass
+        rows.append(row)
+    return rows
+
+
+def _wakatime_entries(raw: bytes) -> list[tuple[int, Any]]:
+    if not raw:
+        raise ValueError("the uploaded backup is empty")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("the backup must be UTF-8 encoded") from exc
+    stripped = text.lstrip()
+    if stripped.startswith(("[", "{")):
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid JSON: {exc.msg}") from exc
+        return list(enumerate(_wakatime_json_rows(data), start=1))
+    return list(enumerate(_wakatime_csv_rows(text), start=2))
+
+
+def _import_wakatime(store: TrackerStore, entries: list[tuple[int, Any]],
+                     dry_run: bool) -> dict:
+    valid: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for line, payload in entries:
+        if not isinstance(payload, Mapping):
+            errors.append({"row": line, "error": "heartbeat must be an object"})
+            continue
+        copied = dict(payload)
+        if copied.get("duration_s") is None and copied.get("duration") is not None:
+            copied["duration_s"] = copied["duration"]
+        stamp = copied.get("time") if copied.get("time") is not None else copied.get("ts")
+        if stamp is None or str(stamp).strip() == "":
+            errors.append({"row": line, "error": "missing timestamp"})
+            continue
+        try:
+            parse_ts(stamp)
+        except (TypeError, ValueError, OverflowError):
+            errors.append({"row": line, "error": "invalid timestamp"})
+            continue
+        try:
+            if copied.get("duration_s") is not None:
+                copied["duration_s"] = float(copied["duration_s"])
+                if copied["duration_s"] < 0:
+                    raise ValueError
+        except (TypeError, ValueError):
+            errors.append({"row": line, "error": "duration_s must be a positive number"})
+            continue
+        valid.append(copied)
+
+    imported = 0
+    write_failed = 0
+    if not dry_run:
+        for copied in valid:
+            try:
+                result = store.record_heartbeat(copied, return_inserted=True,
+                                                touch_presence=False)
+                inserted = result[1] if isinstance(result, tuple) else True
+                imported += 1 if inserted else 0
+            except Exception as exc:  # one malformed row must not abort the backup
+                write_failed += 1
+                errors.append({"row": None, "error": str(exc)[:200]})
+    projects = sorted({str(item.get("project_key") or item.get("project") or "").strip()
+                       for item in valid} - {""})
+    invalid = len(entries) - len(valid)
+    return {
+        "dry_run": dry_run,
+        "parsed": len(entries),
+        "valid": len(valid),
+        "imported": imported,
+        "duplicates": (len(valid) - imported - write_failed) if not dry_run else 0,
+        "would_import": len(valid) if dry_run else imported,
+        "skipped": invalid + write_failed,
+        "projects": projects,
+        "errors": errors[:20],
+    }
+
+
+def _wakatime_csv(rows: list[dict]) -> str:
+    out = io.StringIO(newline="")
+    writer = csv.DictWriter(out, fieldnames=WAKATIME_CSV_FIELDS, extrasaction="ignore")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({key: ("" if row.get(key) is None else
+                               ("true" if row.get(key) is True else
+                                "false" if row.get(key) is False else row.get(key)))
+                         for key in WAKATIME_CSV_FIELDS})
+    return out.getvalue()
+
+
+@router.get("/settings/backups/wakatime", dependencies=[Depends(Auth("admin"))])
+async def export_wakatime_backup(request: Request, format: str = "json", days: int = 0,
+                                 project_key: str | None = None):
+    output = format.lower()
+    if output not in {"json", "csv"}:
+        raise HTTPException(400, "format must be json or csv")
+    rows = await _run(_store(request).export_wakatime_heartbeats,
+                      _int(days, 0, 0, 36500), project_key)
+    stamp = dt.datetime.now(_settings(request).tz).date().isoformat()
+    headers = {
+        "Content-Disposition": f'attachment; filename="niktrack-wakatime-{stamp}.{output}"',
+        "Cache-Control": "no-store",
+    }
+    if output == "csv":
+        return Response(_wakatime_csv(rows), media_type="text/csv; charset=utf-8",
+                        headers=headers)
+    payload = {"format": "niktrack.wakatime-backup", "version": 1,
+               "exported_at": utcnow().isoformat(), "count": len(rows),
+               "heartbeats": rows}
+    return Response(json.dumps(payload, ensure_ascii=False, indent=2,
+                               default=str),
+                    media_type="application/json", headers=headers)
+
+
+@router.post("/settings/backups/wakatime", dependencies=[Depends(Auth("admin"))])
+async def import_wakatime_backup(request: Request, dry_run: bool = False):
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > MAX_WAKATIME_BACKUP_BYTES:
+        raise HTTPException(413, "backup is larger than 20 MB")
+    raw = await request.body()
+    if len(raw) > MAX_WAKATIME_BACKUP_BYTES:
+        raise HTTPException(413, "backup is larger than 20 MB")
+    try:
+        entries = _wakatime_entries(raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    result = await _run(_import_wakatime, _store(request), entries, bool(dry_run))
+    return result
 
 
 # ---------------------------------------------------------------- WakaTime API

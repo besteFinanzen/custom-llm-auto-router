@@ -151,10 +151,12 @@ provider without a balance API).
 **http://127.0.0.1:4141/dashboard/history** provides 7/30/90-day and all-time
 ranges; token/input/output/cost/request metrics; a daily chart with a cumulative
 line; detailed daily rows; provider/preset/model breakdowns; project selection;
-and separate human/AI/mixed activity durations. Selecting a project filters the
+and separate human/AI/mixed activity durations. These legacy pages are only
+served in `APP_MODE=router`; in `all`/`tracker` mode they redirect to the NikTrack
+app (`/` and `/spend`). In the NikTrack app, selecting a project filters the
 historical usage and work panels; lifetime aggregates cannot be assigned to a
-project retroactively. The live dashboard also shows total cost, requests and
-input/output tokens, with per-provider lifetime tokens.
+project retroactively. The legacy live dashboard also shows total cost, requests
+and input/output tokens, with per-provider lifetime tokens.
 
 `GET /v1/history?days=90&metric=tokens&project=PROJECT_ID` returns the same data;
 `days=0` means unlimited history. `GET /v1/spend` now contains `all_time` and
@@ -170,16 +172,48 @@ project attribution for new events.
 
 ### Work tracker
 
-**http://127.0.0.1:4141/worktracker** is the self-hosted work tracker: every
-commit is linked to the AI requests, tokens, USD cost, latency, model, session,
-device, tool and job that produced it (plus uncommitted spend and re-derivable
-attribution). It adds project/branch budgets with warnings and hard blocks,
-day/week heatmaps, live presence, model/provider statistics and UI-editable job
-profiles backed by the benchmark refresh.
+**http://127.0.0.1:4141/** is **NikTrack**, the self-hosted work tracker and
+spend console: every commit is linked to the AI requests, tokens, USD cost,
+latency, model, session, device, tool and job that produced it (plus uncommitted
+spend and re-derivable attribution). It adds project/branch/feature budgets with
+warnings and hard blocks, day/week heatmaps, live presence, model/provider
+statistics and UI-editable job profiles backed by the benchmark refresh.
 
-Open `/worktracker` and sign in when prompted. The UI stores the token in the
-browser tab's session storage and sends it as `Authorization: Bearer …`; use
-`TRACKER_ADMIN_TOKEN` for full control, or `TRACKER_READ_TOKEN` for viewing.
+One app replaces the old three dashboards. The pages are deep-linkable and every
+number drills down:
+
+| Page | What it answers |
+| --- | --- |
+| `/` | Am I spending too much right now? Today vs daily budget, month-to-date vs target, projection, top spenders, attention list, live strip, heatmap and year calendar. |
+| `/live` | What is happening this minute? Request feed, active sessions, last-hour chart, per-session inspector. |
+| `/spend` | Where did the money go? Range and group-by controls (project, model, provider, kind, device, tool, branch, job, day), cumulative chart, project × model matrix, time split. |
+| `/projects`, `/p?key=…` | Per-project overview, commits, features and budgets; read-only share links. |
+| `/models` | Provider and model usage, cost/latency/success, catalog and preset editing, benchmarks. |
+| `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup and runtime/refresh. |
+| `/share/<token>` | Public, read-only project summary with weekly and monthly intervals plus spend by feature. |
+
+The time range is a control, not a page (`?range=live|today|7d|30d|90d|all`), so
+links keep their context. The first visit asks you to create the single owner
+password; after that the UI uses an HttpOnly session cookie (send a cookie-safe
+`Origin` on writes). Passkeys and GitHub sign-in are planned follow-ups. API
+tokens still work unchanged for the router, hooks and scripts, and can be minted
+under **Settings → API keys**; use `TRACKER_ADMIN_TOKEN` for full control or
+`TRACKER_READ_TOKEN` for viewing.
+
+Spend health is evaluated in one place and drives both the Home screen and email
+alerts: budgets past their warning line, budgets projected to exceed by period
+end, and outlier requests above the 7-day p99 and/or a hard cost cap. Alerts are
+deduped per budget period; SMTP is configured under **Settings → Alerts** (or
+`TRACKER_SMTP_*`). Features are explicit per-project entities with branch,
+commit and session links; branches named `feature/…`, `feat/…`, `fix/…` and
+similar are suggested automatically, and budgets can target a feature.
+
+Existing editor history can be moved with **Settings → Backup**: download a
+WakaTime-style JSON or CSV heartbeat backup, or upload one. Imports accept a
+NikTrack export, a WakaTime heartbeat array, a `{"data": […]}` response or a CSV
+with a `time` column; unknown projects are created, duplicate heartbeats are
+skipped, and a preview validates a file without writing. This restores coding
+time only — LLM usage and spend are separate and are never rewritten.
 
 The gateway's `/v1/*` endpoints require a bearer key (OpenCode sends it via
 `settings.apiKey`). Set `ROUTER_API_KEY` (or `ROUTER_API_KEYS`) in `.env`, or
@@ -216,9 +250,10 @@ reports during outages. VS Code uses the WakaTime-compatible API at
   (usage, presence, snapshots, tool events, VS Code heartbeats, a real git
   commit through the hook, attribution, budgets and every read surface).
 
-## Live dashboard
+## Live dashboard (legacy router mode)
 
-The gateway serves a self-contained live spending dashboard (no extra deps):
+In `APP_MODE=router` the gateway serves a self-contained live spending dashboard
+(no extra deps). In `all`/`tracker` mode use NikTrack at `/live`.
 
 **http://127.0.0.1:4141/dashboard** — also logged at startup:
 
@@ -336,8 +371,8 @@ curl -s -X POST localhost:4141/v1/reset-failures
 | `GET /v1/spend` | live spending snapshot: today, all-time totals, providers, recent decisions |
 | `GET /v1/history` | daily totals, project filter, range/metric, provider/preset/model breakdowns, work summary (PostgreSQL) |
 | `POST /v1/work/events` | idempotent human/AI/mixed activity event with sanitized operational metadata |
-| `GET /dashboard` | live dashboard with all-time cards; `GET /` redirects here |
-| `GET /dashboard/history` | long-range/project/work dashboard (PostgreSQL) |
+| `GET /dashboard` | legacy live dashboard (only in `APP_MODE=router`; redirects to `/` otherwise) |
+| `GET /dashboard/history` | legacy history dashboard (router mode; redirects to `/spend` otherwise) |
 | `POST /v1/reload` | reload `catalog.yaml` + `state/ranks.json` |
 | `POST /v1/reset-failures` | clear failure counters, backoff and cooldowns |
 | `GET /healthz` | liveness |

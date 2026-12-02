@@ -1,16 +1,18 @@
 """Standalone tracker application (``APP_MODE=tracker``)."""
 from __future__ import annotations
 
+import asyncio
 import os
 import pathlib
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse
 
 from .api import page, router, waka
 from .budgets import BudgetGate
 from .config import Settings
+from .refresh_scheduler import start_alerts
 from .store import TrackerStore
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -27,13 +29,19 @@ def create_tracker_app(settings: Settings | None = None,
     store = store or (TrackerStore(settings.database_url, settings)
                       if settings.database_url else None)
 
+    alert_task: asyncio.Task | None = None
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        nonlocal alert_task
+        alert_task = start_alerts(app)
         yield
+        if alert_task:
+            alert_task.cancel()
         if owns_store and app.state.wt_store is not None:
             app.state.wt_store.close()
 
-    app = FastAPI(title="Worktracker", version="1.0.0", lifespan=lifespan,
+    app = FastAPI(title="NikTrack", version="2.0.0", lifespan=lifespan,
                   docs_url="/worktracker/docs", openapi_url="/worktracker/openapi.json")
     app.state.wt_settings = settings
     app.state.wt_store = store
@@ -46,10 +54,6 @@ def create_tracker_app(settings: Settings | None = None,
     app.include_router(page)
     app.include_router(router, prefix="/worktracker/api")
     app.include_router(waka, prefix="/api/v1")
-
-    @app.get("/", include_in_schema=False)
-    async def root():
-        return RedirectResponse(url="/worktracker")
 
     @app.get("/healthz")
     async def healthz():

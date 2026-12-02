@@ -116,3 +116,34 @@ def start_scheduler(app: Any) -> asyncio.Task | None:
     return asyncio.create_task(scheduler_loop(
         app.state.wt_store, app.state.wt_config_dir, app.state.wt_state_dir, hours,
         initial_delay))
+
+
+ALERT_INTERVAL_S = 300.0
+
+
+async def alert_loop(store: Any, interval_s: float = ALERT_INTERVAL_S,
+                     initial_delay: float = 60.0) -> None:
+    """Check spend health periodically and email at most one digest per alert."""
+    from .notify import deliver
+
+    await asyncio.sleep(initial_delay)
+    while True:
+        try:
+            if store is not None:
+                await asyncio.to_thread(deliver, store)
+        except Exception:
+            pass
+        await asyncio.sleep(max(60.0, interval_s))
+
+
+def start_alerts(app: Any) -> asyncio.Task | None:
+    import os
+
+    if (os.environ.get("TRACKER_ALERTS_ENABLED", "1").strip().lower()
+            in {"0", "false", "no", "off"}):
+        return None
+    try:
+        interval = float(os.environ.get("TRACKER_ALERT_INTERVAL_SECONDS", "300"))
+    except ValueError:
+        interval = ALERT_INTERVAL_S
+    return asyncio.create_task(alert_loop(app.state.wt_store, interval))

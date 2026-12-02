@@ -1,9 +1,9 @@
 # Deploy on Dokploy with PostgreSQL
 
-The app image contains the OpenAI-compatible gateway, live dashboard, and history
-dashboard. PostgreSQL can be a Dokploy-managed service, any external PostgreSQL
-server, or a separately managed database. **Do not put the database connection
-inside the image.**
+The app image contains the OpenAI-compatible gateway and **NikTrack**, the
+work-tracking and spend console. PostgreSQL can be a Dokploy-managed service, any
+external PostgreSQL server, or a separately managed database. **Do not put the
+database connection inside the image.**
 
 ## 1. Create or select PostgreSQL
 
@@ -60,7 +60,8 @@ declares a Docker `HEALTHCHECK`. TCP `PORT` can be changed if needed;
 Point OpenCode's provider base URL at the deployed gateway plus `/v1`, and install
 `integrations/opencode/plugins/router-tags` in the OpenCode client. The plugin
 supplies the session, stable project ID, canonical project root and worktree in
-request headers. Usage then appears under `/dashboard/history`.
+request headers. Usage then appears in NikTrack at `/` (Overview / Spend /
+Projects / Models / Settings).
 
 The gateway requires `Authorization: Bearer <key>` on `/v1/*` when `ROUTER_API_KEY`
 (or `ROUTER_API_KEYS`) is set; OpenCode sends it via `settings.apiKey`. Without a
@@ -99,6 +100,16 @@ TRACKER_EDITOR_KEY=change-me-editor
 TRACKER_HOOK_TOKEN=change-me-hook
 TRACKER_READ_TOKEN=change-me-read
 TRACKER_ATTRIBUTION_MODE=warn
+# Optional email alerts (or set them in Settings → Alerts):
+TRACKER_SMTP_HOST=smtp.example.com
+TRACKER_SMTP_PORT=587
+TRACKER_SMTP_USERNAME=mailer
+TRACKER_SMTP_PASSWORD=REPLACE_ME
+TRACKER_SMTP_SENDER=tracker@example.com
+TRACKER_SMTP_RECIPIENT=you@example.com
+TRACKER_SMTP_SECURITY=starttls
+TRACKER_SMTP_ENABLED=true
+TRACKER_ALERTS_ENABLED=true
 ```
 
 `TRACKER_DATABASE_URL` may equal `DATABASE_URL` (shared database) or point at a
@@ -116,9 +127,10 @@ UI under **API Keys** (admin-only). A key carries a single scope
 at creation. Use a `router`-scoped key as OpenCode's `settings.apiKey` so the
 gateway authenticates it without env tokens.
 
-- Dashboard: `https://<domain>/worktracker` — the first visit asks for an API
-  token; sign in with `TRACKER_ADMIN_TOKEN` for full control (a read token works
-  for viewing)
+- Dashboard: `https://<domain>/` — the first visit asks you to create the single
+  owner password; after that the UI uses an HttpOnly session cookie. API tokens
+  still work for scripts and can be minted under **Settings → API keys**
+- Public project summaries: `https://<domain>/share/<token>` (revocable)
 - Health (includes tracker status): `https://<domain>/healthz`
 - WakaTime-compatible API for the official VS Code extension: `https://<domain>/api/v1`
 
@@ -146,6 +158,13 @@ usage event to `<TRACKER_REMOTE_URL>/worktracker/api/usage` and evaluates budget
 via `<TRACKER_REMOTE_URL>/worktracker/api/budget/check`. If the tracker is
 unreachable the budget check **fails open** by default; set
 `TRACKER_BUDGET_FAIL_CLOSED=true` to block requests instead.
+
+Catalog editing under **Settings → Models** writes
+`ROUTER_CONFIG_DIR/catalog.yaml` (atomic replace) and reloads the router. The
+container's built-in config is not writable by the unprivileged user: mount a
+writable directory containing `catalog.yaml` (and `jobs.yaml`) and set
+`ROUTER_CONFIG_DIR` to it. Editing requires `APP_MODE=all`; the page is read-only
+in router/tracker-only deployments.
 
 ## 6. Schema migrations and backfill
 

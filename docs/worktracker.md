@@ -6,8 +6,9 @@ tools and human/AI/mixed time — plus budgets, benchmarks and job profiles. It
 runs in the same image as the router (`APP_MODE=all`, the default), or as a
 standalone service (`APP_MODE=tracker`).
 
-- UI: `/worktracker` — prompts for an API token when authentication is enabled
+- UI: `/` — the NikTrack app (Overview, Live, Spend, Projects, Models, Settings)
 - WakaTime-compatible API (official VS Code extension): `/api/v1`
+- Public read-only project summaries: `/share/<token>`
 - Health (includes tracker status): `/healthz`
 - Deployment guide: [`deploy/DOKPLOY.md`](../deploy/DOKPLOY.md)
 
@@ -21,6 +22,44 @@ standalone service (`APP_MODE=tracker`).
 
 In `router` mode a remote tracker that is unreachable makes budget checks **fail
 open** unless `TRACKER_BUDGET_FAIL_CLOSED=true`.
+
+## The NikTrack UI
+
+One app replaces the earlier worktracker, dashboard and history pages. It is
+dark-first (light theme available), fully responsive and deep-linkable; every
+number drills into a row, page or right-side inspector.
+
+| Route | Contents |
+| --- | --- |
+| `/` | Home: today vs daily budget, month-to-date vs target, projected month end, top spenders, attention list, live strip, 30-day chart, heatmap, year calendar. |
+| `/live` | Minute buckets, request feed, active sessions/presence, per-request inspector. |
+| `/spend` | Range/group-by/cumulative controls, breakdown table, project × model matrix, human/AI/mixed time, outlier view (`?sort=cost`), single-day view (`?day=YYYY-MM-DD`). |
+| `/projects` | Project table with budget health, local filter (`?q=`), create dialog. |
+| `/p?key=…` | Project tabs: Overview, Commits, Features, Sessions, Budgets; share dialog. |
+| `/models` | Provider cards and model detail (`?model=…`), catalog/preset editor, benchmarks. |
+| `/settings` | General, Security, Alerts, Sharing, Backup, API keys, Jobs, Attribution, Runtime. |
+| `/share/<token>` | Standalone read-only project summary: daily/weekly/monthly spend and feature breakdowns. |
+
+The time range is a URL control (`?range=live|today|7d|30d|90d|all`), so every
+link keeps its context. Budgets live on the project page; Home rolls them up.
+Legacy `/worktracker`, `/dashboard` and `/dashboard/history` return `308`
+redirects in `all`/`tracker` mode; the old dashboards are still served in
+`APP_MODE=router`.
+
+## Authentication
+
+The first visit to the UI asks for a single owner password (scrypt, stdlib only,
+minimum 10 characters). Sign-in creates a random session token stored hashed in
+`tracker_web_sessions` and sent as the HttpOnly, SameSite=Lax
+`niktrack_session` cookie (`Secure` behind HTTPS). Cookie-authenticated writes
+must be same-origin. Settings → Security can change the password and revoke
+sessions. Passkeys and GitHub OAuth are planned follow-ups.
+
+API tokens remain independent: `Authorization: Bearer`/`Basic`, `X-API-Key`,
+`?api_key` or `?token`, with the admin > editor/hook > read hierarchy. A
+deployment with no owner password and no tokens/keys stays open for local
+development. `GET /worktracker/api/auth/status` reports `setup_required`,
+`open`, `method` and `app_mode` for client bootstrapping.
 
 ## Attribution
 
@@ -84,21 +123,87 @@ Uncommitted work is shown as *uncommitted spend* and can be recomputed:
 Project and commit routes are query-addressed (`?key=…`) so project keys with
 slashes (e.g. `path:/repo/demo`) never break routing.
 
-## Dashboard sync
+## Spend health and alerts
 
-The live dashboard (`/dashboard`), history dashboard (`/dashboard/history`) and
-worktracker (`/worktracker`) link to each other. `/v1/history` overlays the
-tracker registry on the raw usage rows, so renamed projects, colours and
-aliases appear consistently on both surfaces; projects that exist only in the
-tracker are included with zero usage. A dashboard project filter is resolved
-through `lookup_project()`, and the selection is kept in the page URL as
-`?project=…`, making project links from the worktracker shareable.
+`worktracker/attention.py` is the single evaluator behind Home and email alerts,
+so the number you see and the number that emails you cannot disagree. It flags:
+
+- **Blocked / over budget** — a budget at or past 100% of its period; hard-block
+  budgets are critical, warn-only budgets are warnings.
+- **Projected overspend** — burn rate reaches 100% of the budget before the
+  period ends (evaluated against the elapsed fraction of the period).
+- **Outliers** — requests above the 7-day p99 (times `outlier_min_ratio`) and the
+  `outlier_floor_usd`, or above the hard `outlier_cap_usd`.
+- **Attribution gaps** — rejected requests from the last 24 hours.
+
+Thresholds are stored in `tracker_settings` (`alerts.thresholds`) and edited
+under Settings → Alerts: `warn_pct`, `outlier_floor_usd`, `outlier_cap_usd`,
+`outlier_min_ratio`, `outlier_hours`.
+
+Email is stdlib `smtplib` and configured under Settings → Alerts or with
+`TRACKER_SMTP_HOST`, `TRACKER_SMTP_PORT`, `TRACKER_SMTP_USERNAME`,
+`TRACKER_SMTP_PASSWORD`, `TRACKER_SMTP_SENDER`, `TRACKER_SMTP_RECIPIENT`,
+`TRACKER_SMTP_SECURITY` (`starttls`|`ssl`|`none`) and `TRACKER_SMTP_ENABLED`.
+One digest is sent per evaluation; each alert is deduped per
+`cooldown_hours` (default 20) in `tracker_alert_log`. Settings exposes **Send
+test email** and **Send now**; the background loop runs every
+`TRACKER_ALERT_INTERVAL_SECONDS` (default 300) when
+`TRACKER_ALERTS_ENABLED=true`.
+
+## Features and sharing
+
+Features are explicit per-project entities (`tracker_features`) linked to
+branches, commits or sessions (`tracker_feature_links`). Spend resolves with
+commit > session > branch precedence in one scan; feature detail and the public
+share page expose daily, weekly and monthly buckets. Unlinked branches with
+prefixes such as `feature/`, `feat/`, `bugfix/`, `fix/`, `chore/`, `refactor/`,
+`perf/`, `docs/`, `test/` or `ci/` are suggested as features. Budgets may target
+a feature (`feature_id`).
+
+A share link (`tracker_share_links`) is a hashed, revocable, optionally expiring
+token served at `/share/<token>` with no login. It exposes time and spend
+summaries, weekly/monthly intervals, spend grouped by feature, and a commit list
+— never budgets, settings or the rest of the app. The page is `noindex` with
+`Referrer-Policy: no-referrer`. Create and revoke links under Settings → Sharing
+or from a project header; the full URL is shown once at creation.
+
+## WakaTime backup import/export
+
+Settings → Backup moves existing editor history into or out of NikTrack.
+`GET /settings/backups/wakatime` (admin) downloads heartbeats as JSON
+(`{"format": "niktrack.wakatime-backup", …}`) or `?format=csv`; filters are
+`days=0|N` and `project_key=…`. The JSON shape is WakaTime-compatible
+(`time`, `project`, `branch`, `entity`, `language`, `category`, `is_write`,
+`machine_name`, `user_agent`, `duration_s`) plus NikTrack's project key, session
+and original id for an exact round trip.
+
+`POST /settings/backups/wakatime` (admin) accepts the same JSON envelope, a raw
+heartbeat array, a `{"data": [...]}` response, or CSV with a `time`/`ts` column.
+`?dry_run=1` validates without writing. Rows are validated individually,
+invalid rows are reported with their line number, and duplicate heartbeat ids
+are skipped, so re-uploading a backup is safe. Unknown project names are created
+through the normal project/alias resolver. Only `tracker_heartbeats` is touched:
+LLM usage, spend, budgets and commits are never imported or rewritten. Uploads
+are capped at 20 MB.
+
+## Data model additions
+
+- `tracker_owner` — the single owner password hash.
+- `tracker_web_sessions` — hashed browser session tokens with expiry/last seen.
+- `tracker_settings` — JSONB settings (SMTP, thresholds, feature flags).
+- `tracker_features` / `tracker_feature_links` — features and their links.
+- `tracker_share_links` — hashed public share tokens and view timestamps.
+- `tracker_alert_log` — delivered/failed alerts for dedupe and audit.
+
+`TrackerStore.clear()` truncates usage and tracker data, including the owner and
+sessions; it deliberately leaves `tracker_settings` (SMTP/threshold config) in
+place.
 
 ## Budgets
 
-Budgets are per project or branch, in USD (`cost_usd`), `tokens` or `requests`,
-for a `daily`, `weekly`, `monthly` or `total` period. A budget warns at
-`warn_pct`, then hard-blocks when `hard_block` is set. The router returns an
+Budgets are per project, branch or feature, in USD (`cost_usd`), `tokens` or
+`requests`, for a `daily`, `weekly`, `monthly` or `total` period. A budget warns
+at `warn_pct`, then hard-blocks when `hard_block` is set. The router returns an
 actionable `budget_exceeded` error (`code: budget_exceeded`) listing every
 blocked budget and the fix.
 
@@ -124,7 +229,18 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
 `editor`/`hook` > `read`; every authenticated token may read):
 
 - Overview / stats / models / providers / sessions / presence / heatmap /
-  calendar / day / model
+  calendar / day / model / window / matrix / attention
+- Browser auth: `GET /auth/status`, `POST /auth/setup`, `POST /auth/login`,
+  `POST /auth/logout`, `POST /auth/password`, `GET /auth/sessions`,
+  `DELETE /auth/sessions/{id}`
+- Features: list, suggest, create, detail, update, delete, link/unlink
+- Sharing: `GET/POST /settings/shares`, `DELETE /settings/shares/{id}`, public
+  `GET /share/{token}`
+- Settings: `GET/PUT /settings/catalog` (catalog editing requires
+  `APP_MODE=all`), `GET/PUT /settings/alerts`, `POST /settings/alerts/test`,
+  `POST /settings/alerts/send`, `GET /benchmarks`
+- WakaTime backups (admin): `GET /settings/backups/wakatime` (`format=json|csv`,
+  `days`, `project_key`) and `POST /settings/backups/wakatime` (`dry_run`)
 - Projects: create, merge, list, aliases, rename, commits, commit detail,
   recompute
 - Ingestion: `heartbeats`, `snapshots`, `tool-events`, `commits`, `presence`,
@@ -175,7 +291,11 @@ python -m worktracker keys revoke <id>                                 # revoke 
 ## Tests and coverage
 
 Tracker tests run against a disposable PostgreSQL database via
-`TEST_ROUTER_DATABASE_URL` (marker `postgres`; never commit credentials):
+`TEST_ROUTER_DATABASE_URL` (marker `postgres`; never commit credentials).
+`tests/test_worktracker_features.py` covers spend health, owner auth/sessions,
+features, share links, alert delivery and the new HTTP routes; the zero-build UI
+is parse-checked and unit-tested by `tests/js/worktracker-auth.test.cjs` under
+`node --test`:
 
 ```bash
 TEST_ROUTER_DATABASE_URL=postgresql://user:pass@localhost:55432/db \

@@ -279,12 +279,13 @@ def api(postgres_url, tmp_path):
     db.close()
 
 
-def test_worktracker_ui_links_back_to_dashboard(api):
+def test_worktracker_ui_serves_the_niktrack_shell(api):
     _store, client = api
-    page = run(client.get("/worktracker"))
+    page = run(client.get("/"))
     assert page.status_code == 200
-    assert 'href="/dashboard/history"' in page.text
-    assert "/dashboard/history?project=" in page.text
+    assert "NikTrack" in page.text
+    assert 'id="nav"' in page.text and "/assets/js/app.js" in page.text
+    assert run(client.get("/p", params={"key": PROJECT})).status_code == 200
 
 
 def test_slash_safe_project_and_commit_routes_over_http(api):

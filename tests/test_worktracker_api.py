@@ -72,8 +72,9 @@ def test_tokens_authentication_and_health(app, api, store, tmp_path):
     assert api.get("/worktracker/api/config", headers=editor).json()["auth_enabled"] is True
     response = api.get("/healthz")
     assert response.status_code == 200 and response.json()["database"] is True
-    assert api.get("/").headers["location"] == "/worktracker"
-    assert api.get("/worktracker").status_code == 200
+    shell = api.get("/")
+    assert shell.status_code == 200 and "NikTrack" in shell.text
+    assert api.get("/worktracker", follow_redirects=False).headers["location"] == "/"
     admin = Client(no_token_api(store, tmp_path))
     assert admin.get("/worktracker/api/whoami").json()["scope"] == "open"
     assert admin.get("/worktracker/api/config").json()["auth_enabled"] is False
@@ -92,7 +93,7 @@ def test_missing_store_and_missing_ui_manifest_errors(monkeypatch):
     original = __import__("worktracker.api", fromlist=["UI_PATH"]).UI_PATH
     try:
         __import__("worktracker.api", fromlist=["UI_PATH"]).UI_PATH = original.with_name("missing.html")
-        assert client.get("/worktracker").status_code == 404
+        assert client.get("/").status_code == 404
     finally:
         __import__("worktracker.api", fromlist=["UI_PATH"]).UI_PATH = original
 
