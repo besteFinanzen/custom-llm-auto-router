@@ -183,8 +183,14 @@ heartbeat array, a `{"data": [...]}` response, or CSV with a `time`/`ts` column.
 invalid rows are reported with their line number, and duplicate heartbeat ids
 are skipped, so re-uploading a backup is safe. Unknown project names are created
 through the normal project/alias resolver. Only `tracker_heartbeats` is touched:
-LLM usage, spend, budgets and commits are never imported or rewritten. Uploads
-are capped at 20 MB.
+LLM usage, spend, budgets and commits are never imported or rewritten.
+
+The UI uploads large backups in 512 KB slices through
+`POST /settings/backups/wakatime/chunk?upload_id=<uuid>&index=N&total=M`
+(admin, raw bytes per slice), so a proxy body limit or request timeout cannot
+abort the whole file; the last slice assembles and imports it. The UI accepts
+files up to 100 MB this way. Direct single-request API uploads remain available
+and are capped at 20 MB.
 
 ## Data model additions
 
@@ -240,7 +246,8 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `APP_MODE=all`), `GET/PUT /settings/alerts`, `POST /settings/alerts/test`,
   `POST /settings/alerts/send`, `GET /benchmarks`
 - WakaTime backups (admin): `GET /settings/backups/wakatime` (`format=json|csv`,
-  `days`, `project_key`) and `POST /settings/backups/wakatime` (`dry_run`)
+  `days`, `project_key`), `POST /settings/backups/wakatime` (`dry_run`) and
+  `POST /settings/backups/wakatime/chunk` for sliced uploads
 - Projects: create, merge, list, aliases, rename, commits, commit detail,
   recompute
 - Ingestion: `heartbeats`, `snapshots`, `tool-events`, `commits`, `presence`,

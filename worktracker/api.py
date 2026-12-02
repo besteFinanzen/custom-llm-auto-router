@@ -13,7 +13,10 @@ import datetime as dt
 import io
 import json
 import pathlib
+import shutil
+import tempfile
 import time
+import uuid
 from collections.abc import Mapping
 from typing import Any, ClassVar
 from urllib.parse import urlparse
@@ -21,6 +24,7 @@ from urllib.parse import urlparse
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
+from starlette.requests import ClientDisconnect
 
 from . import attention, benchmarks, notify
 from . import auth as web_auth
@@ -1411,9 +1415,50 @@ async def rejected(request: Request, limit: int = 100):
 
 # ------------------------------------------------- WakaTime backup/import
 MAX_WAKATIME_BACKUP_BYTES = 20 * 1024 * 1024
+MAX_WAKATIME_CHUNK_BYTES = 1024 * 1024
+MAX_WAKATIME_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_WAKATIME_CHUNKS = 400
 WAKATIME_CSV_FIELDS = ("id", "time", "project", "project_key", "branch", "entity",
                        "language", "category", "is_write", "machine_name",
                        "user_agent", "tool", "duration_s", "source")
+
+
+def _upload_root() -> pathlib.Path:
+    root = pathlib.Path(tempfile.gettempdir()) / "niktrack-uploads"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _upload_dir(upload_id: str) -> pathlib.Path:
+    try:
+        identifier = str(uuid.UUID(upload_id))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "upload_id must be a UUID") from exc
+    return _upload_root() / identifier
+
+
+def _cleanup_uploads(max_age_s: int = 2 * 3600) -> None:
+    """Remove abandoned chunk directories so retries cannot fill the disk."""
+    cutoff = time.time() - max_age_s
+    for child in _upload_root().iterdir():
+        try:
+            if child.is_dir() and child.stat().st_mtime < cutoff:
+                shutil.rmtree(child, ignore_errors=True)
+        except OSError:
+            continue
+
+
+async def _upload_body(request: Request, limit: int) -> bytes:
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > limit:
+        raise HTTPException(413, f"upload is larger than {limit // (1024 * 1024)} MB")
+    try:
+        raw = await request.body()
+    except ClientDisconnect as exc:
+        raise HTTPException(400, "upload connection closed before the body arrived; retry") from exc
+    if len(raw) > limit:
+        raise HTTPException(413, f"upload is larger than {limit // (1024 * 1024)} MB")
+    return raw
 
 
 def _wakatime_json_rows(data: Any) -> list[Any]:
@@ -1566,18 +1611,62 @@ async def export_wakatime_backup(request: Request, format: str = "json", days: i
 
 @router.post("/settings/backups/wakatime", dependencies=[Depends(Auth("admin"))])
 async def import_wakatime_backup(request: Request, dry_run: bool = False):
-    length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_WAKATIME_BACKUP_BYTES:
-        raise HTTPException(413, "backup is larger than 20 MB")
-    raw = await request.body()
-    if len(raw) > MAX_WAKATIME_BACKUP_BYTES:
-        raise HTTPException(413, "backup is larger than 20 MB")
+    raw = await _upload_body(request, MAX_WAKATIME_BACKUP_BYTES)
     try:
         entries = _wakatime_entries(raw)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     result = await _run(_import_wakatime, _store(request), entries, bool(dry_run))
     return result
+
+
+@router.post("/settings/backups/wakatime/chunk",
+             dependencies=[Depends(Auth("admin"))])
+async def import_wakatime_chunk(request: Request, upload_id: str, index: int,
+                                total: int, dry_run: bool = False):
+    """Receive one short slice of a large backup and import it on the last slice.
+
+    Proxies commonly cap request bodies at 1 MB and browser uploads can outlive a
+    single request timeout.  The UI therefore slices the file; each request stays
+    small while the server assembles the slices outside the database.
+    """
+    if total < 1 or total > MAX_WAKATIME_CHUNKS:
+        raise HTTPException(400, f"total must be between 1 and {MAX_WAKATIME_CHUNKS}")
+    if index < 0 or index >= total:
+        raise HTTPException(400, "index must be smaller than total")
+    directory = _upload_dir(upload_id)
+    raw = await _upload_body(request, MAX_WAKATIME_CHUNK_BYTES)
+    if index == 0:
+        _cleanup_uploads()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{index:05d}.part"
+    temporary = target.with_suffix(".tmp")
+    temporary.write_bytes(raw)
+    temporary.replace(target)
+
+    if index < total - 1:
+        return {"upload_id": upload_id, "complete": False,
+                "received": index + 1, "total": total, "bytes": len(raw)}
+
+    missing = [slot for slot in range(total)
+               if not (directory / f"{slot:05d}.part").is_file()]
+    if missing:
+        raise HTTPException(409, f"missing chunks: {missing[:10]}")
+    size = sum((directory / f"{slot:05d}.part").stat().st_size
+               for slot in range(total))
+    if size > MAX_WAKATIME_UPLOAD_BYTES:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise HTTPException(413, "backup is larger than 100 MB")
+    data = b"".join((directory / f"{slot:05d}.part").read_bytes()
+                    for slot in range(total))
+    try:
+        entries = _wakatime_entries(data)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
+    result = await _run(_import_wakatime, _store(request), entries, bool(dry_run))
+    return {**result, "upload_id": upload_id, "complete": True, "chunks": total}
 
 
 # ---------------------------------------------------------------- WakaTime API

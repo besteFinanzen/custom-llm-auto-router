@@ -9,6 +9,9 @@ import {
 } from "../lib.js";
 import { navigate } from "../router.js";
 
+const BACKUP_CHUNK_BYTES = 512 * 1024;
+const MAX_BACKUP_BYTES = 100 * 1024 * 1024;
+
 const TABS = [
   { key: "general", label: "General" },
   { key: "security", label: "Security" },
@@ -323,7 +326,7 @@ async function renderBackup(host) {
         <div class="row"><button class="btn" id="backup-preview">Preview</button>
           <button class="btn primary" id="backup-import">Import heartbeats</button></div>
         <div id="backup-result"></div>
-        <span class="hint">Upload a NikTrack export, a WakaTime heartbeat array, a <span class="mono">{"data": […]}</span> response or a CSV with a <span class="mono">time</span> column. Duplicate heartbeats are skipped, so importing the same file twice is safe. Maximum 20 MB.</span>
+        <span class="hint">Upload a NikTrack export, a WakaTime heartbeat array, a <span class="mono">{"data": […]}</span> response or a CSV with a <span class="mono">time</span> column. Duplicate heartbeats are skipped, so importing the same file twice is safe. Large backups are uploaded in 512 KB slices; maximum 100 MB.</span>
       </div>` })}
   </div>
   <div style="margin-top:16px">${card({ title: "What gets restored", body: `
@@ -374,17 +377,40 @@ async function renderBackup(host) {
       ${errorTable}
     </div>`;
   };
+  const uploadBackup = async (file, dryRun, progress) => {
+    const uploadId = crypto.randomUUID();
+    const total = Math.max(1, Math.ceil(file.size / BACKUP_CHUNK_BYTES));
+    let result = null;
+    for (let index = 0; index < total; index += 1) {
+      const start = index * BACKUP_CHUNK_BYTES;
+      const slice = file.slice(start, Math.min(start + BACKUP_CHUNK_BYTES, file.size));
+      const params = qs({
+        upload_id: uploadId, index, total, dry_run: dryRun ? 1 : undefined,
+      });
+      result = await api.upload(
+        `/settings/backups/wakatime/chunk${params}`,
+        slice, "application/octet-stream");
+      progress(index + 1, total);
+    }
+    return result;
+  };
   const runImport = async (dryRun) => {
     const file = host.querySelector("#backup-file").files[0];
     if (!file) { toast("Choose a backup file first", "err"); return; }
-    if (file.size > 20 * 1024 * 1024) { toast("Backup is larger than 20 MB", "err"); return; }
+    if (file.size > MAX_BACKUP_BYTES) { toast("Backup is larger than 100 MB", "err"); return; }
+    const preview = host.querySelector("#backup-preview");
+    const submit = host.querySelector("#backup-import");
+    preview.disabled = true;
+    submit.disabled = true;
+    resultHost.innerHTML = `<div class="card pad" style="margin-top:2px">
+      <div class="eyebrow">Uploading ${dryRun ? "preview" : "backup"}</div>
+      <div class="muted" id="backup-progress" style="font-size:12px;margin-top:6px">Starting…</div>
+    </div>`;
+    const progress = host.querySelector("#backup-progress");
     try {
-      const text = await file.text();
-      const type = /\.csv$/i.test(file.name) || file.type.includes("csv")
-        ? "text/csv" : "application/json";
-      const result = await api.upload(
-        `/settings/backups/wakatime${qs({ dry_run: dryRun ? 1 : undefined })}`,
-        text, type);
+      const result = await uploadBackup(file, dryRun, (done, total) => {
+        if (progress) progress.textContent = `Slice ${done} of ${total} sent…`;
+      });
       showResult(result);
       if (!dryRun) {
         toast(result.imported
@@ -392,7 +418,13 @@ async function renderBackup(host) {
           : "No new heartbeats to import",
         result.imported ? "good" : "");
       }
-    } catch (error) { toast(error.message, "err"); }
+    } catch (error) {
+      resultHost.innerHTML = errorBox(error, "Nothing was imported. Retry, or upload a smaller slice.");
+      toast(error.message, "err");
+    } finally {
+      preview.disabled = false;
+      submit.disabled = false;
+    }
   };
   host.querySelector("#backup-preview").addEventListener("click", () => runImport(true));
   host.querySelector("#backup-import").addEventListener("click", () => runImport(false));

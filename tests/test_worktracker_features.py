@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import uuid
 from typing import ClassVar
 
 import httpx
@@ -845,6 +846,82 @@ def test_wakatime_backup_round_trip(api):
     assert run(client.get(
         "/worktracker/api/settings/backups/wakatime",
         headers={"authorization": "Bearer read"})).status_code == 403
+
+
+def test_wakatime_backup_accepts_chunked_uploads(api):
+    store, client, _app = api
+    headers = {"authorization": "Bearer admin",
+               "content-type": "application/octet-stream"}
+    now = dt.datetime.now(dt.timezone.utc)
+    body = json.dumps([
+        {"time": now.isoformat(), "project": "Docs site", "project_key": PROJECT,
+         "entity": "/repo/demo/chunk-a.py", "duration_s": 20},
+        {"time": (now - dt.timedelta(days=1)).isoformat(), "project": "Docs site",
+         "project_key": PROJECT, "entity": "/repo/demo/chunk-b.py", "duration_s": 30},
+    ]).encode()
+    midpoint = len(body) // 2
+    upload_id = str(uuid.uuid4())
+
+    first = run(client.post(
+        "/worktracker/api/settings/backups/wakatime/chunk",
+        params={"upload_id": upload_id, "index": 0, "total": 2},
+        content=body[:midpoint], headers=headers))
+    assert first.status_code == 200
+    assert first.json()["complete"] is False
+    assert first.json()["received"] == 1
+    assert store.heartbeats(0, PROJECT, 100) == []
+
+    second = run(client.post(
+        "/worktracker/api/settings/backups/wakatime/chunk",
+        params={"upload_id": upload_id, "index": 1, "total": 2},
+        content=body[midpoint:], headers=headers))
+    assert second.status_code == 200
+    report = second.json()
+    assert report["complete"] is True and report["chunks"] == 2
+    assert report["imported"] == 2
+
+    # A dry run assembles and validates without writing.
+    preview_id = str(uuid.uuid4())
+    preview = run(client.post(
+        "/worktracker/api/settings/backups/wakatime/chunk",
+        params={"upload_id": preview_id, "index": 0, "total": 1, "dry_run": 1},
+        content=json.dumps([{"time": now.isoformat(), "project": "Docs site",
+                             "project_key": PROJECT, "entity": "/repo/demo/preview.py"}]).encode(),
+        headers=headers)).json()
+    assert preview["dry_run"] is True and preview["would_import"] == 1
+    assert len(store.heartbeats(0, PROJECT, 100)) == 2
+
+    # Re-uploading the same slices is idempotent.
+    again_id = str(uuid.uuid4())
+    for index, chunk in enumerate((body[:midpoint], body[midpoint:])):
+        again = run(client.post(
+            "/worktracker/api/settings/backups/wakatime/chunk",
+            params={"upload_id": again_id, "index": index, "total": 2},
+            content=chunk, headers=headers)).json()
+    assert again["complete"] is True
+    assert again["imported"] == 0 and again["duplicates"] == 2
+
+    assert run(client.post(
+        "/worktracker/api/settings/backups/wakatime/chunk",
+        params={"upload_id": "not-a-uuid", "index": 0, "total": 1},
+        content=b"[]", headers=headers)).status_code == 400
+    assert run(client.post(
+        "/worktracker/api/settings/backups/wakatime/chunk",
+        params={"upload_id": upload_id, "index": 2, "total": 2},
+        content=b"[]", headers=headers)).status_code == 400
+    assert run(client.post(
+        "/worktracker/api/settings/backups/wakatime/chunk",
+        params={"upload_id": upload_id, "index": 0, "total": 0},
+        content=b"[]", headers=headers)).status_code == 400
+    assert run(client.post(
+        "/worktracker/api/settings/backups/wakatime/chunk",
+        params={"upload_id": str(uuid.uuid4()), "index": 1, "total": 2},
+        content=b"[]", headers=headers)).status_code == 409
+    oversized = run(client.post(
+        "/worktracker/api/settings/backups/wakatime/chunk",
+        params={"upload_id": str(uuid.uuid4()), "index": 0, "total": 2},
+        content=b"x" * (1024 * 1024 + 1), headers=headers))
+    assert oversized.status_code == 413
 
 
 def test_jobs_and_refresh_endpoints_still_work(api):

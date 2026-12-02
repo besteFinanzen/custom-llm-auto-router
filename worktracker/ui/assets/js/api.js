@@ -33,8 +33,12 @@ async function request(path, options = {}) {
     headers: { Accept: "application/json", ...headers },
   };
   if (body !== undefined) {
+    const raw = typeof body === "string"
+      || (typeof Blob !== "undefined" && body instanceof Blob)
+      || (typeof ArrayBuffer !== "undefined"
+        && (body instanceof ArrayBuffer || ArrayBuffer.isView(body)));
     if (!init.headers["Content-Type"]) init.headers["Content-Type"] = "application/json";
-    init.body = typeof body === "string" ? body : JSON.stringify(body);
+    init.body = raw ? body : JSON.stringify(body);
   }
   const response = await fetch(`${BASE}${path}`, init);
   const text = await response.text();
