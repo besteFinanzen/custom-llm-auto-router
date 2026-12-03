@@ -698,6 +698,23 @@ class TrackerStore:
             raise KeyError(key)
         return row
 
+    def archived_project_keys(self) -> set[str]:
+        return {row["key"] for row in self._fetchall(
+            "SELECT key FROM tracker_projects WHERE archived")}
+
+    def set_project_archived(self, key: str, archived: bool = True) -> dict:
+        """Hide or restore a project without touching its usage history."""
+        project = self.lookup_project(key)
+        if not project:
+            raise KeyError(key)
+        row = require(self._fetchone(
+            """UPDATE tracker_projects SET archived = %s, updated_at = now()
+               WHERE key = %s RETURNING *""",
+            (bool(archived), project["key"])))
+        if not row:
+            raise KeyError(key)
+        return row
+
     def merge_projects(self, sources: str | Iterable[str], target: str) -> dict:
         """Fold one or more projects into ``target`` and keep their aliases.
 
@@ -862,11 +879,14 @@ class TrackerStore:
         return [{**project, "aliases": aliases.get(project["key"], [])}
                 for project in projects]
 
-    def list_projects(self, days: int = 0) -> list[dict]:
+    def list_projects(self, days: int = 0, include_archived: bool = False) -> list[dict]:
         self.sync_projects_from_usage()
         start = (dt.datetime.now(self.settings.tz).date() - dt.timedelta(days=days - 1)
                  if days > 0 else None)
-        projects = self._fetchall("SELECT * FROM tracker_projects ORDER BY display_name")
+        projects = self._fetchall(
+            "SELECT * FROM tracker_projects" +
+            ("" if include_archived else " WHERE archived = false") +
+            " ORDER BY display_name")
         totals = {
             row["project_key"]: float(row["active_s"] or 0)
             for row in self._fetchall(

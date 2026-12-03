@@ -441,6 +441,29 @@ function renameDialog(project, reload) {
   });
 }
 
+async function archiveProject(project) {
+  const ok = await confirmDialog({
+    title: "Hide this project?",
+    body: "It disappears from the Projects list and attention checks. Requests, coding time, budgets and commits are kept, and you can restore it later from Projects → Show archived.",
+    confirmLabel: "Hide project",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api.del(`/project?key=${encodeURIComponent(project.project.key)}`);
+    toast("Project archived", "good");
+    navigate("/projects");
+  } catch (error) { toast(error.message, "err"); }
+}
+
+async function restoreProject(project, reload) {
+  try {
+    await api.post(`/project/restore?key=${encodeURIComponent(project.project.key)}`);
+    toast("Project restored", "good");
+    reload();
+  } catch (error) { toast(error.message, "err"); }
+}
+
 export async function render(host, ctx) {
   let key = ctx.params.key;
   if (!key) {
@@ -493,16 +516,25 @@ export async function render(host, ctx) {
   const totalActive = Number(project.totals.active_s_total ?? rangeActive);
   const activeNote = rangeActive < 1 && totalActive > rangeActive
     ? `${dur(totalActive)} all time` : `${dur(rangeActive)} active`;
+  const archived = Boolean(project.project.archived);
+  const archivedBanner = archived ? `<div class="alert notice" style="margin-bottom:16px;cursor:default">
+    <div class="a-main">
+      <div class="a-title">Archived project</div>
+      <div class="a-detail">Hidden from the Projects list and attention checks. All requests, coding time, budgets and commits are still here.</div>
+    </div>
+    <button class="btn sm primary" id="restore-project">Restore project</button>
+  </div>` : "";
   host.innerHTML = pageHead({
     eyebrow: "Project",
     title: project.project.display_name || key,
-    subtitle: `<span class="mono">${key}</span> · ${activeNote} · ${integer(project.totals.commits)} commits`,
+    subtitle: `<span class="mono">${key}</span> · ${activeNote} · ${integer(project.totals.commits)} commits${archived ? " · archived" : ""}`,
     actions: `<div class="row">
       ${showBucket ? bucketSeg.html : ""}
       <a class="btn sm" href="/spend?range=${ctx.range}" data-link>Spend</a>
-      <button class="btn sm" id="share-project">Share</button>
-      <button class="btn sm" id="rename-project">Rename</button></div>`,
-  }) + tabs + body;
+      ${archived ? "" : `<button class="btn sm" id="share-project">Share</button>
+      <button class="btn sm" id="rename-project">Rename</button>
+      <button class="btn sm danger" id="delete-project">Delete</button>`}</div>`,
+  }) + archivedBanner + tabs + body;
 
   // Wire tables that need row handlers (commits, sessions) and chart links.
   host.querySelectorAll(".tbl tbody tr").forEach((row) => {
@@ -512,8 +544,10 @@ export async function render(host, ctx) {
   });
   bindChart(host);
   if (showBucket) bucketSeg.bind(host);
-  host.querySelector("#share-project").addEventListener("click", () => shareDialog(project, () => ctx.reload()));
-  host.querySelector("#rename-project").addEventListener("click", () => renameDialog(project, () => ctx.reload()));
+  host.querySelector("#share-project")?.addEventListener("click", () => shareDialog(project, () => ctx.reload()));
+  host.querySelector("#rename-project")?.addEventListener("click", () => renameDialog(project, () => ctx.reload()));
+  host.querySelector("#delete-project")?.addEventListener("click", () => archiveProject(project));
+  host.querySelector("#restore-project")?.addEventListener("click", () => restoreProject(project, () => ctx.reload()));
 
   if (tab === "commits") {
     const rows = [...host.querySelectorAll(".tbl tbody tr")];

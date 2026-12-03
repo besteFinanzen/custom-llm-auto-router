@@ -209,7 +209,9 @@ commit and session links; branches named `feature/…`, `feat/…`, `fix/…` an
 similar are suggested automatically, and budgets can target a feature. If an
 import or attribution creates several keys for the same work, **Projects → Merge
 projects** folds any number of them into one; old keys, roots and remotes keep
-resolving to the target, so late requests cannot recreate them.
+resolving to the target, so late requests cannot recreate them. **Delete** on a
+project archives it instead: it leaves the list but keeps all data, history and
+totals, and can be restored from **Projects → Show archived**.
 
 Existing editor history can be moved with **Settings → Backup**: download a
 WakaTime-style JSON or CSV heartbeat backup, or upload one. Imports accept a

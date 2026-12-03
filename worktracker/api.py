@@ -586,9 +586,11 @@ async def revoke_api_key(request: Request, key_id: str):
 # "path:/src/app"), so they contain slashes. Those endpoints therefore take the
 # key as a query parameter and only key-less paths appear in the route table;
 # the path-style aliases below resolve keys without slashes.
-async def _projects_list(request: Request, days: int = 30):
+async def _projects_list(request: Request, days: int = 30,
+                         include_archived: bool = False):
     store = _store(request)
-    return {"projects": await _run(store.list_projects, _int(days, 30, 0, 730))}
+    return {"projects": await _run(store.list_projects,
+                                   _int(days, 30, 0, 730), include_archived)}
 
 
 async def _projects_create(request: Request):
@@ -632,6 +634,14 @@ async def _projects_merge(request: Request):
         raise HTTPException(400, "target is required")
     try:
         return await _run(_store(request).merge_projects, sources, target)
+    except Exception as exc:
+        raise _bad(exc) from exc
+
+
+async def _project_archive(request: Request, key: str, archived: bool) -> dict:
+    try:
+        return {"project": await _run(_store(request).set_project_archived,
+                                      key, archived)}
     except Exception as exc:
         raise _bad(exc) from exc
 
@@ -686,8 +696,9 @@ async def _commit_detail(request: Request, key: str, sha: str):
 
 # --- key-less routes (query parameter `key`) ---------------------------------
 @router.get("/projects", dependencies=[Depends(Auth("read"))])
-async def list_projects(request: Request, days: int = 30):
-    return await _projects_list(request, days)
+async def list_projects(request: Request, days: int = 30,
+                        include_archived: bool = False):
+    return await _projects_list(request, days, include_archived)
 
 
 @router.post("/projects", dependencies=[Depends(Auth("editor"))])
@@ -716,6 +727,16 @@ async def rename_project(request: Request, key: str | None = None):
             body.get("color"))}
     except Exception as exc:
         raise _bad(exc) from exc
+
+
+@router.delete("/project", dependencies=[Depends(Auth("editor"))])
+async def archive_project(request: Request, key: str | None = None):
+    return await _project_archive(request, _key(request, key), True)
+
+
+@router.post("/project/restore", dependencies=[Depends(Auth("editor"))])
+async def restore_project(request: Request, key: str | None = None):
+    return await _project_archive(request, _key(request, key), False)
 
 
 @router.get("/project/aliases", dependencies=[Depends(Auth("read"))])
@@ -748,6 +769,16 @@ async def project_detail_path(key: str, request: Request, days: int = 30):
 @router.patch("/projects/{key}", dependencies=[Depends(Auth("editor"))])
 async def rename_project_path(key: str, request: Request):
     return await rename_project(request, key)
+
+
+@router.delete("/projects/{key}", dependencies=[Depends(Auth("editor"))])
+async def archive_project_path(key: str, request: Request):
+    return await _project_archive(request, key, True)
+
+
+@router.post("/projects/{key}/restore", dependencies=[Depends(Auth("editor"))])
+async def restore_project_path(key: str, request: Request):
+    return await _project_archive(request, key, False)
 
 
 @router.get("/projects/{key}/aliases", dependencies=[Depends(Auth("read"))])

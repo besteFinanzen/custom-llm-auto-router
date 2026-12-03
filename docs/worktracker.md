@@ -139,6 +139,23 @@ with the same slug are combined and their links and budgets follow. Source keys,
 roots and remotes become aliases of the target, so late requests cannot recreate
 the old projects. Use a database backup before a large cleanup.
 
+## Archiving projects
+
+Projects that are finished or no longer relevant can be hidden without deleting
+anything. **Delete** on a project page means *archive*: the project disappears
+from the Projects list and from Home/attention, but its requests, heartbeats,
+commits, budgets, features and share links remain, and its spend and coding time
+still count in totals. Direct links keep working; an archived project shows a
+banner with **Restore**.
+
+Projects → **Show archived** lists hidden projects and restores them with one
+click. API: `DELETE /worktracker/api/project?key=…` archives,
+`POST /worktracker/api/project/restore?key=…` restores, and
+`GET /worktracker/api/projects?include_archived=1` includes hidden rows. Path
+variants exist for keys without slashes (`DELETE /projects/{key}`,
+`POST /projects/{key}/restore`). Archiving is idempotent and never removes
+usage history.
+
 ## Spend health and alerts
 
 `worktracker/attention.py` is the single evaluator behind Home and email alerts,
@@ -278,8 +295,8 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `days`, `project_key`), `POST /settings/backups/wakatime` (`dry_run`),
   `POST /settings/backups/wakatime/chunk` for sliced uploads and
   `POST /settings/backups/wakatime/recompute` to derive active time from gaps
-- Projects: create, merge, list, aliases, rename, commits, commit detail,
-  recompute
+- Projects: create, merge, list (`include_archived`), archive, restore, aliases,
+  rename, commits, commit detail, recompute
 - Ingestion: `heartbeats`, `snapshots`, `tool-events`, `commits`, `presence`,
   `usage` (batch; rejects invalid rows individually)
 - Budgets: list, create, delete, `budget/check`

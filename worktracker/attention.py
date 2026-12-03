@@ -167,8 +167,11 @@ def evaluate(store: TrackerStore, now: dt.datetime | None = None) -> dict:
     ratio = float(limits["outlier_min_ratio"]) or 1.0
     dynamic = max(percentile * ratio, floor)
     effective = min(dynamic, cap)
+    archived = store.archived_project_keys()
     outliers = store.outlier_requests(effective, int(limits["outlier_hours"]))
-    outliers = [o for o in outliers if float(o["cost"]) >= cap or float(o["cost"]) >= dynamic]
+    outliers = [o for o in outliers
+                if o["project_id"] not in archived
+                and (float(o["cost"]) >= cap or float(o["cost"]) >= dynamic)]
 
     rejected_rows = store.rejected(100)
     cutoff = now - dt.timedelta(hours=24)
@@ -180,7 +183,8 @@ def evaluate(store: TrackerStore, now: dt.datetime | None = None) -> dict:
         except (TypeError, ValueError):
             continue
 
-    budgets = _budget_rows(store, now)
+    budgets = [row for row in _budget_rows(store, now)
+               if row["project_key"] not in archived]
     items = _items(budgets, outliers, rejected, warn_pct)
 
     project_rows = store.list_projects(30)

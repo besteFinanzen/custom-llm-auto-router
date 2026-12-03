@@ -1131,6 +1131,87 @@ def test_list_projects_reports_range_and_all_time_active(store):
     assert detail["totals"]["active_s_total"] == 75
 
 
+def test_archive_project_hides_it_but_keeps_history(store):
+    project = "path:/repo/archive-me"
+    store.resolve_project(project, display_name="Archive me")
+    store.record_usage_event(_usage("archive-usage", project_id=project, cost=2.5))
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    store.record_heartbeat({"time": now.isoformat(), "project": project,
+                            "entity": "/repo/archive-me/a.py", "duration_s": 90})
+    store.upsert_budget({"project_key": project, "metric": "cost",
+                         "period": "daily", "limit": 0.5})
+    before = attention.evaluate(store)
+    assert any(row["project_key"] == project for row in before["budgets"])
+    assert any(row["project_id"] == project for row in before["outliers"])
+
+    assert project in {row["key"] for row in store.list_projects(30)}
+    archived = store.set_project_archived(project)
+    assert archived["archived"] is True
+    assert project not in {row["key"] for row in store.list_projects(30)}
+    hidden = {row["key"]: row for row in store.list_projects(30, include_archived=True)}
+    assert hidden[project]["archived"] is True
+    # Hiding never removes the project, its alias or its history.
+    assert store.lookup_project(project)["key"] == project
+    detail = store.project_detail(project, 30)
+    assert detail["totals"]["requests"] == 1
+    assert detail["totals"]["cost"] == 2.5
+    assert detail["totals"]["active_s"] == 90
+    hidden_report = attention.evaluate(store)
+    assert all(row["project_key"] != project for row in hidden_report["budgets"])
+    assert all(row["project_id"] != project for row in hidden_report["outliers"])
+    assert all(item.get("project_key") != project for item in hidden_report["items"])
+
+    # Archiving is idempotent and restoring makes it visible again.
+    assert store.set_project_archived(project)["archived"] is True
+    restored = store.set_project_archived(project, False)
+    assert restored["archived"] is False
+    assert project in {row["key"] for row in store.list_projects(30)}
+    with pytest.raises(KeyError):
+        store.set_project_archived("path:/repo/does-not-exist")
+
+
+def test_project_archive_and_restore_api(api):
+    store, client, _app = api
+    admin = {"authorization": "Bearer admin"}
+    read = {"authorization": "Bearer read"}
+    project = "path:/repo/archive-api"
+    store.resolve_project(project)
+    store.record_usage_event(_usage("archive-api-usage", project_id=project))
+
+    denied = run(client.delete("/worktracker/api/project", params={"key": project},
+                               headers=read))
+    assert denied.status_code == 403
+    hidden = run(client.delete("/worktracker/api/project", params={"key": project},
+                               headers=admin))
+    assert hidden.status_code == 200 and hidden.json()["project"]["archived"] is True
+    listed = run(client.get("/worktracker/api/projects", headers=admin)).json()["projects"]
+    assert project not in {row["key"] for row in listed}
+    archived = run(client.get("/worktracker/api/projects",
+                              params={"include_archived": "true"},
+                              headers=admin)).json()["projects"]
+    assert next(row for row in archived if row["key"] == project)["archived"] is True
+    detail = run(client.get("/worktracker/api/project", params={"key": project},
+                            headers=admin))
+    assert detail.status_code == 200 and detail.json()["totals"]["requests"] == 1
+
+    restored = run(client.post("/worktracker/api/project/restore",
+                               params={"key": project}, headers=admin))
+    assert restored.status_code == 200 and restored.json()["project"]["archived"] is False
+    listed = run(client.get("/worktracker/api/projects", headers=admin)).json()["projects"]
+    assert project in {row["key"] for row in listed}
+
+    # Path-style aliases work for keys without slashes.
+    path_key = "archive-api-flat"
+    store.resolve_project(path_key)
+    assert run(client.delete(f"/worktracker/api/projects/{path_key}",
+                             headers=admin)).status_code == 200
+    assert run(client.post(f"/worktracker/api/projects/{path_key}/restore",
+                           headers=admin)).status_code == 200
+    missing = run(client.delete("/worktracker/api/project",
+                                params={"key": "path:/repo/nope"}, headers=admin))
+    assert missing.status_code == 404
+
+
 def test_recompute_endpoint_is_admin_only(api):
     store, client, _app = api
     headers = {"authorization": "Bearer admin"}

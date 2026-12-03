@@ -106,8 +106,9 @@ function mergeProjectsDialog(projects, reload) {
 export async function render(host, ctx) {
   const { range } = ctx;
   const days = rangeDays(range);
+  const archivedView = ["1", "true"].includes(String(ctx.params.archived || ""));
   const [projects, report, features] = await Promise.all([
-    api.get(`/projects?days=${days}`),
+    api.get(`/projects?days=${days}${archivedView ? "&include_archived=1" : ""}`),
     api.get("/attention").catch(() => ({ projects: [], budgets: [] })),
     api.get("/features").catch(() => ({ features: [] })),
   ]);
@@ -128,6 +129,10 @@ export async function render(host, ctx) {
       budget_limit: extra.budget_limit ?? null };
   });
   const filter = (ctx.params.q || "").toLowerCase();
+  const viewParams = new URLSearchParams({ range });
+  if (ctx.params.q) viewParams.set("q", ctx.params.q);
+  if (!archivedView) viewParams.set("archived", "1");
+  const archiveHref = `/projects?${viewParams.toString()}`;
   const visible = filter
     ? list.filter((project) => `${project.display_name} ${project.key}`.toLowerCase().includes(filter))
     : list;
@@ -138,6 +143,7 @@ export async function render(host, ctx) {
   const activeOutsideRange = days > 0 && totalActive === 0 && totalActiveAll > 0;
   const budgeted = list.filter((project) => project.budget_pct != null);
   const over = budgeted.filter((project) => Number(project.budget_pct) >= 100);
+  const archivedCount = list.filter((project) => project.archived).length;
 
   const rows = visible.map((project) => {
     const tone = budgetTone(project.budget_pct, 80);
@@ -153,7 +159,10 @@ export async function render(host, ctx) {
       href: projectPath(project.key, { range }),
       cells: [
         `<div class="stack" style="gap:1px">
-          <span class="primary">${project.display_name || project.key}</span>
+          <span class="row" style="gap:6px;justify-content:flex-start">
+            <span class="primary">${project.display_name || project.key}</span>
+            ${project.archived ? pill("Archived", "warn") : ""}
+          </span>
           <span class="sub mono">${shortKey(project.key)}</span>
         </div>`,
         `<span class="num">${usd(project.cost)}</span>`,
@@ -181,19 +190,22 @@ export async function render(host, ctx) {
     rows,
     onRow: (row) => { if (row.dataset.href) navigate(row.dataset.href); },
     empty: empty({
-      title: filter ? "No project matches" : "No projects yet",
-      sub: filter ? "Try a shorter search." : "Projects appear after the first attributed request, or you can create one now.",
+      title: filter ? "No project matches" : archivedView ? "No archived projects" : "No projects yet",
+      sub: filter ? "Try a shorter search."
+        : archivedView ? "Projects you hide from the list appear here."
+        : "Projects appear after the first attributed request, or you can create one now.",
     }),
   });
 
   host.innerHTML = pageHead({
     eyebrow: "Analyze",
     title: "Projects",
-    subtitle: `${list.length} project${list.length === 1 ? "" : "s"} · last ${days === 730 ? "two years" : `${days} day${days === 1 ? "" : "s"}`}`,
+    subtitle: `${list.length} project${list.length === 1 ? "" : "s"}${archivedCount ? ` · ${archivedCount} archived` : ""} · last ${days === 730 ? "two years" : `${days} day${days === 1 ? "" : "s"}`}`,
     actions: `<div class="row">
       <input id="project-filter" placeholder="Filter projects" value="${(ctx.params.q || "").replace(/"/g, "&quot;")}" style="width:190px">
       <a class="btn sm" href="/spend?range=${range}" data-link>Spend</a>
-      ${list.length > 1 ? `<button class="btn sm" id="merge-projects">Merge projects</button>` : ""}
+      <a class="btn sm" href="${archiveHref}" data-link>${archivedView ? "Hide archived" : "Show archived"}</a>
+      ${!archivedView && list.length > 1 ? `<button class="btn sm" id="merge-projects">Merge projects</button>` : ""}
       <button class="btn sm primary" id="new-project">New project</button></div>`,
   }) + `
   ${activeOutsideRange ? `<div class="alert notice" style="margin-bottom:16px;cursor:default">
