@@ -95,6 +95,13 @@ Attribution mode is set with `TRACKER_ATTRIBUTION_MODE`:
 ## Data model
 
 `usage_events` is immutable: stored tokens, cost and latency are never rewritten.
+Token counts come from the upstream when reported. Streaming calls request
+`stream_options.include_usage`, retry once without it if the provider rejects
+the field, and fall back to assistant content/tool-argument character estimates
+only when usage is absent; `estimated` marks those rows. A numeric `usage.cost`
+from OpenRouter is stored as the actual USD cost. Cached prompt tokens
+(`prompt_cache_hit_tokens` or `prompt_tokens_details.cached_tokens`) are billed
+at the models.dev cache-read price rather than the full input price.
 Everything else hangs off it:
 
 - `tracker_projects` / `tracker_project_aliases` — user-named projects with

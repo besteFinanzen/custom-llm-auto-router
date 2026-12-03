@@ -7,7 +7,14 @@ import json
 import pytest
 
 from catalog import Catalog
-from selector import Ranks, context_requirement, effective, rank_candidates, score
+from selector import (
+    Ranks,
+    cache_input_cost,
+    context_requirement,
+    effective,
+    rank_candidates,
+    score,
+)
 from state import State
 
 RAW = {
@@ -187,5 +194,17 @@ def test_free_variant_always_costs_zero(cat, st, rk, tmp_path):
     }}))
     rk.load()
     assert effective(m, rk)[:2] == (0.0, 0.0)
+    assert cache_input_cost(m, rk) == 0.0
     cands, _ = rank_candidates(cat, "low", rk, st)
     assert m.id in [c.id for c in cands]
+
+
+def test_cache_input_cost_uses_refreshed_price(cat, rk, tmp_path):
+    m = cat.models["p1/paid"]
+    (tmp_path / "ranks.json").write_text(json.dumps({"models": {
+        m.id: {"data": {"cost_in": 3.0, "cost_out": 3.0, "cost_cache_in": 0.25}},
+    }}))
+    rk.load()
+    assert cache_input_cost(m, rk) == 0.25
+    # Without a cache price the normal input price is the safe fallback.
+    assert cache_input_cost(m, Ranks(tmp_path.parent / "missing")) == 3.0

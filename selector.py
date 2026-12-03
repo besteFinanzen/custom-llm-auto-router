@@ -148,6 +148,21 @@ def effective(model: Model, ranks: Ranks) -> tuple[float, float, int, bool]:
     )
 
 
+def cache_input_cost(model: Model, ranks: Ranks) -> float:
+    """USD per 1M cached prompt tokens, falling back to the normal input price."""
+    d = ranks.components(model.id).get("data") or {}
+    if model.cost_override is not None:
+        return float(model.cost_override)
+    if str(getattr(model, "upstream", "")).endswith(":free"):
+        return 0.0
+    if d.get("cost_cache_in") is not None:
+        return float(d["cost_cache_in"])
+    explicit = getattr(model, "cost_cache_in", None)
+    if explicit is not None:
+        return float(explicit)
+    return float(d.get("cost_in", model.cost_in))
+
+
 def _text_length(value: Any) -> int:
     if isinstance(value, str):
         return len(value)

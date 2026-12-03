@@ -145,10 +145,10 @@ models:
   # Retired :free variants are removed from the catalog (minimax-m3.1-flash's
   # free launch ended 2026-10-22); discovered free models cover that ground.
   - {id: openrouter/free,        provider: openrouter, upstream: openrouter/free,              cost_in: 0, cost_out: 0, seed_rank: 40, context: 200000, output: 8000,   tools: true, image: false, aa_slug: null, oc_id: null}
-  - {id: openrouter/deepseek-v4.1-flash, provider: openrouter, upstream: deepseek/deepseek-v4.1-flash, cost_in: 0.049, cost_out: 0.375, seed_rank: 52, context: 1048576, output: 943718, tools: true, image: false, aa_slug: null, oc_id: deepseek-v4.1-flash}
-  - {id: openrouter/deepseek-v4-pro,     provider: openrouter, upstream: deepseek/deepseek-v4-pro,     cost_in: 0.95526, cost_out: 1.91052, seed_rank: 62, context: 1048576, output: 384000, tools: true, image: false, aa_slug: null, oc_id: deepseek-v4-pro}
+  - {id: openrouter/deepseek-v4.1-flash, provider: openrouter, upstream: deepseek/deepseek-v4.1-flash, cost_in: 0.049, cost_out: 0.375, cost_cache_in: 0.018, seed_rank: 52, context: 1048576, output: 943718, tools: true, image: false, aa_slug: null, oc_id: deepseek-v4.1-flash}
+  - {id: openrouter/deepseek-v4-pro,     provider: openrouter, upstream: deepseek/deepseek-v4-pro,     cost_in: 0.95526, cost_out: 1.91052, cost_cache_in: 0.21, seed_rank: 62, context: 1048576, output: 384000, tools: true, image: false, aa_slug: null, oc_id: deepseek-v4-pro}
 
   # ---- DeepSeek direct (paid; real balance check via /user/balance) ---------
   # upstream ids are the DeepSeek API ids; mdev_id maps to models.dev for price/limit refresh
-  - {id: deepseek/chat,     provider: deepseek, upstream: deepseek-chat,     mdev_id: deepseek-v4-flash, cost_in: 0.15, cost_out: 0.60, seed_rank: 50, context: 1048576, output: 393216, tools: true, image: false, aa_slug: null, oc_id: null}
-  - {id: deepseek/reasoner, provider: deepseek, upstream: deepseek-reasoner, mdev_id: deepseek-v4-pro,   cost_in: 0.66, cost_out: 1.98, seed_rank: 63, context: 1048576, output: 393216, tools: true, image: false, aa_slug: null, oc_id: null}
+  - {id: deepseek/chat,     provider: deepseek, upstream: deepseek-chat,     mdev_id: deepseek-v4-flash, cost_in: 0.15, cost_out: 0.60, cost_cache_in: 0.003, seed_rank: 50, context: 1048576, output: 393216, tools: true, image: false, aa_slug: null, oc_id: null}
+  - {id: deepseek/reasoner, provider: deepseek, upstream: deepseek-reasoner, mdev_id: deepseek-v4-pro,   cost_in: 0.66, cost_out: 1.98, cost_cache_in: 0.022, seed_rank: 63, context: 1048576, output: 393216, tools: true, image: false, aa_slug: null, oc_id: null}

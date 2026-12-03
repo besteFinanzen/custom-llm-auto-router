@@ -1,5 +1,12 @@
 """Provider catalog activation and authentication tests."""
-from catalog import ROOT, Catalog
+from catalog import ROOT, Catalog, Provider
+
+
+def test_provider_stream_usage_defaults_true_and_can_be_disabled():
+    assert Provider("p", {"base_url": "http://example.invalid"}).stream_usage is True
+    assert Provider(
+        "p", {"base_url": "http://example.invalid", "stream_usage": False}
+    ).stream_usage is False
 
 
 def test_google_provider_uses_gemini_api_key(monkeypatch):

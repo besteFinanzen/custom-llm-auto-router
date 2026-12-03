@@ -39,6 +39,9 @@ class Provider:
         self.balance = cfg.get("balance") or {"type": "none"}
         self.headers = cfg.get("headers") or {}
         self.discovery = cfg.get("discovery") or {}
+        # Ask streaming upstreams for a final usage chunk by default; providers
+        # that reject stream_options can opt out here.
+        self.stream_usage = bool(cfg.get("stream_usage", True))
         # optional: discovery URL when the OpenAI-compatible base differs from the
         # models-list endpoint (e.g. opencode.ai: /inference/openai/v1 vs /inference/v1)
         self.models_url = cfg.get("models_url")
@@ -56,6 +59,7 @@ class Model:
     id: str
     provider: str
     upstream: str
+    cost_cache_in: float | None
 
     def __init__(self, cfg: dict):
         self.rank_override = None
@@ -70,6 +74,8 @@ class Model:
         self.enabled = cfg.get("enabled", True)
         self.cost_in = float(cfg.get("cost_in", 0))
         self.cost_out = float(cfg.get("cost_out", 0))
+        self.cost_cache_in = (float(cfg["cost_cache_in"])
+                              if cfg.get("cost_cache_in") is not None else None)
         self.seed_rank = float(cfg.get("seed_rank", 0))
         self.context = int(cfg.get("context", 32768))
         self.tools = bool(cfg.get("tools", True))

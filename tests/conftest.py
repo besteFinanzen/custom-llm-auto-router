@@ -54,7 +54,7 @@ presets:
     require_tools: false
     weights: {aa_intelligence: 1}
 models:
-  - {id: fake/strong, provider: fake,  upstream: strong, cost_in: 4, cost_out: 4, seed_rank: 90, context: 200000, tools: true}
+  - {id: fake/strong, provider: fake,  upstream: strong, cost_in: 4, cost_out: 4, cost_cache_in: 1, seed_rank: 90, context: 200000, tools: true}
   - {id: fake/mid,    provider: fake,  upstream: mid,    cost_in: 1, cost_out: 1, seed_rank: 50, context: 200000, tools: true}
   - {id: fake2/cheap, provider: fake2, upstream: cheap,  cost_in: 0, cost_out: 0, seed_rank: 30, context: 200000, tools: true}
 """

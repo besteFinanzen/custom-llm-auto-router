@@ -58,6 +58,13 @@ class StubHandler(BaseHTTPRequestHandler):
             return self._send(403, {"error": {"message": "forbidden", "type": "auth_error"}})
         if action == "err":
             return self._send(500, {"error": {"message": "boom"}})
+        if action == "sse_reject_options":
+            # Some OpenAI-compatible endpoints reject stream_options instead
+            # of ignoring it; the gateway should retry once without it.
+            if "stream_options" in body:
+                return self._send(400, {"error": {"message": "stream_options unsupported",
+                                                  "type": "bad_request"}})
+            action = "sse"
         if action == "sse":
             payload = (
                 b'data: {"id":"s","object":"chat.completion.chunk","choices":[{"index":0,'
@@ -66,6 +73,26 @@ class StubHandler(BaseHTTPRequestHandler):
                 b'"delta":{},"finish_reason":"stop"}]}\n\n'
                 b"data: [DONE]\n\n"
             )
+            return self._send(200, payload, ctype="text/event-stream")
+        if action == "sse_cached_usage":
+            payload = b"".join([
+                _sse(_chunk({"role": "assistant", "content": "hi"})),
+                _sse(_chunk({}, "stop")),
+                _sse(_chunk({}, choices=[], usage={
+                    "prompt_tokens": 100, "completion_tokens": 10,
+                    "prompt_cache_hit_tokens": 80})),
+                b"data: [DONE]\n\n",
+            ])
+            return self._send(200, payload, ctype="text/event-stream")
+        if action == "sse_reported_cost":
+            payload = b"".join([
+                _sse(_chunk({"role": "assistant", "content": "hi"})),
+                _sse(_chunk({}, "stop")),
+                _sse(_chunk({}, choices=[], usage={"prompt_tokens": 100,
+                                                   "completion_tokens": 50,
+                                                   "cost": 0.0123456789})),
+                b"data: [DONE]\n\n",
+            ])
             return self._send(200, payload, ctype="text/event-stream")
         if action == "sse_after_finish":
             payload = b"".join([

@@ -57,6 +57,18 @@ def test_compose_forces_free_variant_cost_zero():
     assert data["context"] == 1000  # non-cost metadata is preserved
 
 
+def test_compose_stores_cache_read_price():
+    m = _model(mid="deepseek/chat", provider="deepseek",
+               upstream="deepseek-chat", mdev_id="deepseek-v4-flash")
+    mdev = {"deepseek": {"models": {"deepseek-v4-flash": {
+        "cost": {"input": 0.15, "output": 0.6, "cache_read": 0.003},
+    }}}}
+    out = compose(None, {"deepseek/chat": m}, None, None, mdev, {})
+    data = out["models"]["deepseek/chat"]["data"]
+    assert data["cost_in"] == 0.15
+    assert data["cost_cache_in"] == 0.003
+
+
 def test_compose_keeps_paid_prices_for_non_free_models():
     m = _model(mid="openrouter/paid", upstream="vendor/model")
     old = {"openrouter/paid": {"data": {"cost_in": 1.5, "cost_out": 2.5}}}

@@ -133,9 +133,20 @@ price ($/1M tokens, 0.75·input + 0.25·output) of the model it would pick right
 - OpenCode `/models` shows the cost *ceiling* in each preset's display name
   (`Router Low (~free)`, `Router High (≤$5/1M)`, …)
 
-**Actual cost per request** — computed from real token usage (or a chars/4
-estimate for streams) × the chosen model's prices:
+**Actual cost per request** — taken from the upstream's reported usage when
+available, otherwise from a chars/4 estimate:
 
+- streaming calls request `stream_options.include_usage` so providers report
+  final prompt/completion tokens; if a provider rejects the field the call is
+  retried once without it (set `stream_usage: false` on a provider to skip it)
+- a numeric `usage.cost` (OpenRouter) is stored as the actual USD cost instead
+  of recomputing from catalog prices
+- cached prompt tokens (DeepSeek `prompt_cache_hit_tokens`, OpenAI
+  `prompt_tokens_details.cached_tokens`) are billed at the models.dev
+  `cache_read` price, which is much cheaper than fresh input
+- fallback stream estimates count assistant content/tool-argument characters,
+  not raw SSE bytes, so JSON and framing overhead are not billed
+- `estimated: true` is recorded only when the provider did not report tokens
 - appended to every decision line: `cost_usd` + `price: {in, out}`
 - response headers: `x-router-model`, `x-router-cost-usd` (non-stream)
 - aggregated in `state/state.json` and exposed by `GET /v1/status` →

@@ -38,13 +38,14 @@ from catalog import ROOT, Catalog, Model, load_dotenv
 from discovery import load_discovered
 from selector import (
     Ranks,
+    cache_input_cost,
     context_error,
     context_requirement,
     effective,
     preset_estimate,
     rank_for_request,
 )
-from sse import normalize_sse_stream
+from sse import StreamNormalizer, delta_chars
 from state import State
 from titles import TitleCache
 from tracker import PostgresUsage
@@ -65,6 +66,30 @@ if APP_MODE not in {"all", "router", "tracker"}:
     APP_MODE = "all"
 EST_CHARS_PER_TOKEN = 4
 DECISIONS_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _cached_tokens(usage: dict) -> int:
+    """Prompt tokens served from a provider cache, when reported.
+
+    DeepSeek exposes ``prompt_cache_hit_tokens``; OpenAI-compatible providers
+    use ``prompt_tokens_details.cached_tokens``. Cached input is much cheaper
+    than fresh input, so billing it at the normal input price overstates spend.
+    """
+    value = usage.get("prompt_cache_hit_tokens")
+    if value is None:
+        details = usage.get("prompt_tokens_details")
+        if isinstance(details, dict):
+            value = details.get("cached_tokens")
+    if value is None:
+        value = usage.get("cache_read_input_tokens")
+    if value is None:
+        return 0
+    try:
+        return max(int(value), 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 MAX_REJECTED_LOGGED = 40
 HOST = os.environ.get("ROUTER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", os.environ.get("ROUTER_PORT", "4141")))
@@ -374,6 +399,7 @@ class Runtime:
                 "budget_warnings": rec.get("budget_warnings") or [],
                 "escalated": bool(rec.get("escalated")),
                 "preset_requested": rec.get("preset_requested"),
+                "cached_tokens": int((rec.get("usage") or {}).get("cached") or 0),
             },
         }
         if self.worktracker:
@@ -563,10 +589,26 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
         if rt.state.is_provider_failed(prov.id, failure_policy):
             raise UpstreamFail(503, f"provider {prov.id} excluded after consecutive failures")
 
-    try:
+    upstream_body = dict(body)
+    if stream and prov.stream_usage:
+        options = dict(upstream_body.get("stream_options") or {})
+        options["include_usage"] = True
+        upstream_body["stream_options"] = options
+
+    async def send(payload: dict):
         req = rt.client.build_request("POST", f"{prov.base_url}/chat/completions",
-                                      json=body, headers=prov.auth_headers())
-        resp = await rt.client.send(req, stream=True)
+                                      json=payload, headers=prov.auth_headers())
+        return await rt.client.send(req, stream=True)
+
+    try:
+        resp = await send(upstream_body)
+        # A few OpenAI-compatible endpoints reject stream_options instead of
+        # ignoring it. Retry once without usage reporting; the fallback token
+        # estimate still works and the provider can set stream_usage: false.
+        if stream and resp.status_code == 400 and "stream_options" in upstream_body:
+            await resp.aclose()
+            upstream_body.pop("stream_options", None)
+            resp = await send(upstream_body)
         if resp.status_code >= 400:
             raw = await resp.aread()
             await resp.aclose()
@@ -608,15 +650,18 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
                            latency_ms=int((time.time() - t0) * 1000)) from exc
 
     cost_in, cost_out, _, _ = effective(model, rt.ranks)
+    cache_in = cache_input_cost(model, rt.ranks)
 
-    def cost_of(tin: int, tout: int) -> float:
-        return round(tin / 1e6 * cost_in + tout / 1e6 * cost_out, 6)
+    def cost_of(tin: int, tout: int, cached: int = 0) -> float:
+        cached = min(max(cached, 0), tin)
+        return round(
+            ((tin - cached) * cost_in + cached * cache_in + tout * cost_out) / 1e6, 6)
 
     est_in = len(json.dumps(body)) // EST_CHARS_PER_TOKEN
     if stream:
         async def gen():
-            n = 0
             ttft_ms: int | None = None
+            normalizer = StreamNormalizer()
             try:
                 # Decode upstream content-encoding (gzip/deflate/br) so the
                 # downstream sees plain SSE. Some upstreams (DeepSeek) gzip
@@ -624,29 +669,62 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
                 # header makes clients fail with "stream ended without
                 # finish_reason".
                 async def upstream_bytes():
-                    nonlocal n, ttft_ms
+                    nonlocal ttft_ms
                     async for chunk in resp.aiter_bytes():
                         if ttft_ms is None:
                             ttft_ms = int((time.time() - t0) * 1000)
-                        n += len(chunk)
                         yield chunk
 
                 # Hold finish_reason back until the stream ends so providers
                 # that keep sending deltas after it do not crash strict
-                # OpenAI-compatible clients.
-                async for chunk in normalize_sse_stream(upstream_bytes()):
-                    yield chunk
+                # OpenAI-compatible clients. The normalizer also collects
+                # provider-reported usage and output characters for billing.
+                async for chunk in upstream_bytes():
+                    for frame in normalizer.feed(chunk):
+                        yield frame
+                    if normalizer.done:
+                        break
+                else:
+                    for frame in normalizer.finish():
+                        yield frame
             finally:
                 await resp.aclose()
-                tout = max(n // (EST_CHARS_PER_TOKEN * 2), 1)
-                cost = cost_of(est_in, tout)
+                reported = normalizer.usage
+
+                def as_int(*keys: str) -> int | None:
+                    for key in keys:
+                        value = reported.get(key)
+                        if isinstance(value, bool) or value is None:
+                            continue
+                        try:
+                            return max(int(value), 0)
+                        except (TypeError, ValueError):
+                            continue
+                    return None
+
+                tin = as_int("prompt_tokens", "input_tokens")
+                tout = as_int("completion_tokens", "output_tokens")
+                estimated = tin is None or tout is None
+                if tin is None:
+                    tin = est_in
+                if tout is None:
+                    # Count assistant content/tool-argument characters, not raw
+                    # SSE bytes: framing and JSON overhead made old estimates
+                    # visibly inflate spend.
+                    tout = max(normalizer.output_chars // EST_CHARS_PER_TOKEN, 1)
+                cached = min(_cached_tokens(reported), tin)
+                cost = cost_of(tin, tout, cached)
+                reported_cost = reported.get("cost")
+                if isinstance(reported_cost, (int, float)) and not isinstance(reported_cost, bool):
+                    cost = round(max(float(reported_cost), 0.0), 10)
                 rec.update(chosen=model.id, latency_ms=int((time.time() - t0) * 1000),
                            ttft_ms=ttft_ms, stream=True,
-                           usage={"in": est_in, "out": tout, "estimated": True},
+                           usage={"in": tin, "out": tout, "cached": cached,
+                                  "estimated": estimated},
                            cost_usd=cost, price={"in": cost_in, "out": cost_out},
                            outcome="success")
-                await rt.track_usage(model, est_in, tout, cost, rec,
-                                     estimated=True, stream=True)
+                await rt.track_usage(model, tin, tout, cost, rec,
+                                     estimated=estimated, stream=True)
                 rt.log_decision(rec)
                 await rt.state.record_success(model.id, model.provider)
         return StreamingResponse(gen(), media_type=resp.headers.get("content-type", "text/event-stream"),
@@ -657,21 +735,35 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
         data = await resp.aread()
     finally:
         await resp.aclose()
+    payload: dict = {}
     usage: dict[str, Any] = {}
     try:
-        usage = (json.loads(data).get("usage")) or {}
+        payload = json.loads(data)
+        usage = (payload.get("usage")) or {}
     except Exception:
         pass
-    tin = int(usage.get("prompt_tokens") or est_in)
-    tout = int(usage.get("completion_tokens") or len(data) // (EST_CHARS_PER_TOKEN * 2))
-    cost = cost_of(tin, tout)
+    raw_tin = usage.get("prompt_tokens")
+    raw_tout = usage.get("completion_tokens")
+    est_out_chars = 0
+    for choice in payload.get("choices") or []:
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if isinstance(message, dict):
+            est_out_chars += delta_chars(message)
+    tin = int(raw_tin) if raw_tin is not None else est_in
+    tout = int(raw_tout) if raw_tout is not None else max(
+        est_out_chars // EST_CHARS_PER_TOKEN, 1)
+    cached = min(_cached_tokens(usage), tin)
+    cost = cost_of(tin, tout, cached)
+    reported_cost = usage.get("cost")
+    if isinstance(reported_cost, (int, float)) and not isinstance(reported_cost, bool):
+        cost = round(max(float(reported_cost), 0.0), 10)
+    estimated = raw_tin is None or raw_tout is None
     latency_ms = int((time.time() - t0) * 1000)
     rec.update(chosen=model.id, latency_ms=latency_ms, ttft_ms=latency_ms, stream=False,
-               usage={"in": usage.get("prompt_tokens"), "out": usage.get("completion_tokens")},
+               usage={"in": tin, "out": tout, "cached": cached, "estimated": estimated},
                cost_usd=cost, price={"in": cost_in, "out": cost_out}, outcome="success")
     await rt.track_usage(model, tin, tout, cost, rec,
-                         estimated=not bool(usage.get("prompt_tokens")),
-                         stream=False)
+                         estimated=estimated, stream=False)
     rt.log_decision(rec)
     await rt.state.record_success(model.id, model.provider)
     return Response(content=data, status_code=200,

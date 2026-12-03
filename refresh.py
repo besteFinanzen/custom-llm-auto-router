@@ -196,6 +196,8 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
                 data["cost_in"] = float(cost["input"])
             if cost.get("output") is not None:
                 data["cost_out"] = float(cost["output"])
+            if cost.get("cache_read") is not None:
+                data["cost_cache_in"] = float(cost["cache_read"])
             if limit.get("context"):
                 data["context"] = int(limit["context"])
             if limit.get("output"):
@@ -208,6 +210,7 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
         if str(getattr(m, "upstream", "")).endswith(":free"):
             data["cost_in"] = 0.0
             data["cost_out"] = 0.0
+            data["cost_cache_in"] = 0.0
 
         entry = dict(comps)
         if data:

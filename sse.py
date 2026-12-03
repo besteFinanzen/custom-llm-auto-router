@@ -22,6 +22,27 @@ def _data_payload(line: bytes) -> bytes | None:
     return line[5:].strip()
 
 
+def delta_chars(delta: dict) -> int:
+    """Characters of assistant output carried by one streamed delta."""
+    chars = 0
+    for key in ("content", "reasoning", "reasoning_content", "refusal"):
+        value = delta.get(key)
+        if isinstance(value, str):
+            chars += len(value)
+    calls = delta.get("tool_calls")
+    if isinstance(calls, list):
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function")
+            if isinstance(function, dict) and isinstance(function.get("arguments"), str):
+                chars += len(function["arguments"])
+    function = delta.get("function_call")
+    if isinstance(function, dict) and isinstance(function.get("arguments"), str):
+        chars += len(function["arguments"])
+    return chars
+
+
 def _synthetic_chunk(meta: dict, reasons: dict[int, str]) -> bytes:
     chunk = {key: meta[key] for key in _META_KEYS if key in meta}
     chunk.setdefault("id", "")
@@ -43,6 +64,13 @@ class StreamNormalizer:
         self._reasons: dict[int, str] = {}
         self._meta: dict = {}
         self._done = False
+        # Usage reported by the upstream (usually only in the final chunk when
+        # stream_options.include_usage is requested) and the number of output
+        # characters seen in deltas. The latter is a fallback token estimate;
+        # counting raw SSE bytes would include framing/JSON overhead and inflate
+        # output tokens by roughly an order of magnitude.
+        self.usage: dict = {}
+        self.output_chars = 0
 
     @property
     def done(self) -> bool:
@@ -89,12 +117,19 @@ class StreamNormalizer:
         if not isinstance(obj, dict):
             return [line + b"\n"]
 
+        reported = obj.get("usage")
+        if isinstance(reported, dict) and reported:
+            self.usage = dict(reported)
+
         changed = False
         choices = obj.get("choices")
         if isinstance(choices, list):
             for choice in choices:
                 if not isinstance(choice, dict):
                     continue
+                delta = choice.get("delta") or choice.get("message")
+                if isinstance(delta, dict):
+                    self.output_chars += delta_chars(delta)
                 reason = choice.get("finish_reason")
                 if reason is None:
                     continue
