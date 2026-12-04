@@ -307,11 +307,29 @@ async function renderRouterModels(host, ctx) {
     })}`;
 
   const body = host.querySelector("#model-rows");
+  let sortKey = "id";
+  let sortDir = "asc";
+  const columns = [
+    { key: "id", label: "Model" },
+    { key: "provider", label: "Provider" },
+    { key: "cost", label: "Blended $/1M", num: true },
+    { key: "context", label: "Context", num: true },
+    { key: "status", label: "Status" },
+    { key: null, label: "" },
+  ];
+  const sortMark = (key) => (sortKey === key ? (sortDir === "asc" ? " ↑" : " ↓") : "");
+  const sortValue = (entry, key) => {
+    if (key === "id") return entry.item.id.toLowerCase();
+    if (key === "provider") return entry.provider.toLowerCase();
+    if (key === "cost") return entry.meta.blended_cost ?? null;
+    if (key === "context") return entry.meta.context ?? null;
+    return entry.status;
+  };
   const draw = () => {
     const needle = host.querySelector("#model-search").value.trim().toLowerCase();
     const kind = host.querySelector("#model-kind").value;
     const provider = host.querySelector("#model-provider").value;
-    const rows = all.filter((item) => {
+    const entries = all.filter((item) => {
       const meta = routerMeta(item);
       if (kind && meta.kind !== kind) return false;
       if (provider && meta.provider !== provider) return false;
@@ -319,6 +337,24 @@ async function renderRouterModels(host, ctx) {
       return !needle || hay.includes(needle);
     }).map((item) => {
       const meta = routerMeta(item);
+      return {
+        item,
+        meta,
+        provider: providerLabel(item),
+        status: item.blocked ? 2 : (meta.available ? 0 : 1),
+      };
+    });
+    const direction = sortDir === "asc" ? 1 : -1;
+    entries.sort((left, right) => {
+      const a = sortValue(left, sortKey);
+      const b = sortValue(right, sortKey);
+      if (a == null && b == null) return 0;
+      if (a == null) return 1;
+      if (b == null) return -1;
+      if (typeof a === "number" && typeof b === "number") return (a - b) * direction;
+      return String(a).localeCompare(String(b), undefined, { numeric: true }) * direction;
+    });
+    const rows = entries.map(({ item, meta, provider: providerName }) => {
       const blocked = item.blocked;
       const tone = blocked ? "bad" : (meta.available ? "good" : "warn");
       const actions = meta.kind === "alias"
@@ -331,7 +367,7 @@ async function renderRouterModels(host, ctx) {
            ${pill(meta.kind || "model", meta.kind === "canonical" ? "good" : "")}
            <span class="muted">${esc(item.override && Object.keys(item.override).length ? "override" : "")}</span>
          </div>`,
-        esc(providerLabel(item)),
+        esc(providerName),
         meta.blended_cost != null ? `<span class="num">${usd(meta.blended_cost)}</span>` : "—",
         meta.context ? `<span class="num">${compact(meta.context)}</span>` : "—",
         `<span class="pill ${tone}">${blocked ? "blocked" : (meta.available ? "available" : "unavailable")}</span>`,
@@ -339,12 +375,35 @@ async function renderRouterModels(host, ctx) {
       ];
     });
     body.innerHTML = table({
-      columns: [{ label: "Model" }, { label: "Provider" }, { label: "Blended $/1M", num: true },
-        { label: "Context", num: true }, { label: "Status" }, { label: "" }],
+      columns: columns.map((column) => ({
+        label: `${column.label}${column.key ? sortMark(column.key) : ""}`,
+        num: column.num,
+      })),
       rows,
       compact: true,
       empty: empty({ title: "No models match", sub: "Adjust the filters or run discovery." }),
     }).html;
+    body.querySelectorAll("th").forEach((th, index) => {
+      const column = columns[index];
+      if (!column.key) return;
+      th.classList.add("sortable");
+      th.tabIndex = 0;
+      th.title = `Sort by ${column.label}${sortKey === column.key ? " (toggle direction)" : ""}`;
+      th.setAttribute("aria-sort", sortKey === column.key
+        ? (sortDir === "asc" ? "ascending" : "descending") : "none");
+      const activate = () => {
+        if (sortKey === column.key) sortDir = sortDir === "asc" ? "desc" : "asc";
+        else { sortKey = column.key; sortDir = "asc"; }
+        draw();
+      };
+      th.addEventListener("click", activate);
+      th.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          activate();
+        }
+      });
+    });
     bindTable(host, { html: body.innerHTML });
   };
 

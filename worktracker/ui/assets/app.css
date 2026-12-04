@@ -269,6 +269,8 @@ table.tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size
   letter-spacing: .06em; text-transform: uppercase; background: var(--surface);
   border-bottom: 1px solid var(--line);
 }
+.tbl th.sortable { cursor: pointer; user-select: none; }
+.tbl th.sortable:hover, .tbl th.sortable:focus-visible { color: var(--text); }
 .tbl td { padding: 8px 12px; border-bottom: 1px solid color-mix(in srgb, var(--line) 62%, transparent); vertical-align: middle; }
 .tbl tbody tr:last-child td { border-bottom: 0; }
 .tbl tbody tr.click { cursor: pointer; }
