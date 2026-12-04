@@ -215,7 +215,8 @@ spend console: every commit is linked to the AI requests, tokens, USD cost,
 latency, model, session, device, tool and job that produced it (plus uncommitted
 spend and re-derivable attribution). It adds project/branch/feature budgets with
 warnings and hard blocks, day/week heatmaps, live presence, model/provider
-statistics and UI-editable job profiles backed by the benchmark refresh.
+statistics and UI-editable job profiles backed by the benchmark refresh. A USD
+cost limit of `0` means free models only.
 
 One app replaces the old three dashboards. The pages are deep-linkable and every
 number drills down:

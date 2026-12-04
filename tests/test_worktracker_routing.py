@@ -12,7 +12,7 @@ from state import State
 from tests.conftest import build_client, run, write_catalog
 from tests.test_selector import RAW
 from worktracker import attribution, jobs
-from worktracker.budgets import BudgetGate, RemoteBudgetClient, payload
+from worktracker.budgets import BudgetGate, RemoteBudgetClient, free_only_payload, payload
 from worktracker.config import Settings
 from worktracker.store import (
     _clean_metadata,
@@ -268,3 +268,43 @@ def test_gateway_budget_block_returns_429_without_calling_upstream(client):
     assert response.headers["retry-after"] == "60"
     assert response.json()["error"]["code"] == "budget_exceeded"
     assert rt.state.data["totals"] == {}
+
+
+def test_gateway_free_only_budget_routes_to_a_free_model(client, stub):
+    rt = client._transport.app.state.wt_runtime
+    rt.budget = BudgetGate(FakeBudgetStore({
+        "blocked": False, "free_only": True, "warnings": [], "blocked_by": [],
+        "budgets": [{"id": "free", "metric": "cost", "used": 0, "limit": 0,
+                     "period": "total", "free_only": True}],
+    }), Settings(database_url="postgres://test"))
+    response = run(client.post("/v1/chat/completions", json={
+        "model": "high", "messages": [],
+    }, headers=complete_headers()))
+    assert response.status_code == 200
+    assert response.json()["choices"][0]["message"]["content"] == "hello from cheap"
+    assert stub.httpd.state["received"][-1]["model"] == "cheap"
+
+
+def test_gateway_free_only_budget_rejects_a_paid_direct_model(client):
+    rt = client._transport.app.state.wt_runtime
+    budget = {
+        "blocked": False, "free_only": True, "warnings": [], "blocked_by": [],
+        "budgets": [{"id": "free", "metric": "cost", "used": 0, "limit": 0,
+                     "period": "total", "free_only": True}],
+    }
+    rt.budget = BudgetGate(FakeBudgetStore(budget),
+                           Settings(database_url="postgres://test"))
+    response = run(client.post("/v1/chat/completions", json={
+        "model": "direct/fake/mid", "messages": [],
+    }, headers=complete_headers()))
+    assert response.status_code == 429
+    assert response.headers["x-worktracker-budget"] == "free-only"
+    assert response.json()["error"]["code"] == "free_only"
+
+
+def test_free_only_payload_explains_the_zero_budget():
+    error = free_only_payload({"budgets": [
+        {"id": "free", "metric": "cost", "limit": 0, "free_only": True}],
+        "warnings": []})["error"]
+    assert error["code"] == "free_only"
+    assert error["budgets"][0]["id"] == "free"

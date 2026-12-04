@@ -159,9 +159,10 @@ function renderOverview(project, budgetCheck, days, bucket = "day", range = `${d
     const tone = budgetTone(budget.pct, budget.warn_pct);
     return `<div class="list-item">
       <div class="li-main"><div class="li-title">${esc(budget.metric)} · ${esc(budget.period)}
-        ${budget.branch ? `<span class="pill">${esc(budget.branch)}</span>` : ""}</div>
+        ${budget.branch ? `<span class="pill">${esc(budget.branch)}</span>` : ""}
+        ${budget.free_only ? `<span class="pill">free models only</span>` : ""}</div>
         <div class="li-sub">${usd(budget.used)} of ${budget.metric === "cost" ? usd(budget.limit) : integer(budget.limit)}
-          · projected ${pct(budget.projected_pct)}</div></div>
+          ${budget.free_only ? "· paid models blocked" : `· projected ${pct(budget.projected_pct)}`}</div></div>
       ${ring(budget.pct, tone)}
     </div>`;
   }).join("")}</div>` : empty({ title: "No budget set", sub: "Add one in the Budgets tab to get alerts before you overspend.",
@@ -319,7 +320,8 @@ function renderBudgets(project, check, features, days) {
       `<span class="num">${budget.metric === "cost" ? usd(budget.limit) : integer(budget.limit)}</span>`,
       `<div class="row" style="justify-content:flex-end">${pct(budget.pct)} ${ring(budget.pct, budgetTone(budget.pct, budget.warn_pct))}</div>`,
       `<span class="num">${pct(projectedOf(budget))}</span>`,
-      budget.hard_block ? pill("hard block", "warn") : pill("warn only"),
+      budget.free_only ? pill("free models only", "good")
+        : (budget.hard_block ? pill("hard block", "warn") : pill("warn only")),
       `<button class="btn sm danger" data-delete="${attr(budget.id)}">Delete</button>`,
     ]),
     compact: true,
@@ -345,7 +347,8 @@ function renderBudgets(project, check, features, days) {
             { value: "monthly", label: "Monthly" }, { value: "total", label: "Total" }], "monthly"))}
         </div>
         <div class="field-row">
-          ${field("Limit", `<input id="budget-limit" type="number" step="0.01" min="0" placeholder="25.00">`)}
+          ${field("Limit", `<input id="budget-limit" type="number" step="0.01" min="0" placeholder="25.00">`,
+            "A $0 cost limit allows free models only.")}
           ${field("Warn at %", `<input id="budget-warn" type="number" min="1" max="100" value="80">`)}
         </div>
         <label class="row" style="font-size:12px;color:var(--muted)">
@@ -354,7 +357,7 @@ function renderBudgets(project, check, features, days) {
         <div class="row"><button class="btn primary" id="budget-save">Save budget</button>
           <span class="muted" style="font-size:11px">Project budgets cover all branches; branch budgets only that branch.</span></div>
       </div>`,
-      note: "Budgets are checked on every router request and cached for a few seconds." })}
+      note: "Budgets are checked on every router request and cached for a few seconds. Set a $0 cost limit to allow only free models." })}
   </div>`;
 }
 
@@ -627,8 +630,12 @@ export async function render(host, ctx) {
   if (tab === "budgets") {
     const save = host.querySelector("#budget-save");
     if (save) save.addEventListener("click", async () => {
-      const limit = Number(host.querySelector("#budget-limit").value);
-      if (!(limit > 0)) { toast("Enter a positive limit", "err"); return; }
+      const rawLimit = host.querySelector("#budget-limit").value.trim();
+      const limit = Number(rawLimit);
+      if (rawLimit === "" || !Number.isFinite(limit) || limit < 0) {
+        toast("Enter a limit of 0 or more", "err");
+        return;
+      }
       const feature = host.querySelector("#budget-feature").value;
       try {
         await api.post("/budgets", {

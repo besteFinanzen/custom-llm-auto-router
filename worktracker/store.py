@@ -1577,7 +1577,12 @@ class TrackerStore:
                 end = b["ends_at"]
             used = self._usage_value(project_key, b["branch"], b["metric"], start, end)
             limit = float(b["limit_value"])
-            pct = (used / limit * 100) if limit > 0 else 100.0
+            # A zero-dollar cost budget is a policy, not an exhausted cap: the
+            # project may keep using free models, but paid models are filtered
+            # out by the gateway.  Other metric types keep the normal zero-cap
+            # meaning (nothing may be used).
+            free_only = b["metric"] == "cost" and limit <= 0
+            pct = 0.0 if free_only else ((used / limit * 100) if limit > 0 else 100.0)
             span = (end - start).total_seconds()
             fraction = 1.0 if b["period"] == "total" or span <= 0 else min(
                 1.0, max(0.01, (now - start).total_seconds() / span))
@@ -1587,19 +1592,23 @@ class TrackerStore:
                 "metric": b["metric"], "period": b["period"], "limit": limit,
                 "used": round(used, 10), "pct": round(pct, 2),
                 "fraction": round(fraction, 4), "projected": round(projected, 10),
-                "projected_pct": round(projected / limit * 100, 2) if limit > 0 else 100.0,
+                "projected_pct": (0.0 if free_only else
+                                  (round(projected / limit * 100, 2) if limit > 0 else 100.0)),
                 "warn_pct": b["warn_pct"], "hard_block": b["hard_block"],
+                "free_only": free_only,
                 "period_start": _iso(start), "period_end": _iso(end),
             }
             evaluated.append(item)
-            if pct >= 100 and b["hard_block"]:
+            if not free_only and pct >= 100 and b["hard_block"]:
                 blocked.append(item)
-            elif pct >= b["warn_pct"]:
+            elif not free_only and pct >= b["warn_pct"]:
                 warnings.append(item)
+        free_only = any(item.get("free_only") for item in evaluated)
         return {
             "project_key": project_key, "branch": branch,
             "blocked": bool(blocked), "blocked_by": blocked,
             "warnings": warnings, "budgets": evaluated,
+            "free_only": free_only,
             "checked_at": _iso(now),
         }
 

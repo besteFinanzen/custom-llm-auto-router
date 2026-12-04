@@ -271,9 +271,13 @@ place.
 
 Budgets are per project, branch or feature, in USD (`cost_usd`), `tokens` or
 `requests`, for a `daily`, `weekly`, `monthly` or `total` period. A budget warns
-at `warn_pct`, then hard-blocks when `hard_block` is set. The router returns an
-actionable `budget_exceeded` error (`code: budget_exceeded`) listing every
-blocked budget and the fix.
+at `warn_pct`, then hard-blocks when `hard_block` is set. A USD cost limit of
+`0` is a free-only policy: the project may keep using zero-cost models, while
+paid presets, canonical models, aliases and direct requests are filtered out.
+If no free model matches, the router returns `code: free_only`. Other metrics
+keep the normal zero-cap meaning. The router returns an actionable
+`budget_exceeded` error (`code: budget_exceeded`) listing every blocked budget
+and the fix.
 
 Budget checks are cached for `TRACKER_BUDGET_CACHE_SECONDS`; a per-request cost
 reservation is applied on top of the cached value so two concurrent requests

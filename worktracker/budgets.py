@@ -25,6 +25,22 @@ def payload(result: dict) -> dict:
     }
 
 
+def free_only_payload(result: dict) -> dict:
+    """Response when a $0 budget policy leaves no free model for a request."""
+    budgets = [b for b in result.get("budgets") or [] if b.get("free_only")]
+    return {
+        "error": {
+            "message": "This project has a $0 AI budget, so only free models are "
+                       "allowed; no free model matched this request.",
+            "type": "budget_free_only",
+            "code": "free_only",
+            "budgets": budgets,
+            "warnings": result.get("warnings") or [],
+            "fix": "Use a free model, or raise the budget in Worktracker > Budgets.",
+        }
+    }
+
+
 class BudgetGate:
     """Short-lived cache around ``TrackerStore.budget_check``.
 
@@ -86,7 +102,8 @@ class BudgetGate:
             return out
         warnings = list(result.get("warnings") or [])
         for item in result.get("budgets") or []:
-            if item.get("metric") not in ("cost", "cost_usd") or not item.get("limit"):
+            if (item.get("metric") not in ("cost", "cost_usd")
+                    or not item.get("limit") or item.get("free_only")):
                 continue
             projected = float(item.get("used") or 0) + reserve_usd
             pct = projected / float(item["limit"]) * 100

@@ -56,7 +56,7 @@ from worktracker import jobs as job_profiles
 from worktracker.api import page as worktracker_page
 from worktracker.api import router as worktracker_router
 from worktracker.api import waka as worktracker_waka
-from worktracker.budgets import BudgetGate, RemoteBudgetClient
+from worktracker.budgets import BudgetGate, RemoteBudgetClient, free_only_payload
 from worktracker.budgets import payload as budget_payload
 from worktracker.config import Settings as WorktrackerSettings
 from worktracker.refresh_scheduler import start_alerts, start_scheduler
@@ -647,6 +647,38 @@ def _any_preset(rt: Runtime) -> str:
     return next(iter(rt.catalog.presets))
 
 
+def _is_free_model(rt: Runtime, model: Model) -> bool:
+    cost_in, cost_out, _, _ = effective(model, rt.ranks)
+    return float(cost_in) <= 0 and float(cost_out) <= 0
+
+
+def _known_model(rt: Runtime, provider: str, upstream: str) -> Model | None:
+    for model in rt.models.values():
+        if model.provider == provider and model.upstream == upstream:
+            return model
+    return None
+
+
+def _filter_free_only(rt: Runtime, candidates: list[Model]) -> tuple[list[Model], list[dict]]:
+    """Keep only zero-priced models for projects with a $0 cost budget."""
+    kept: list[Model] = []
+    rejected: list[dict] = []
+    for model in candidates:
+        target = model
+        if str(model.id).startswith("direct/"):
+            known = _known_model(rt, model.provider, model.upstream)
+            if known is None:
+                rejected.append({"id": model.id,
+                                 "reason": "free-only budget: unknown model price"})
+                continue
+            target = known
+        if _is_free_model(rt, target):
+            kept.append(model)
+        else:
+            rejected.append({"id": model.id, "reason": "free-only budget: paid model"})
+    return kept, rejected
+
+
 def _merge_candidates(primary: list[Model], secondary: list[Model]) -> list[Model]:
     """Concatenate candidates, keeping the first occurrence of each model id.
 
@@ -996,6 +1028,8 @@ def create_app(config_dir: pathlib.Path | None = None,
                     content=attribution.error_payload(problems, path="/v1/chat/completions"))
         stream = bool(body.get("stream"))
         max_age = float(rt.policy.get("balance_cache_seconds", 3600))
+        budget: dict[str, Any] = {}
+        free_only = False
 
         if rt.budget and (project_id or rt.wt_settings.attribution_mode != "off"):
             # Without a project there is nothing to cap, but the check still
@@ -1015,6 +1049,8 @@ def create_app(config_dir: pathlib.Path | None = None,
                     status_code=429, content=budget_payload(budget),
                     headers={"retry-after": "60",
                              "x-worktracker-budget": "exceeded"})
+            free_only = bool(budget.get("free_only"))
+            rec["free_only"] = free_only
 
         job_name = job_profiles.requested_job(request.headers, body)
         job: dict | None = None
@@ -1128,9 +1164,18 @@ def create_app(config_dir: pathlib.Path | None = None,
                     rec["rejected"].extend(fallback["rejected"])
                     candidates = _merge_candidates(candidates, fallback["candidates"])
 
+        if free_only:
+            candidates, free_rejections = _filter_free_only(rt, candidates)
+            rec["rejected"].extend(free_rejections)
+
         if not candidates:
-            rec["error"] = "no candidates"
+            rec["error"] = "free-only budget" if free_only else "no candidates"
             rt.log_decision(rec)
+            if free_only:
+                return JSONResponse(
+                    status_code=429, content=free_only_payload(budget),
+                    headers={"retry-after": "60",
+                             "x-worktracker-budget": "free-only"})
             if rec.get("rejected") and any("context too small" in str(item.get("reason"))
                                            for item in rec["rejected"]):
                 preset_for_error = str(rec.get("preset") or "medium")

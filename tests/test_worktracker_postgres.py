@@ -191,6 +191,23 @@ def test_budget_periods_warn_block_and_branch_scope(store):
     assert store.delete_budget(main_budget["id"]) is False
 
 
+def test_zero_cost_budget_allows_free_models_only(store):
+    store.resolve_project(PROJECT)
+    budget = store.upsert_budget({
+        "project_key": PROJECT, "metric": "cost", "period": "total",
+        "limit": 0, "hard_block": True})
+    check = store.budget_check(PROJECT)
+    assert check["blocked"] is False
+    assert check["free_only"] is True
+    assert check["budgets"][0]["id"] == budget["id"]
+    assert check["budgets"][0]["free_only"] is True
+    assert check["budgets"][0]["pct"] == 0
+
+    store.upsert_budget({"project_key": PROJECT, "metric": "tokens",
+                         "period": "total", "limit": 0, "hard_block": True})
+    assert store.budget_check(PROJECT)["blocked"] is True
+
+
 def test_heartbeats_presence_jobs_and_time_breakdown(store):
     now = dt.datetime.now(dt.timezone.utc)
     store.record_heartbeat({
