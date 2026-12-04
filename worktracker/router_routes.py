@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from worktracker import modelsdev
 from worktracker.catalog_admin import CatalogAdmin, CatalogAdminError
 from worktracker.netguard import OutboundURLError
 from worktracker.provider_probe import ProbeError, probe_models
@@ -54,6 +55,34 @@ def _admin(request: Request) -> CatalogAdmin:
         secret_store=SecretStore(state_dir / "provider-secrets.json"),
         modelsdev_path=state_dir / "models_dev.json",
     )
+
+
+MODELS_DEV_URL = "https://models.dev/api.json"
+
+
+async def _fetch_modelsdev() -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as client:
+        response = await client.get(MODELS_DEV_URL, headers={"accept": "application/json"})
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("models.dev returned an empty catalog")
+    return payload
+
+
+async def _ensure_modelsdev(admin: CatalogAdmin) -> dict[str, Any]:
+    """Use the private snapshot, fetching it once when refresh has not run yet."""
+    data = modelsdev.load_snapshot(admin.modelsdev_path)
+    if data:
+        return data
+    try:
+        data = await _fetch_modelsdev()
+    except Exception as exc:
+        raise HTTPException(
+            502, "models.dev catalog is unavailable; retry after the router refresh"
+        ) from exc
+    await asyncio.to_thread(modelsdev.write_snapshot, admin.modelsdev_path, data)
+    return data
 
 
 def _runtime(request: Request):
@@ -195,8 +224,10 @@ async def router_settings(request: Request):
 
 @router.get("/settings/router/catalog", dependencies=[Depends(_auth("read"))])
 async def router_catalog(request: Request, q: str = "", compatible: bool = True):
+    admin = _admin(request)
+    await _ensure_modelsdev(admin)
     try:
-        return {"providers": _admin(request).catalog(q, compatible_only=compatible)}
+        return {"providers": admin.catalog(q, compatible_only=compatible)}
     except Exception as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -204,8 +235,10 @@ async def router_catalog(request: Request, q: str = "", compatible: bool = True)
 @router.get("/settings/router/catalog/{provider_id}",
             dependencies=[Depends(_auth("read"))])
 async def router_catalog_prefill(request: Request, provider_id: str):
+    admin = _admin(request)
+    await _ensure_modelsdev(admin)
     try:
-        return _admin(request).prefill(provider_id)
+        return admin.prefill(provider_id)
     except CatalogAdminError as exc:
         raise HTTPException(400, str(exc)) from exc
 

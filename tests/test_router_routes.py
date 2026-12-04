@@ -143,6 +143,25 @@ def test_modelsdev_catalog_and_prefill(tmp_path, monkeypatch):
     assert "OpenAI-compatible" in native.json()["detail"]
 
 
+def test_modelsdev_catalog_fetches_when_snapshot_missing(tmp_path, monkeypatch):
+    async def fake_fetch():
+        return {
+            "acme": {
+                "id": "acme", "name": "Acme", "npm": "@ai-sdk/openai-compatible",
+                "api": "https://acme.example/v1", "env": ["ACME_API_KEY"],
+                "models": {"acme/one": {"id": "acme/one", "name": "One"}},
+            },
+        }
+
+    monkeypatch.setattr("worktracker.router_routes._fetch_modelsdev", fake_fetch)
+    app = _app(tmp_path)
+    listed = _run(app, "GET", "/settings/router/catalog",
+                  headers={"authorization": "Bearer read"})
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()["providers"]] == ["acme"]
+    assert (tmp_path / "models_dev.json").exists()
+
+
 def test_router_admin_requires_configured_admin_for_writes(tmp_path):
     app = _app(tmp_path, admin="")
     app.state.wt_settings = Settings(database_url="")
