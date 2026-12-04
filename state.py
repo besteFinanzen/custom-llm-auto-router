@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import json
+import os
 import pathlib
 import tempfile
 import time
@@ -18,7 +19,11 @@ USAGE_KEEP_DAYS = 3
 class State:
     def __init__(self, path: pathlib.Path):
         self.path = pathlib.Path(path)
-        self.path.mkdir(parents=True, exist_ok=True)
+        self.path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        try:
+            os.chmod(self.path, 0o700)
+        except OSError:
+            pass
         self.file = self.path / "state.json"
         self.lock = asyncio.Lock()
         self.data: dict[str, Any] = {"cooldowns": {}, "usage": {}, "balances": {},
@@ -64,9 +69,11 @@ class State:
     async def _save(self) -> None:
         async with self.lock:
             fd, tmp = tempfile.mkstemp(dir=self.path, prefix=".state-", suffix=".tmp")
+            os.fchmod(fd, 0o600)
             with open(fd, "w") as f:
                 json.dump(self.data, f)
             pathlib.Path(tmp).replace(self.file)
+            os.chmod(self.file, 0o600)
 
     # ---- cooldowns -----------------------------------------------------
     def cooldown_remaining(self, model_id: str) -> float:

@@ -16,6 +16,9 @@ policy:
   balance_cache_seconds: 3600
   request_timeout_seconds: 300
   max_failovers: 3              # upstreams tried per request
+  canonical_fallback_preset: medium  # after same-model providers are exhausted
+  max_request_bytes: 10485760   # hard JSON-body cap for /v1/chat/completions
+  rate_limit_per_minute: 120    # per router token/IP; 0 disables
 
   # context-window management: required context = ceil(prompt * headroom) + output
   # reserve. Compaction/title calls are small; large primary prompts escalate to a
@@ -144,7 +147,7 @@ models:
   # ---- OpenRouter (key covers free + paid; costs refreshed from models.dev) --
   # Retired :free variants are removed from the catalog (minimax-m3.1-flash's
   # free launch ended 2026-10-22); discovered free models cover that ground.
-  - {id: openrouter/free,        provider: openrouter, upstream: openrouter/free,              cost_in: 0, cost_out: 0, seed_rank: 40, context: 200000, output: 8000,   tools: true, image: false, aa_slug: null, oc_id: null}
+  - {id: openrouter/free,        provider: openrouter, upstream: openrouter/free,              cost_in: 0, cost_out: 0, seed_rank: 40, context: 200000, output: 8000,   tools: true, image: false, aa_slug: null, oc_id: null, alias_only: true}
   - {id: openrouter/deepseek-v4.1-flash, provider: openrouter, upstream: deepseek/deepseek-v4.1-flash, cost_in: 0.049, cost_out: 0.375, cost_cache_in: 0.018, seed_rank: 52, context: 1048576, output: 943718, tools: true, image: false, aa_slug: null, oc_id: deepseek-v4.1-flash}
   - {id: openrouter/deepseek-v4-pro,     provider: openrouter, upstream: deepseek/deepseek-v4-pro,     cost_in: 0.95526, cost_out: 1.91052, cost_cache_in: 0.21, seed_rank: 62, context: 1048576, output: 384000, tools: true, image: false, aa_slug: null, oc_id: deepseek-v4-pro}
 

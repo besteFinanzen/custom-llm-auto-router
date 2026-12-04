@@ -15,6 +15,7 @@ providers:
   fake:
     base_url: {url}
     api_key_env: ""
+    allow_private: true
     discovery: {{default_cost_in: 0, default_cost_out: 0, default_context: 64000}}
 presets:
   low: {{max_cost: 0.0, min_context: 0, require_tools: false, weights: {{aa_intelligence: 1}}}}
@@ -50,6 +51,16 @@ def test_sync_discovered_filters_and_defaults(tmp_path, stub):
     assert m["seed_rank"] == 40
     assert m["cost_in"] == 0 and m["context"] == 64000
     assert load_discovered(tmp_path / "state")["fake/fresh"].provider == "fake"
+
+
+def test_sync_discovered_blocks_private_provider_by_default(tmp_path):
+    (tmp_path / "state").mkdir()
+    catalog = Catalog.load(_write(tmp_path, PLAIN_YAML))
+    with httpx.Client() as c:
+        out = sync_discovered(catalog, tmp_path / "state", c)
+    assert out["models"] == {}
+    assert out["providers"]["fake"]["ok"] is False
+    assert "private" in out["providers"]["fake"]["error"].lower()
 
 
 def test_sync_discovered_uses_provider_pricing_and_limits(tmp_path, stub):

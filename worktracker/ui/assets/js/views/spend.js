@@ -5,7 +5,7 @@ import {
 } from "../ui.js";
 import {
   usd, usdCompact, compact, integer, pct, ratio, dayLabel, dateShort, dateTime,
-  rangeDays, qs, projectPath, modelPath, spendPath, shortKey, ago,
+  rangeDays, qs, projectPath, modelPath, spendPath, shortKey, ago, esc, attr,
 } from "../lib.js";
 import { navigate } from "../router.js";
 
@@ -104,8 +104,8 @@ export async function render(host, ctx) {
       href,
       cells: [
         href
-          ? `<a class="link" href="${href}" data-link>${String(row.name ?? "—")}</a>`
-          : `<span>${String(row.name ?? "—")}</span>`,
+          ? `<a class="link" href="${attr(href)}" data-link>${esc(row.name ?? "—")}</a>`
+          : `<span>${esc(row.name ?? "—")}</span>`,
         `<span class="num">${integer(row.requests)}</span>`,
         `<span class="num">${compact(row.tokens)}</span>`,
         `<span class="num">${usd(row.cost)}</span>`,
@@ -137,13 +137,13 @@ export async function render(host, ctx) {
   const cellMap = new Map((matrix.cells || []).map((cell) => [`${cell.project}\u0000${cell.model}`, cell]));
   const matrixMax = Math.max(1, ...[...cellMap.values()].map((cell) => cell.cost));
   const matrixRows = topProjects.map(([project]) => [
-    `<a class="link" href="${projectPath(project, { range })}" data-link>${project}</a>`,
+    `<a class="link" href="${attr(projectPath(project, { range }))}" data-link>${esc(project)}</a>`,
     ...topModels.map(([model]) => {
       const cell = cellMap.get(`${project}\u0000${model}`);
       if (!cell) return `<span class="faint">—</span>`;
-      return `<a class="link" href="${modelPath(model, { range })}" data-link
+      return `<a class="link" href="${attr(modelPath(model, { range }))}" data-link
         style="display:inline-block;min-width:56px;padding:2px 5px;border-radius:5px;background:${tint(cell.cost, matrixMax)};font-variant-numeric:tabular-nums"
-        title="${project} · ${model} · ${usd(cell.cost)} · ${cell.requests} requests">${usdCompact(cell.cost)}</a>`;
+        title="${attr(`${project} · ${model} · ${usd(cell.cost)} · ${cell.requests} requests`)}">${usdCompact(cell.cost)}</a>`;
     }),
   ]);
   const matrixTable = table({
@@ -163,10 +163,12 @@ export async function render(host, ctx) {
       href,
       cells: [
         href
-          ? `<a class="link" href="${href}" data-link>${outlier.project_id}</a>`
+          ? `<a class="link" href="${attr(href)}" data-link>${esc(outlier.project_id)}</a>`
           : `<span class="faint">—</span>`,
-        outlier.model ? `<a class="link mono" href="${modelPath(outlier.model, { range: "today" })}" data-link>${outlier.model}</a>` : "—",
-        outlier.branch || "—",
+        outlier.model
+          ? `<a class="link mono" href="${attr(modelPath(outlier.model, { range: "today" }))}" data-link>${esc(outlier.model)}</a>`
+          : "—",
+        esc(outlier.branch || "—"),
         `<span class="num">${usd(outlier.cost)}</span>`,
         `<span class="num">${integer(outlier.tokens_in + outlier.tokens_out)}</span>`,
         `<span class="muted">${dateTime(outlier.ts)}</span>`,

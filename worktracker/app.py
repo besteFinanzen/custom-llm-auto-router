@@ -8,11 +8,13 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .api import page, router, waka
 from .budgets import BudgetGate
 from .config import Settings
 from .refresh_scheduler import start_alerts
+from .security_headers import install_security_headers
 from .store import TrackerStore
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -43,6 +45,10 @@ def create_tracker_app(settings: Settings | None = None,
 
     app = FastAPI(title="NikTrack", version="2.0.0", lifespan=lifespan,
                   docs_url="/worktracker/docs", openapi_url="/worktracker/openapi.json")
+    install_security_headers(app)
+    allowed_hosts = [item.strip() for item in settings.allowed_hosts.split(",") if item.strip()]
+    if allowed_hosts:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
     app.state.wt_settings = settings
     app.state.wt_store = store
     app.state.wt_budget_gate = BudgetGate(store, settings) if store else None

@@ -264,3 +264,155 @@ def test_reset_failures_endpoint(tmp_path, stub, monkeypatch):
         run(c.aclose())
     state = json.loads((tmp_path / "state" / "state.json").read_text())
     assert state["backoff"] == {}
+
+
+CANONICAL_CATALOG = """
+policy:
+  aux_kinds: [title, compaction, generate]
+  aux_preset: low
+  cooldown_seconds: 5
+  cooldown_max_seconds: 5
+  balance_cache_seconds: 60
+  request_timeout_seconds: 5
+  max_failovers: 2
+  canonical_fallback_preset: medium
+providers:
+  pa:
+    base_url: PLACEHOLDER
+    api_key_env: PA_KEY
+  pb:
+    base_url: PLACEHOLDER
+    api_key_env: PB_KEY
+presets:
+  low:
+    max_cost: 0.0
+    min_context: 0
+    require_tools: false
+    weights: {aa_intelligence: 1}
+  medium:
+    max_cost: 10.0
+    min_context: 0
+    require_tools: false
+    weights: {aa_intelligence: 1}
+models:
+  - {id: pa/flash, provider: pa, upstream: a/flash, cost_in: 1, cost_out: 1, seed_rank: 50, context: 200000, tools: true}
+  - {id: pb/flash, provider: pb, upstream: b/flash, cost_in: 2, cost_out: 2, seed_rank: 40, context: 200000, tools: true}
+  - {id: pa/safe,  provider: pa, upstream: safe,    cost_in: 3, cost_out: 3, seed_rank: 30, context: 200000, tools: true}
+"""
+
+
+def _canonical_client(tmp_path, stub, monkeypatch):
+    monkeypatch.setenv("PA_KEY", "k1")
+    monkeypatch.setenv("PB_KEY", "k2")
+    (tmp_path / "catalog.yaml").write_text(
+        CANONICAL_CATALOG.replace("PLACEHOLDER", stub.base_url))
+    (tmp_path / ".env").write_text("")
+    return build_client(tmp_path)
+
+
+def test_canonical_routes_across_providers_cheapest_first(tmp_path, stub, monkeypatch):
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    stub.httpd.state["behavior"]["a/flash"] = "429"
+    try:
+        r = run(c.post("/v1/chat/completions",
+                       json={"model": "flash", "messages": [{"role": "user", "content": "hi"}]}))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 200
+    assert r.headers["x-router-model"] == "pb/flash"
+    assert [b["model"] for b in stub.httpd.state["received"]] == ["a/flash", "b/flash"]
+    rec = json.loads((tmp_path / "state" / "decisions.jsonl")
+                     .read_text().strip().splitlines()[-1])
+    assert rec["route_kind"] == "canonical"
+    assert rec["requested_model"] == "flash"
+    assert rec["canonical_model"] == "flash"
+    assert rec["chosen"] == "pb/flash"
+    assert rec["tried"][0]["id"] == "pa/flash"
+
+
+def test_canonical_group_exhausted_falls_back_to_preset(tmp_path, stub, monkeypatch):
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    stub.httpd.state["behavior"].update({"a/flash": "err", "b/flash": "err"})
+    try:
+        r = run(c.post("/v1/chat/completions",
+                       json={"model": "flash", "messages": [{"role": "user", "content": "hi"}]}))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 200
+    assert r.headers["x-router-model"] == "pa/safe"
+    assert [b["model"] for b in stub.httpd.state["received"]] == ["a/flash", "b/flash", "safe"]
+    rec = json.loads((tmp_path / "state" / "decisions.jsonl")
+                     .read_text().strip().splitlines()[-1])
+    assert rec["route_kind"] == "canonical"
+    assert [item["id"] for item in rec["tried"]] == ["pa/flash", "pb/flash"]
+    assert rec["chosen"] == "pa/safe"
+
+
+def test_provider_alias_never_falls_back_across_providers(tmp_path, stub, monkeypatch):
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    stub.httpd.state["behavior"]["a/flash"] = "429"
+    try:
+        r = run(c.post("/v1/chat/completions",
+                       json={"model": "pa/flash",
+                             "messages": [{"role": "user", "content": "hi"}]}))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 502
+    assert [b["model"] for b in stub.httpd.state["received"]] == ["a/flash"]
+    rec = json.loads((tmp_path / "state" / "decisions.jsonl")
+                     .read_text().strip().splitlines()[-1])
+    assert rec["route_kind"] == "alias"
+    assert rec["requested_model"] == "pa/flash"
+    assert rec["canonical_model"] == "flash"
+
+
+def test_models_expose_canonical_and_provider_alias(tmp_path, stub, monkeypatch):
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    try:
+        r = run(c.get("/v1/models"))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 200
+    data = r.json()["data"]
+    ids = [entry["id"] for entry in data]
+    assert len(ids) == len(set(ids))
+    assert ids.index("medium") < ids.index("flash") <= ids.index("pa/flash")
+    by_id = {entry["id"]: entry for entry in data}
+    canonical = by_id["flash"]["router"]
+    assert canonical["kind"] == "canonical"
+    assert canonical["canonical"] == "flash"
+    assert canonical["provider"] == "pa"
+    assert canonical["upstream"] == "a/flash"
+    assert canonical["blended_cost"] == 1.0
+    alias = by_id["pa/flash"]["router"]
+    assert alias["kind"] == "alias"
+    assert alias["canonical"] == "flash"
+    assert alias["provider"] == "pa"
+
+
+def test_unknown_model_404_lists_route_examples(client):
+    r = run(client.post("/v1/chat/completions", json={**BODY, "model": "nope"}))
+    assert r.status_code == 404
+    message = r.json()["error"]["message"]
+    assert "canonical id" in message
+    assert "alias" in message
+    assert "direct/<provider>/<upstream>" in message
+
+
+def test_v1_fails_closed_without_configured_auth(tmp_path, stub, monkeypatch):
+    for key in ("ROUTER_API_KEY", "ROUTER_API_KEYS", "TRACKER_ADMIN_TOKEN",
+                "TRACKER_EDITOR_KEY", "TRACKER_HOOK_TOKEN", "TRACKER_READ_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("ROUTER_ALLOW_OPEN", "0")
+    write_catalog(tmp_path, stub.base_url)
+    c = build_client(tmp_path)
+    try:
+        r = run(c.get("/v1/models"))
+    finally:
+        run(c.aclose())
+    assert r.status_code == 401
+    assert "not configured" in r.json()["detail"]

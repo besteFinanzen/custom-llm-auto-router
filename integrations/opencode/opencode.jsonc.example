@@ -1,55 +1,50 @@
 // Example OpenCode configuration for llm-auto-router.
 //
-// Merge the `providers.router` block (and the plugin entry) into your own
-// ~/.config/opencode/opencode.jsonc. Adjust the baseURL if the gateway runs on
-// another host or port (default: http://127.0.0.1:4141/v1).
+// The `router-tags` plugin registers the `router` provider dynamically from the
+// gateway's `/v1/models` inventory, so no `providers` block is required. Copy
+// this file to ~/.config/opencode/opencode.jsonc, or merge the `plugins` entry
+// into your existing config.
 //
-// The gateway requires a bearer key on /v1/*: set `settings.apiKey` to a
-// router-scoped API key (generated in the Worktracker UI or via `ROUTER_API_KEY`).
-// OpenCode sends it as `Authorization: Bearer <key>` on every request.
-// Upstream provider keys are configured in the gateway's .env, not here.
+//   1. Copy the plugin:
+//        mkdir -p ~/.config/opencode/plugins
+//        cp -r plugins/router-tags ~/.config/opencode/plugins/router-tags
+//   2. Export the router-scoped API key (never commit it):
+//        export OPENCODE_ROUTER_TOKEN='wt_<8hex-prefix>_<32-byte-secret>'
+//   3. Start OpenCode. Models appear as router/low, router/medium, router/high,
+//      router/orchestrator and router/coder, plus any canonical models the
+//      gateway advertises. Set `includeAliases` to true for provider aliases.
+//
+// If you cannot install the plugin, see the static provider fallback in
+// README.md.
 {
   "$schema": "https://opencode.ai/config.json",
 
-  // `./plugins/router-tags` is relative to ~/.config/opencode — copy the bundled
-  // plugin from integrations/opencode/plugins/router-tags there.
-  "plugins": ["./plugins/router-tags"],
+  // `./plugins/router-tags` is relative to ~/.config/opencode.
+  "plugins": [
+    {
+      "package": "./plugins/router-tags",
+      "options": {
+        // Gateway origin. `/v1/models` is derived from it; a full `.../v1` or
+        // `.../v1/models` URL is also accepted.
+        "baseURL": "https://tracker.nizent.de",
 
-  "providers": {
-    "router": {
-      "name": "Auto Router (llm-auto-router)",
-      "package": "@opencode/ai/providers/openai-compatible",
-      "settings": {
-        "baseURL": "https://tracker.nizent.de/v1",
-        "apiKey": "wt_<8hex-prefix>_<32-byte-secret>"
-      },
-      "models": {
-        "low": {
-          "name": "Router Low (~free)",
-          "limit": { "context": 200000, "output": 32000 },
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] }
-        },
-        "medium": {
-          "name": "Router Medium (<=$0.60/1M)",
-          "limit": { "context": 131072, "output": 32000 },
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] }
-        },
-        "high": {
-          "name": "Router High (<=$5/1M)",
-          "limit": { "context": 131072, "output": 32000 },
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] }
-        },
-        "orchestrator": {
-          "name": "Router Orchestrator (<=$5/1M, agentic)",
-          "limit": { "context": 200000, "output": 32000 },
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] }
-        },
-        "coder": {
-          "name": "Router Coder (<=$2/1M)",
-          "limit": { "context": 131072, "output": 32768 },
-          "capabilities": { "tools": true, "input": ["text"], "output": ["text"] }
-        }
+        // Provider id exposed to OpenCode. Models are selected as
+        // `<providerID>/<preset>`, e.g. `router/high`.
+        "providerID": "router",
+
+        // Read the bearer key from this environment variable. The literal
+        // `apiKey` option is also supported, but keep secrets out of this file.
+        "apiKeyEnv": "OPENCODE_ROUTER_TOKEN",
+
+        // Include provider-specific alias models from `/v1/models`.
+        "includeAliases": false,
+
+        // Re-read the inventory every 5 minutes; 0 disables periodic refreshes.
+        "refreshSeconds": 300,
+
+        // Timeout for each inventory fetch, in milliseconds.
+        "timeoutMs": 5000
       }
     }
-  }
+  ]
 }

@@ -36,7 +36,7 @@ number drills into a row, page or right-side inspector.
 | `/spend` | Range/group-by/cumulative controls, breakdown table, project × model matrix, human/AI/mixed time, outlier view (`?sort=cost`), single-day view (`?day=YYYY-MM-DD`). |
 | `/projects` | Project table with budget health, local filter (`?q=`), create dialog. |
 | `/p?key=…` | Project tabs: Overview, Commits, Features, Sessions, Budgets; daily/weekly/monthly chart and feature buckets (`?bucket=`); share dialog. |
-| `/models` | Provider cards and model detail (`?model=…`), catalog/preset editor, benchmarks. |
+| `/models` | Usage, router model inventory, provider onboarding (models.dev), presets/policy/blocklist, catalog editor and benchmarks. Model detail: `?model=…`; tabs: `?tab=usage|models|providers|presets|catalog|benchmarks`. |
 | `/settings` | General, Security, Alerts, Sharing, Backup, API keys, Jobs, Attribution, Runtime. |
 | `/share/<token>` | Standalone read-only project summary: daily/weekly/monthly spend and feature breakdowns. |
 
@@ -51,15 +51,24 @@ redirects in `all`/`tracker` mode; the old dashboards are still served in
 The first visit to the UI asks for a single owner password (scrypt, stdlib only,
 minimum 10 characters). Sign-in creates a random session token stored hashed in
 `tracker_web_sessions` and sent as the HttpOnly, SameSite=Lax
-`niktrack_session` cookie (`Secure` behind HTTPS). Cookie-authenticated writes
-must be same-origin. Settings → Security can change the password and revoke
-sessions. Passkeys and GitHub OAuth are planned follow-ups.
+`niktrack_session` cookie (`Secure` behind HTTPS, `__Host-` prefix when secure).
+Cookie-authenticated writes must be same-origin; set `TRACKER_PUBLIC_URL` so the
+CSRF origin check is stable behind a proxy. Settings → Security can change the
+password and revoke sessions. Passkeys and GitHub OAuth are planned follow-ups.
 
-API tokens remain independent: `Authorization: Bearer`/`Basic`, `X-API-Key`,
-`?api_key` or `?token`, with the admin > editor/hook > read hierarchy. A
-deployment with no owner password and no tokens/keys stays open for local
-development. `GET /worktracker/api/auth/status` reports `setup_required`,
-`open`, `method` and `app_mode` for client bootstrapping.
+Administrative writes are fail-closed until an owner password or token exists.
+Remote first boot requires a one-time `TRACKER_SETUP_TOKEN` (or
+`state/setup_token` with mode `0600`); otherwise setup is loopback-only. For local
+development only, `TRACKER_ALLOW_OPEN=1` restores the historical open mode.
+
+API tokens carry explicit scopes (`admin` > `editor`/`hook` > `read`); a hook
+token can ingest hook events but cannot read analytics. Tokens are accepted from
+`Authorization: Bearer`/`Basic` or `X-API-Key`. Query-string `?api_key`/`?token`
+is accepted only on the legacy WakaTime `/api/v1` prefix. Access logs redact
+query credentials. When behind a reverse proxy, list it in
+`TRACKER_TRUSTED_PROXIES`; forwarding headers from other peers are ignored.
+`GET /worktracker/api/auth/status` reports `setup_required`, `open`, `method` and
+`app_mode` for client bootstrapping.
 
 ## Attribution
 
@@ -282,6 +291,22 @@ Job gates enforce a sample floor (≥5 observations) and never downgrade on
 escalation. Preview (`POST /worktracker/api/jobs/preview`) requires the router
 catalog (`APP_MODE=all`) and returns `503` otherwise.
 
+## Router models and providers
+
+`/v1/models` exposes the five presets plus canonical model IDs and
+`provider/upstream` aliases. Canonical IDs route across every provider serving
+that model, cheapest blended cost first (`0.75 × input + 0.25 × output`), with
+same-model failover before falling back to `policy.canonical_fallback_preset`.
+Aliases pin one provider and never fall back to another provider.
+
+The tracker's **Models → Providers** tab uses the models.dev snapshot to add
+OpenAI-compatible providers, test `/models`, run discovery, and set a key.
+Provider keys are write-only: they are encrypted with AES-256-GCM using a master
+key mounted outside `/data`, and API responses expose only `has_key` /
+`key_source`. Changing a provider's base-URL origin clears the stored key.
+Native-only providers are marked unsupported; the gateway keeps its
+OpenAI-compatible proxy path.
+
 ## API surface
 
 Tracker management routes are under `/worktracker/api` (scopes: `admin` >
@@ -295,9 +320,16 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
 - Features: list, suggest, create, detail, update, delete, link/unlink
 - Sharing: `GET/POST /settings/shares`, `DELETE /settings/shares/{id}`, public
   `GET /share/{token}`
-- Settings: `GET/PUT /settings/catalog` (catalog editing requires
-  `APP_MODE=all`), `GET/PUT /settings/alerts`, `POST /settings/alerts/test`,
+- Settings: `GET/PUT /settings/catalog` (compatibility; provider secrets are
+  redacted), `GET/PUT /settings/alerts`, `POST /settings/alerts/test`,
   `POST /settings/alerts/send`, `GET /benchmarks`
+- Router control plane (`APP_MODE=all`): `GET /settings/router` (overview),
+  `GET /settings/router/models`, `PUT /settings/router/settings` (presets,
+  policy, blocklist, model overrides), `GET /settings/router/catalog[/{id}]`
+  (models.dev picker/prefill), provider `POST/PUT/DELETE
+  /settings/router/providers`, write-only `PUT/DELETE .../{id}/key`, legacy
+  `POST .../{id}/migrate-key`, `POST .../{id}/test`, and
+  `POST /settings/router/discover`. All mutations require admin.
 - WakaTime backups (admin): `GET /settings/backups/wakatime` (`format=json|csv`,
   `days`, `project_key`), `POST /settings/backups/wakatime` (`dry_run`),
   `POST /settings/backups/wakatime/chunk` for sliced uploads and
@@ -327,15 +359,15 @@ The gateway's `/v1/*` endpoints (`chat/completions`, `models`, `status`, `spend`
 `history`, `work/events`, `reload`, `reset-failures`) require
 `Authorization: Bearer <key>` when `ROUTER_API_KEY` (or `ROUTER_API_KEYS`) is
 configured, or when at least one router-scoped API key exists in the database.
-OpenCode sends the key via `settings.apiKey`; no VPN, tunnel, or per-session
-setup is needed. If no key is configured anywhere, `/v1` stays open for
-backward compatibility — creating the first router-scoped key turns enforcement
-on.
+If no key is configured anywhere, `/v1` fails closed unless
+`ROUTER_ALLOW_OPEN=1` (local development only). The OpenCode plugin reads the key
+from `OPENCODE_ROUTER_TOKEN`; no VPN, tunnel, or per-session setup is needed.
 
-Key scopes for `/v1` routes: `router` unlocks `chat/completions` + `models` +
-`status`; `read`/`editor`/`admin` unlock `models` + `status` + `spend` +
-`history`; `hook`/`admin` unlock `work/events`; only `admin` unlocks `reload` +
-`reset-failures`.
+Key scopes for `/v1` routes: `router` unlocks `chat/completions` + `models`;
+`read`/`editor`/`admin` unlock `models` + `status` + `spend` + `history`;
+`hook`/`admin` unlock `work/events`; only `admin` unlocks `reload` +
+`reset-failures`. Router keys cannot read spend, balances, provider health or
+history.
 
 ## Maintenance CLI
 

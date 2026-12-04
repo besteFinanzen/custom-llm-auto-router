@@ -35,11 +35,39 @@ and `GEMINI_API_KEY`. Only configured providers are enabled. `AA_API_KEY` is
 optional for scheduled rank refreshes; rank/discovery snapshots are persisted
 separately.
 
+Provider keys can also be added in **Models → Providers** in the tracker. They
+are encrypted at rest and never returned by the API. To enable that flow, mount a
+master key outside `/data`:
+
+1. Generate it once (do not commit it):
+   `python -m worktracker.secrets_cli generate --path ./router_master_key`
+2. Store a backup in your password manager.
+3. Mount it as a Docker/Dokploy secret at `/run/secrets/router_master_key`, as a
+   systemd credential named `router_master_key`, or set
+   `ROUTER_MASTER_KEY_FILE=/etc/llm-auto-router/master.key` for a mode-`0400`
+   file. The gateway user must be able to read it.
+4. Do **not** put the master key in `/data` or PostgreSQL. Losing it makes stored
+   provider and SMTP passwords unrecoverable; re-enter them after mounting a new
+   one.
+
+Set a public origin and proxy trust so CSRF checks and share links are stable:
+
+```dotenv
+TRACKER_PUBLIC_URL=https://tracker.example.com
+TRACKER_ALLOWED_HOSTS=tracker.example.com
+TRACKER_TRUSTED_PROXIES=10.0.0.0/8
+```
+
+For a remote first boot, set `TRACKER_SETUP_TOKEN` or create
+`/data/setup_token` with mode `0600`; otherwise owner setup is loopback-only.
+Administrative writes are fail-closed until the owner or a token exists. Only
+enable `TRACKER_ALLOW_OPEN=1` for local development.
+
 Set `ROUTER_API_KEY` (or comma-separated `ROUTER_API_KEYS`) to require bearer
-auth on `/v1/*`. OpenCode sends it via `settings.apiKey`; clients without a valid
-key get `401`. If unset, `/v1` stays open for backward compatibility — creating
-the first router-scoped API key in the Worktracker UI turns enforcement on.
-Generate one with `openssl rand -hex 32`.
+auth on `/v1/*`. OpenCode sends it via the dynamic plugin's `apiKeyEnv` (see
+`integrations/opencode`); clients without a valid key get `401`. If neither is
+set, `/v1` fails closed unless `ROUTER_ALLOW_OPEN=1`, which is for local
+development only. Generate a key with `openssl rand -hex 32`.
 
 Use the database's **private service hostname**, not `127.0.0.1` or `localhost`.
 Those loopback names refer to the application container itself. For an external
@@ -57,18 +85,19 @@ declares a Docker `HEALTHCHECK`. TCP `PORT` can be changed if needed;
 
 ## 3. Connect clients and dashboards
 
-Point OpenCode's provider base URL at the deployed gateway plus `/v1`, and install
-`integrations/opencode/plugins/router-tags` in the OpenCode client. The plugin
-supplies the session, stable project ID, canonical project root and worktree in
-request headers. Usage then appears in NikTrack at `/` (Overview / Spend /
-Projects / Models / Settings).
+Point OpenCode's provider at the deployed gateway and run the onboarding helper
+from a pinned checkout (`python3 .opencode/skills/worktracker-setup/scripts/onboard.py
+--url https://<domain> --project /path/to/repo`). The plugin registers the
+`router` provider, mirrors `/v1/models`, and supplies the session, stable project
+ID, canonical project root and worktree in request headers. Usage then appears in
+NikTrack at `/` (Overview / Spend / Projects / Models / Settings).
 
 The gateway requires `Authorization: Bearer <key>` on `/v1/*` when `ROUTER_API_KEY`
-(or `ROUTER_API_KEYS`) is set; OpenCode sends it via `settings.apiKey`. Without a
-configured key, `/v1` stays open for backward compatibility — create a router-scoped
-key in the UI (API Keys page) to close it. `/v1/work/events` accepts work activity,
-while `/v1/reload` and `/v1/reset-failures` are operator controls (admin scope);
-do not expose them to an untrusted network without a key.
+(or `ROUTER_API_KEYS`) is set; the plugin reads it from `OPENCODE_ROUTER_TOKEN`.
+If neither is set, `/v1` fails closed unless `ROUTER_ALLOW_OPEN=1` (local
+development only). `/v1/work/events` accepts work activity, while `/v1/reload`
+and `/v1/reset-failures` are operator controls (admin scope); do not expose them
+to an untrusted network without a key.
 
 ## Configuration
 
@@ -116,16 +145,17 @@ TRACKER_ALERTS_ENABLED=true
 dedicated analytics database. When it is empty the tracker is disabled and the
 router still serves `/v1` normally.
 
-Scopes are ordered `admin > editor/hook > read`. Every authenticated token may
-read; `editor`/`hook` may ingest heartbeats, snapshots, tool events, commits and
-usage; only `admin` may edit budgets and job profiles. An empty token disables
-that scope's requirement, so set all four in production.
+Scopes are ordered `admin > editor/hook > read`. `read` may view analytics;
+`editor` may also ingest summaries; `hook` may ingest hook events but cannot read
+analytics; only `admin` may edit budgets, providers, keys and job profiles. An
+empty token disables that scope's requirement, so set the four env tokens in
+production. Administrative writes remain fail-closed when no owner/token exists.
 
 API keys are an alternative to env tokens, created and managed in the Worktracker
 UI under **API Keys** (admin-only). A key carries a single scope
 (`router`, `read`, `editor`, `hook`, `admin`) and the full secret is shown once
-at creation. Use a `router`-scoped key as OpenCode's `settings.apiKey` so the
-gateway authenticates it without env tokens.
+at creation. Use a `router`-scoped key as the OpenCode plugin's
+`OPENCODE_ROUTER_TOKEN` so the gateway authenticates it without env tokens.
 
 - Dashboard: `https://<domain>/` — the first visit asks you to create the single
   owner password; after that the UI uses an HttpOnly session cookie. API tokens
@@ -191,12 +221,13 @@ python -m worktracker status       # connectivity check + row counts (JSON)
    (mode `0600`):
 
    ```bash
-   curl -fsSL https://raw.githubusercontent.com/besteFinanzen/custom-llm-auto-router/feat/worktracker/integrations/git/install-hook.sh | sh
+   python3 .opencode/skills/worktracker-setup/scripts/onboard.py \
+     --url https://<domain> --project /path/to/repo
    ```
 
-   (Or run `sh integrations/git/install-hook.sh` from a checkout. Point
-   `TRACKER_PUBLIC_URL` at `https://<domain>` so the installer prints the exact
-   command for your deployment.)
+   The helper copies the plugin, merges the provider config, installs the local
+   hook from the pinned checkout, and sends a zero-cost presence event. It never
+   downloads an unpinned reporter with `curl | sh`.
 
    See `integrations/git/README.md` for `--interactive`, `--no-prompt`, and the
    non-interactive `--url` / `--token` flags.

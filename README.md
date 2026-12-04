@@ -35,11 +35,22 @@ python gateway.py            # 127.0.0.1:4141
 #    or: uvicorn gateway:app --host 127.0.0.1 --port 4141
 ```
 
-In OpenCode, register the provider `router` and copy the plugin from
-[`integrations/opencode/`](integrations/opencode/) (see that directory for the
-exact provider config). It exposes models `low`, `medium`, `high`, `orchestrator`,
-`coder`. Pick one with `/models`, `--model router/high`, or pin it in an agent
-definition:
+`/v1` fails closed until a router key exists. Open
+`http://127.0.0.1:4141/`, create the owner password, then mint a router-scoped
+key under **Settings → API keys** (or set `ROUTER_API_KEY`). For a local-only
+throwaway instance, `ROUTER_ALLOW_OPEN=1 python gateway.py` keeps `/v1` open.
+
+In OpenCode, run the onboarding helper from this checkout (or merge
+[`integrations/opencode/opencode.jsonc.example`](integrations/opencode/opencode.jsonc.example)
+manually). The plugin registers the `router` provider and mirrors the gateway's
+`/v1/models` inventory; the presets `low`, `medium`, `high`, `orchestrator` and
+`coder` stay available as a fallback. Pick one with `/models`,
+`--model router/high`, or pin it in an agent definition:
+
+```bash
+python3 .opencode/skills/worktracker-setup/scripts/onboard.py \
+  --url https://tracker.example.com --project /path/to/project --dry-run
+```
 
 ```jsonc
 "model": "router/orchestrator"   // primary agent
@@ -95,6 +106,12 @@ required alongside the application when `DATABASE_URL` points elsewhere.
 
 Tune everything in `catalog.yaml` (`presets.*.max_cost`, `weights`, `min_context`).
 
+Presets are not the only exposed models. `/v1/models` also lists canonical model
+IDs such as `deepseek-v4.1-flash` and pinned aliases such as
+`openrouter/deepseek-v4.1-flash`. A canonical ID routes across every provider
+serving that model, cheapest blended cost first; an alias never silently falls
+back to another provider. `direct/<provider>/<upstream>` remains a debug bypass.
+
 The context floor is **dynamic**: `policy.context_tiers` maps the estimated prompt
 size to the smallest context window a request may use, so tiny aux/title/compaction
 prompts can take small-context models while large prompts still require the preset's
@@ -104,18 +121,28 @@ tier table; only the fallback `min_context` differs.
 
 ## Selection algorithm
 
-1. `model` names the preset (effort parameter; `router/` prefix tolerated).
-2. `x-oc-kind` ∈ `{title, compaction, generate}` → forced to `policy.aux_preset` (`low`).
-3. Candidates = models with `enabled`, provider key present, blended cost ≤ ceiling,
-   context ≥ the dynamic floor (tiered by prompt size), tools if required, not
-   cooling down, balance/capacity OK, and not excluded by consecutive-failure
-   thresholds.
-4. Sort by score (weighted blend of AA intelligence/coding/agentic indices,
-   opencode.ai retention + popularity share, or `seed_rank` prior) desc, cost asc.
-5. Try in order; on 429/5xx/timeout → cooldown (honors `Retry-After`) → next model.
+1. Resolve `model` in this order: `direct/<provider>/<upstream>` debug bypass;
+   a preset (`low`, `medium`, `high`, `orchestrator`, `coder`) or
+   `router/<preset>`; a canonical model ID; a `provider/upstream` alias. Unknown
+   IDs return `404` with the available presets/canonical IDs.
+2. Canonical IDs gather every provider serving that model and sort by live
+   blended cost (provider priority, then seed rank on ties). Try the cheapest
+   provider, then the next provider for the *same model*; after the group is
+   exhausted, fall back to `policy.canonical_fallback_preset` (default `medium`).
+   Aliases pin one provider and never cross-provider fall back.
+3. `x-oc-kind` ∈ `{title, compaction, generate}` → forced to
+   `policy.aux_preset` (`low`) for preset-routed requests.
+4. Candidates = models with `enabled`, provider key present, blended cost ≤ ceiling
+   (preset routing only), context ≥ the dynamic floor (tiered by prompt size),
+   tools if required, not cooling down, balance/capacity OK, and not excluded by
+   consecutive-failure thresholds.
+5. Preset candidates sort by score (weighted blend of AA
+   intelligence/coding/agentic indices, opencode.ai retention + popularity share,
+   or `seed_rank` prior) desc, cost asc. Canonical candidates sort by cost.
+6. Try in order; on 429/5xx/timeout → cooldown (honors `Retry-After`) → next model.
    Models/providers already excluded by failure tracking are skipped without
    consuming a failover attempt.
-6. Every decision is appended to `state/decisions.jsonl`:
+7. Every decision is appended to `state/decisions.jsonl`:
    `{ts, kind, requested, preset, rejected[], tried[], chosen, latency_ms, usage}`.
    `rejected[]` is capped at 40 entries (`rejected_total` keeps the full count);
    the log rotates to `decisions.jsonl.1` at 64 MB.
@@ -199,7 +226,7 @@ number drills down:
 | `/live` | What is happening this minute? Request feed, active sessions, last-hour chart, per-session inspector. |
 | `/spend` | Where did the money go? Range and group-by controls (project, model, provider, kind, device, tool, branch, job, day), cumulative chart, project × model matrix, time split. |
 | `/projects`, `/p?key=…` | Per-project overview, commits, features and budgets, with daily/weekly/monthly chart buckets; read-only share links. |
-| `/models` | Provider and model usage, cost/latency/success, catalog and preset editing, benchmarks. |
+| `/models` | Usage, router model inventory, provider onboarding, presets/policy/blocklist, catalog editing and benchmarks. |
 | `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup and runtime/refresh. |
 | `/share/<token>` | Public, read-only project summary with weekly and monthly intervals plus spend by feature. |
 
@@ -210,6 +237,14 @@ password; after that the UI uses an HttpOnly session cookie (send a cookie-safe
 tokens still work unchanged for the router, hooks and scripts, and can be minted
 under **Settings → API keys**; use `TRACKER_ADMIN_TOKEN` for full control or
 `TRACKER_READ_TOKEN` for viewing.
+
+**Models → Providers** adds OpenAI-compatible providers from models.dev, tests
+their `/models` endpoint, runs discovery and stores the API key write-only. Keys
+are encrypted with AES-256-GCM using a master key mounted outside `/data`
+(`/run/secrets/router_master_key`, a systemd `router_master_key` credential, or
+`ROUTER_MASTER_KEY_FILE`); the API never returns the key. Changing a provider's
+base-URL origin clears the stored key. Native-only providers are marked
+unsupported — the gateway deliberately keeps one OpenAI-compatible proxy path.
 
 Spend health is evaluated in one place and drives both the Home screen and email
 alerts: budgets past their warning line, budgets projected to exceed by period
@@ -237,11 +272,11 @@ timestamps but no durations; **Settings → Backup → Repair active time** deri
 them from heartbeat gaps, and the Projects page shows all-time active time when
 the selected range contains none.
 
-The gateway's `/v1/*` endpoints require a bearer key (OpenCode sends it via
-`settings.apiKey`). Set `ROUTER_API_KEY` (or `ROUTER_API_KEYS`) in `.env`, or
-generate router-scoped keys in the UI under API Keys. If no key is configured,
-`/v1` stays open for backward compatibility; creating the first router key turns
-enforcement on.
+The gateway's `/v1/*` endpoints require a bearer key (the OpenCode plugin reads
+it from `OPENCODE_ROUTER_TOKEN`). Set `ROUTER_API_KEY` (or `ROUTER_API_KEYS`) in
+`.env`, or generate router-scoped keys in the UI under API Keys. If no key is
+configured, `/v1` fails closed unless `ROUTER_ALLOW_OPEN=1` (local development
+only).
 
 The same image runs three roles (`APP_MODE=all|router|tracker`); the router-only
 role forwards usage and budget checks to `TRACKER_REMOTE_URL`. Configure
@@ -388,7 +423,7 @@ curl -s -X POST localhost:4141/v1/reset-failures
 | Route | Purpose |
 |---|---|
 | `POST /v1/chat/completions` | routing entrypoint (OpenAI-compatible, streaming supported) |
-| `GET /v1/models` | exposes the presets + approximate cost metadata |
+| `GET /v1/models` | presets + canonical models + provider aliases with live cost, limits, availability |
 | `GET /v1/status` | providers, balances, usage, **costs**, preset estimates, cooldowns, **failures**, rank freshness, **discovery** snapshot |
 | `GET /v1/spend` | live spending snapshot: today, all-time totals, providers, recent decisions |
 | `GET /v1/history` | daily totals, project filter, range/metric, provider/preset/model breakdowns, work summary (PostgreSQL) |
@@ -409,9 +444,10 @@ This keeps strict OpenAI-compatible clients from rejecting the post-finish data.
 ## Integrate with your harness
 
 The gateway speaks the OpenAI **chat completions** API, so anything that can be
-pointed at a custom OpenAI-compatible base URL can use it. The `model` field is a
-**preset** (`low`, `medium`, `high`, `orchestrator`, `coder`), not an upstream
-model id; `router/<preset>` is also authenticated via `settings.apiKey`
+pointed at a custom OpenAI-compatible base URL can use it. The `model` field can
+be a preset (`low`, `medium`, `high`, `orchestrator`, `coder`), a canonical model
+ID (e.g. `deepseek-v4.1-flash`) or a provider alias (e.g.
+`openrouter/deepseek-v4.1-flash`). Requests need `Authorization: Bearer <key>`
 (see `.env.example` `ROUTER_API_KEY` or the UI API Keys page).
 
 | Harness | How |
@@ -472,8 +508,9 @@ accept the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for reporting vulnerabilities and for keeping
-secrets (`.env`) out of the repository.
+See [SECURITY.md](SECURITY.md) for reporting vulnerabilities, provider-key
+encryption, master-key handling, fail-closed authentication and deployment
+hardening. Never commit `.env`, provider keys or the master key.
 
 ## License
 

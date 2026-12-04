@@ -20,7 +20,16 @@ import secrets
 from typing import Any
 
 SESSION_COOKIE = "niktrack_session"
+#: ``__Host-`` scoped cookie used when the deployment is served over HTTPS.
+#: It cannot be set with a Domain attribute and must be Secure + Path=/, which
+#: browsers enforce, so a subdomain cannot shadow it.
+HOST_SESSION_COOKIE = "__Host-" + SESSION_COOKIE
 SESSION_DAYS = 30
+
+
+def secure_cookie_name(secure: bool) -> str:
+    """The cookie name to use, preferring the ``__Host-`` prefix over HTTPS."""
+    return HOST_SESSION_COOKIE if secure else SESSION_COOKIE
 
 # scrypt parameters.  memory use is 128 * N * r bytes (16 MiB here), which is
 # fine on the small hosts this runs on and still expensive to brute force.

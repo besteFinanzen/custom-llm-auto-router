@@ -10,16 +10,21 @@ import asyncio
 import base64
 import csv
 import datetime as dt
+import hmac
 import io
+import ipaddress
 import json
+import logging
+import os
 import pathlib
+import re
 import shutil
 import tempfile
 import time
 import uuid
 from collections.abc import Mapping
 from typing import Any, ClassVar
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -30,7 +35,7 @@ from . import attention, benchmarks, notify
 from . import auth as web_auth
 from . import jobs as job_profiles
 from .config import Settings
-from .store import TrackerStore, _iso, parse_ts, utcnow
+from .store import TrackerStore, _iso, parse_ts, redact_paths, utcnow
 
 UI_DIR = pathlib.Path(__file__).with_name("ui")
 UI_PATH = UI_DIR / "index.html"
@@ -53,6 +58,22 @@ waka = APIRouter()
 page = APIRouter()
 
 
+#: Query-string credential names that legacy clients may still send.  Only the
+#: WakaTime-compatible prefix accepts them; everywhere else the token must be a
+#: header so it cannot leak through proxy logs or browser history.
+_QUERY_TOKEN_KEYS = ("api_key", "token")
+_SECRET_QUERY_KEYS = frozenset(
+    {"api_key", "token", "setup_token", "access_token", "password", "secret"})
+_SECRET_QUERY_RE = re.compile(
+    r"(?i)([?&](?:" + "|".join(sorted(map(re.escape, _SECRET_QUERY_KEYS)))
+    + r")=)[^&#]*")
+
+
+def _query_auth_allowed(request: Request) -> bool:
+    path = request.url.path
+    return path.startswith("/api/v1") or path.startswith("/wakatime")
+
+
 def _token(request: Request) -> str:
     authorization = request.headers.get("authorization", "")
     if authorization.lower().startswith("basic "):
@@ -63,13 +84,45 @@ def _token(request: Request) -> str:
             return ""
     if authorization.lower().startswith("bearer "):
         return authorization.split(" ", 1)[1].strip()
-    return (request.headers.get("x-api-key")
-            or request.query_params.get("api_key")
-            or request.query_params.get("token") or "")
+    header = request.headers.get("x-api-key")
+    if header:
+        return header
+    if _query_auth_allowed(request):
+        for key in _QUERY_TOKEN_KEYS:
+            value = request.query_params.get(key)
+            if value:
+                return value
+    return ""
+
+
+def _redact_url(value: str) -> str:
+    """Mask credential-bearing query parameters before a URL is logged."""
+    return _SECRET_QUERY_RE.sub(r"\1redacted", value)
+
+
+class _AccessLogRedactor(logging.Filter):
+    """Strip credential-bearing query values from uvicorn access log records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple):
+            record.args = tuple(
+                _redact_url(item) if isinstance(item, str) else item for item in args)
+        elif isinstance(args, Mapping):
+            record.args = {key: _redact_url(value) if isinstance(value, str) else value
+                           for key, value in args.items()}
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_AccessLogRedactor())
 
 
 def _session_token(request: Request) -> str:
-    return request.cookies.get(web_auth.SESSION_COOKIE, "") or ""
+    for name in (web_auth.secure_cookie_name(True), web_auth.SESSION_COOKIE):
+        value = request.cookies.get(name)
+        if value:
+            return value
+    return ""
 
 
 async def _session(request: Request) -> dict | None:
@@ -88,20 +141,66 @@ async def _session(request: Request) -> dict | None:
         return None
 
 
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _allow_open(settings: Settings | None) -> bool:
+    """Open mode is opt-in via ``TRACKER_ALLOW_OPEN=1`` (never the default)."""
+    return bool(getattr(settings, "allow_open", False)) or _env_flag("TRACKER_ALLOW_OPEN")
+
+
+def _origin_tuple(value: str) -> tuple[str, str, int] | None:
+    parsed = urlsplit(value)
+    if not parsed.scheme or not parsed.hostname:
+        return None
+    scheme = parsed.scheme.lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80 if scheme == "http" else 0
+    return scheme, parsed.hostname.lower(), port
+
+
+def _allowed_origins(request: Request) -> set[tuple[str, str, int]]:
+    settings = _settings(request)
+    values = [str(request.base_url)]
+    if settings.public_url:
+        values.append(settings.public_url)
+    forwarded = _forwarded_proto(request)
+    if forwarded in {"http", "https"}:
+        host = request.headers.get("host") or request.url.netloc
+        values.append(f"{forwarded}://{host}")
+    return {origin for origin in (_origin_tuple(value) for value in values) if origin}
+
+
 def _origin_ok(request: Request) -> bool:
-    """Cheap CSRF defence for cookie-authenticated writes."""
-    origin = request.headers.get("origin")
-    if not origin:
+    """CSRF guard for cookie-authenticated unsafe requests.
+
+    A browser must prove the request came from this origin either through
+    ``Origin`` or through ``Sec-Fetch-Site``.  A missing ``Origin`` is only
+    tolerated when the browser explicitly marks the request same-origin; header
+    token clients never reach this function.
+    """
+    if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
         return True
-    return urlparse(origin).netloc == request.url.netloc
+    origin = request.headers.get("origin")
+    if origin:
+        parsed = _origin_tuple(origin)
+        return parsed is not None and parsed in _allowed_origins(request)
+    site = request.headers.get("sec-fetch-site", "").strip().lower()
+    return site in {"same-origin", "none"}
 
 
 class Auth:
     """Scope check with an explicit hierarchy.
 
     admin > editor > hook > read; ``router`` is inference-only and can never
-    read tracker data.  No configured tokens = open mode unless
-    ``require_configured`` is set (used by key-management routes).
+    read tracker data.  Hook tokens may write hook endpoints but do not imply
+    read access.  Open mode requires ``TRACKER_ALLOW_OPEN=1`` and is refused by
+    routes with ``require_configured`` set (all administrative mutations).
 
     ``_ALLOWED[token_scope]`` is the set of required scopes that token scope
     satisfies.  ``admin`` satisfies everything and is short-circuited.
@@ -112,7 +211,7 @@ class Auth:
 
     _ALLOWED: ClassVar[dict[str, set[str]]] = {
         "router": {"router"},
-        "hook": {"hook", "read"},
+        "hook": {"hook"},
         "read": {"read"},
         "editor": {"editor", "hook", "read"},
     }
@@ -129,7 +228,13 @@ class Auth:
     async def __call__(self, request: Request) -> str:
         settings: Settings | None = getattr(request.app.state, "wt_settings", None)
         if settings is None:
-            return "open"
+            if self.require_configured:
+                raise HTTPException(status_code=409,
+                                    detail="tracker not configured: set TRACKER_ADMIN_TOKEN first")
+            if _allow_open(None):
+                return "open"
+            raise HTTPException(status_code=401,
+                                detail="invalid or missing credentials")
         store = getattr(request.app.state, "wt_store", None)
         token = _token(request)
 
@@ -161,15 +266,18 @@ class Auth:
             raise HTTPException(status_code=403, detail="the owner account cannot perform this action")
 
         # 4. No credential matched.  A deployment with no password and no tokens
-        #    stays open, which keeps local development and the test suite simple.
+        #    stays closed unless TRACKER_ALLOW_OPEN=1 explicitly opts in.
         has_env = bool(settings.tokens())
         has_db = await _run(store.has_active_api_keys) if store is not None else False
         has_owner = await _run(store.has_owner) if store is not None else False
-        if not has_env and not has_db and not has_owner:
+        if not has_env and not has_db and not has_owner and _allow_open(settings):
             if self.require_configured:
                 raise HTTPException(status_code=409,
                                     detail="tracker not configured: set TRACKER_ADMIN_TOKEN first")
             return "open"
+        if not has_env and not has_db and not has_owner and self.require_configured:
+            raise HTTPException(status_code=409,
+                                detail="tracker not configured: set TRACKER_ADMIN_TOKEN first")
         raise HTTPException(status_code=401, detail="invalid or missing credentials")
 
 
@@ -195,6 +303,11 @@ def _int(value: Any, default: int, low: int, high: int) -> int:
 
 async def _run(fn, *args, **kwargs):
     return await asyncio.to_thread(fn, *args, **kwargs)
+
+
+def _redact(request: Request, value: Any) -> Any:
+    """Apply ``TRACKER_REDACT_PATHS`` to an API response fragment."""
+    return redact_paths(value, _settings(request).redact_paths)
 
 
 def _bad(exc: Exception) -> HTTPException:
@@ -297,11 +410,127 @@ _LOGIN_WINDOW_S = 15 * 60
 _LOGIN_MAX_FAILURES = 8
 
 
-def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded.strip():
-        return forwarded.split(",")[0].strip()
+def _trusted_proxy_networks(request: Request) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    raw = getattr(_settings(request), "trusted_proxies", "") or ""
+    networks = []
+    for item in str(raw).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    return networks
+
+
+def _peer_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
+
+
+def _peer_is_trusted_proxy(request: Request) -> bool:
+    networks = _trusted_proxy_networks(request)
+    if not networks:
+        return False
+    try:
+        peer = ipaddress.ip_address(_peer_ip(request))
+    except ValueError:
+        return False
+    return any(peer in network for network in networks)
+
+
+def _client_ip(request: Request) -> str:
+    """Return the client address without trusting arbitrary forwarding headers.
+
+    ``X-Forwarded-For`` is only read when the direct peer is configured in
+    ``TRACKER_TRUSTED_PROXIES``. The list is walked from right to left, skipping
+    trusted proxies, so a client cannot spoof its source address to evade login
+    throttling.
+    """
+    direct = _peer_ip(request)
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if not forwarded.strip() or not _peer_is_trusted_proxy(request):
+        return direct
+    networks = _trusted_proxy_networks(request)
+    hops = [hop.strip() for hop in forwarded.split(",") if hop.strip()]
+    for hop in reversed(hops):
+        try:
+            address = ipaddress.ip_address(hop)
+        except ValueError:
+            continue
+        if not any(address in network for network in networks):
+            return str(address)
+    return direct
+
+
+def _forwarded_proto(request: Request) -> str:
+    """Forwarded protocol, trusted only when the direct peer is a proxy."""
+    if not _peer_is_trusted_proxy(request):
+        return ""
+    return request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"})
+
+
+def _is_loopback(request: Request) -> bool:
+    """True when the direct peer is on the loopback interface.
+
+    ``X-Forwarded-For`` is never trusted to *claim* loopback.  Worse, a reverse
+    proxy running on the same host makes every remote peer look like loopback,
+    so the presence of forwarding headers downgrades the request to "remote"
+    and forces the one-time setup token.
+    """
+    if request.headers.get("x-forwarded-for") or request.headers.get("forwarded"):
+        return False
+    host = request.client.host if request.client else ""
+    return host in _LOOPBACK_HOSTS
+
+
+def _setup_token_value(request: Request) -> str:
+    """Configured one-time setup token (env wins over ``state/setup_token``)."""
+    settings = _settings(request)
+    if settings.setup_token.strip():
+        return settings.setup_token.strip()
+    state_dir = getattr(request.app.state, "wt_state_dir", None)
+    if state_dir is None:
+        return ""
+    path = pathlib.Path(state_dir) / "setup_token"
+    try:
+        if not path.is_file():
+            return ""
+        # A token readable by group/other is compromised; fail closed instead of
+        # accepting it.  Deployments create the file with mode 0600.
+        if path.stat().st_mode & 0o077:
+            return ""
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _clear_setup_token(request: Request) -> None:
+    """Invalidate the on-disk setup token once the owner account exists."""
+    state_dir = getattr(request.app.state, "wt_state_dir", None)
+    if state_dir is None:
+        return
+    try:
+        (pathlib.Path(state_dir) / "setup_token").unlink()
+    except OSError:
+        pass
+
+
+def _harden(response: Response) -> Response:
+    """Security headers for JSON/browser auth responses.
+
+    ``Strict-Transport-Security`` is intentionally left to the TLS-terminating
+    reverse proxy (see ``deploy/DOKPLOY.md``): sending it from the app would be
+    wrong for plain-HTTP loopback deployments and is a no-op behind a proxy that
+    already rewrites headers.
+    """
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
 
 
 def _check_rate(ip: str) -> None:
@@ -316,17 +545,29 @@ def _check_rate(ip: str) -> None:
 
 
 def _record_failure(ip: str) -> None:
-    count, first = _FAILED_LOGINS.get(ip, (0, time.monotonic()))
+    now = time.monotonic()
+    if len(_FAILED_LOGINS) > 2048:
+        for key, (_count, first) in list(_FAILED_LOGINS.items()):
+            if now - first > _LOGIN_WINDOW_S:
+                _FAILED_LOGINS.pop(key, None)
+        while len(_FAILED_LOGINS) > 2048:
+            _FAILED_LOGINS.pop(next(iter(_FAILED_LOGINS)), None)
+    count, first = _FAILED_LOGINS.get(ip, (0, now))
     _FAILED_LOGINS[ip] = (count + 1, first)
 
 
 def _set_session_cookie(response: Response, request: Request, token: str,
                         max_age: int | None) -> None:
+    secure = web_auth.is_secure_request(
+        request.url.scheme, _forwarded_proto(request))
     response.set_cookie(
-        web_auth.SESSION_COOKIE, token, max_age=max_age, path="/",
-        httponly=True, samesite="lax",
-        secure=web_auth.is_secure_request(
-            request.url.scheme, request.headers.get("x-forwarded-proto")))
+        web_auth.secure_cookie_name(secure), token, max_age=max_age, path="/",
+        httponly=True, samesite="lax", secure=secure)
+
+
+def _clear_session_cookies(response: Response) -> None:
+    for name in (web_auth.HOST_SESSION_COOKIE, web_auth.SESSION_COOKIE):
+        response.delete_cookie(name, path="/")
 
 
 def _login_response(request: Request, store: TrackerStore, remember: bool) -> Response:
@@ -334,10 +575,10 @@ def _login_response(request: Request, store: TrackerStore, remember: bool) -> Re
     expires = utcnow() + dt.timedelta(days=web_auth.SESSION_DAYS if remember else 1)
     store.create_web_session(web_auth.session_hash(token), expires,
                              request.headers.get("user-agent"), _client_ip(request))
-    response = Response(
+    response = _harden(Response(
         json.dumps({"ok": True, "authenticated": True,
                     "expires_at": _iso(expires)}),
-        media_type="application/json")
+        media_type="application/json"))
     _set_session_cookie(response, request, token,
                         web_auth.SESSION_DAYS * 86400 if remember else None)
     return response
@@ -348,6 +589,7 @@ async def auth_status(request: Request):
     settings = _settings(request)
     store = getattr(request.app.state, "wt_store", None)
     has_owner = await _run(store.has_owner) if store is not None else False
+    has_db = await _run(store.has_active_api_keys) if store is not None else False
     session = await _session(request) if store is not None else None
     token = _token(request)
     method = "none"
@@ -357,12 +599,13 @@ async def auth_status(request: Request):
         method = "token"
     elif token and store is not None and await _run(store.resolve_api_key, token):
         method = "key"
-    open_mode = not has_owner and not settings.tokens() and not (
-        await _run(store.has_active_api_keys) if store is not None else False)
+    open_mode = (_allow_open(settings) and not has_owner and not settings.tokens()
+                 and not has_db)
     if open_mode and not method:
         method = "open"
     return {
         "setup_required": not has_owner,
+        "setup_token_required": not has_owner and not _is_loopback(request),
         "authenticated": bool(method and method != "none"),
         "open": open_mode,
         "method": method,
@@ -379,11 +622,24 @@ async def auth_setup(request: Request):
     if await _run(store.has_owner):
         raise HTTPException(status_code=409, detail="this deployment is already set up")
     body = await _json(request)
+    if not isinstance(body, Mapping):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    # A remote request must present the one-time setup token; only a direct
+    # loopback peer may claim an unconfigured deployment without one.  This
+    # blocks the classic "first visitor becomes admin" takeover.
+    if not _is_loopback(request):
+        expected = _setup_token_value(request)
+        supplied = str(request.headers.get("x-setup-token")
+                       or body.get("setup_token") or "").strip()
+        if not expected or not supplied or not hmac.compare_digest(expected, supplied):
+            raise HTTPException(status_code=403,
+                                detail="remote setup requires a valid setup token")
     password = str(body.get("password") or "")
     problem = web_auth.password_problem(password)
     if problem:
         raise HTTPException(status_code=400, detail=problem)
     await _run(store.set_owner_password, web_auth.hash_password(password))
+    _clear_setup_token(request)
     return _login_response(request, store, True)
 
 
@@ -412,12 +668,12 @@ async def auth_logout(request: Request):
         row = await _run(store.resolve_web_session, web_auth.session_hash(raw))
         if row:
             await _run(store.revoke_web_session, str(row["id"]))
-    response = Response(json.dumps({"ok": True}), media_type="application/json")
-    response.delete_cookie(web_auth.SESSION_COOKIE, path="/")
+    response = _harden(Response(json.dumps({"ok": True}), media_type="application/json"))
+    _clear_session_cookies(response)
     return response
 
 
-@router.post("/auth/password", dependencies=[Depends(Auth("admin"))])
+@router.post("/auth/password", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def auth_change_password(request: Request):
     store = _store(request)
     body = await _json(request)
@@ -437,7 +693,7 @@ async def auth_change_password(request: Request):
     return {"ok": True}
 
 
-@router.get("/auth/sessions", dependencies=[Depends(Auth("admin"))])
+@router.get("/auth/sessions", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def auth_sessions(request: Request):
     store = _store(request)
     rows = await _run(store.list_web_sessions)
@@ -449,7 +705,7 @@ async def auth_sessions(request: Request):
 
 
 @router.delete("/auth/sessions/{session_id}",
-               dependencies=[Depends(Auth("admin"))])
+               dependencies=[Depends(Auth("admin", require_configured=True))])
 async def auth_revoke_session(session_id: str, request: Request):
     store = _store(request)
     if not await _run(store.revoke_web_session, session_id):
@@ -504,9 +760,14 @@ async def config(request: Request):
 
 
 # ---------------------------------------------------------------- projects
-@router.get("/whoami", dependencies=[Depends(Auth("read"))])
+@router.get("/whoami",
+            dependencies=[Depends(Auth("read", "hook", "editor", "router"))])
 async def whoami(request: Request):
-    """Small credential-validation endpoint used by the git hook installer."""
+    """Small credential-validation endpoint used by the git hook installer.
+
+    Any valid credential is accepted here, regardless of scope, so a hook token
+    can confirm it is live without gaining read access to tracker data.
+    """
     settings = _settings(request)
     store = getattr(request.app.state, "wt_store", None)
     token = _token(request)
@@ -589,8 +850,9 @@ async def revoke_api_key(request: Request, key_id: str):
 async def _projects_list(request: Request, days: int = 30,
                          include_archived: bool = False):
     store = _store(request)
-    return {"projects": await _run(store.list_projects,
-                                   _int(days, 30, 0, 730), include_archived)}
+    return _redact(request, {
+        "projects": await _run(store.list_projects,
+                               _int(days, 30, 0, 730), include_archived)})
 
 
 async def _projects_create(request: Request):
@@ -609,7 +871,7 @@ async def _projects_create(request: Request):
                                  or project["display_name"], body.get("color"))
     except Exception as exc:
         raise _bad(exc) from exc
-    return {"project": project}
+    return {"project": _redact(request, project)}
 
 
 async def _projects_merge(request: Request):
@@ -633,7 +895,7 @@ async def _projects_merge(request: Request):
     if not target:
         raise HTTPException(400, "target is required")
     try:
-        return await _run(_store(request).merge_projects, sources, target)
+        return _redact(request, await _run(_store(request).merge_projects, sources, target))
     except Exception as exc:
         raise _bad(exc) from exc
 
@@ -663,11 +925,12 @@ async def _project_detail(request: Request, key: str, days: int = 30):
         raise HTTPException(404, f"unknown project {key}")
     data["files"] = await _run(store.project_files, key, _int(days, 30, 0, 730))
     data["calendar"] = await _run(store.calendar, _int(days, 30, 1, 730), key)
-    return data
+    return _redact(request, data)
 
 
 async def _project_aliases(request: Request, key: str):
-    return {"aliases": await _run(_store(request).project_aliases, key)}
+    return _redact(request,
+                   {"aliases": await _run(_store(request).project_aliases, key)})
 
 
 async def _project_add_alias(request: Request, key: str):
@@ -677,21 +940,21 @@ async def _project_add_alias(request: Request, key: str):
     if not value:
         raise HTTPException(400, "alias value is required")
     try:
-        return await _run(_store(request).add_alias, key, kind, value)
+        return _redact(request, await _run(_store(request).add_alias, key, kind, value))
     except Exception as exc:
         raise _bad(exc) from exc
 
 
 async def _project_commits(request: Request, key: str, days: int = 0, limit: int = 200):
-    return {"commits": await _run(_store(request).commits, key,
-                                  _int(days, 0, 0, 730), _int(limit, 200, 1, 1000))}
+    return _redact(request, {"commits": await _run(
+        _store(request).commits, key, _int(days, 0, 0, 730), _int(limit, 200, 1, 1000))})
 
 
 async def _commit_detail(request: Request, key: str, sha: str):
     data = await _run(_store(request).commit_detail, key, sha)
     if not data:
         raise HTTPException(404, f"unknown commit {sha} in {key}")
-    return data
+    return _redact(request, data)
 
 
 # --- key-less routes (query parameter `key`) ---------------------------------
@@ -721,10 +984,10 @@ async def rename_project(request: Request, key: str | None = None):
     project_key = _key(request, key)
     body = await _json(request)
     try:
-        return {"project": await _run(
+        return {"project": _redact(request, await _run(
             _store(request).rename_project, project_key,
             str(body.get("display_name") or body.get("name") or project_key),
-            body.get("color"))}
+            body.get("color")))}
     except Exception as exc:
         raise _bad(exc) from exc
 
@@ -1017,7 +1280,7 @@ async def list_budgets(request: Request, project_key: str | None = None):
     return {"budgets": await _run(_store(request).list_budgets, project_key)}
 
 
-@router.post("/budgets", dependencies=[Depends(Auth("admin"))])
+@router.post("/budgets", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def upsert_budget(request: Request):
     payload = await _json(request)
     try:
@@ -1030,7 +1293,7 @@ async def upsert_budget(request: Request):
     return {"budget": budget}
 
 
-@router.delete("/budgets/{budget_id}", dependencies=[Depends(Auth("admin"))])
+@router.delete("/budgets/{budget_id}", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def delete_budget(budget_id: str, request: Request):
     deleted = await _run(_store(request).delete_budget, budget_id)
     gate = getattr(request.app.state, "wt_budget_gate", None)
@@ -1170,9 +1433,89 @@ def _bucket_cells(cells: list[dict], granularity: str) -> list[dict]:
             for key in sorted(buckets)]
 
 
+#: Explicit allowlist for the public share payload.  Everything a share link
+#: renders goes through these projections so a new column on a project, commit
+#: or feature can never silently leak a path or remote.
+_SHARE_COMMIT_FIELDS = ("sha", "message", "branch", "committed_at", "ai")
+
+
+def _share_feature(feature: dict) -> dict:
+    return {
+        "name": feature.get("name"),
+        "color": feature.get("color"),
+        "totals": feature.get("totals") or {},
+        "weekly": feature.get("weekly") or [],
+        "monthly": feature.get("monthly") or [],
+        "branches": feature.get("branches") or [],
+    }
+
+
+def _share_commit(commit: dict) -> dict:
+    return {key: commit.get(key) for key in _SHARE_COMMIT_FIELDS if key in commit}
+
+
+def _share_project(project: dict, link: dict) -> dict:
+    detail = project.get("project") or {}
+    name = str(detail.get("display_name") or detail.get("name") or "Project")[:120]
+    label = str(link.get("label") or "")[:120] or name
+    commits = [_share_commit(commit) for commit in project.get("commits") or []]
+    return {
+        "link": {
+            "label": label,
+            "created_at": link.get("created_at"),
+            "expires_at": link.get("expires_at"),
+        },
+        "project": {
+            # The UI reads ``data.project.project``; keep that shape but only
+            # expose an opaque key, never the stored project key (which can be
+            # an absolute path or a remote).
+            "project": {"display_name": name, "color": detail.get("color"),
+                        "key": "shared"},
+            "name": name,
+            "color": detail.get("color"),
+            "label": label,
+            "totals": project.get("totals") or {},
+            "commits": commits,
+        },
+    }
+
+
+def _public_base_url(request: Request) -> str | None:
+    """Absolute base URL for share links, or ``None`` when not trusted.
+
+    ``TRACKER_PUBLIC_URL`` is authoritative.  Without it a request ``Host`` is
+    only used when it appears in ``TRACKER_ALLOWED_HOSTS``; otherwise the caller
+    gets a relative URL instead of a host header injection vector.
+    """
+    settings = _settings(request)
+    if settings.public_url:
+        parsed = urlsplit(settings.public_url)
+        if parsed.scheme in {"http", "https"} and parsed.hostname:
+            return settings.public_url.rstrip("/")
+        return None
+    allowed = {item.strip().lower()
+               for item in settings.allowed_hosts.split(",") if item.strip()}
+    if not allowed:
+        return None
+    host = (request.headers.get("host") or request.url.netloc).strip()
+    if not host or (host.lower() not in allowed
+                    and host.split(":", 1)[0].lower() not in allowed):
+        return None
+    scheme = request.url.scheme
+    forwarded = _forwarded_proto(request)
+    if forwarded in {"http", "https"}:
+        scheme = forwarded
+    return f"{scheme}://{host}".rstrip("/")
+
+
 @router.get("/share/{token}")
 async def share_view(token: str, request: Request):
-    """Public, read-only project summary reached through a share token."""
+    """Public, read-only project summary reached through a share token.
+
+    The response is a strict allowlist: no project key, filesystem paths,
+    remotes, aliases, sessions or commit metadata beyond the handful of fields
+    the shared page renders.
+    """
     store = _store(request)
     link = await _run(store.resolve_share_link, token)
     if not link:
@@ -1187,28 +1530,27 @@ async def share_view(token: str, request: Request):
         usage = await _run(store.feature_usage, feature["id"], 365)
         if not usage or not usage["totals"]["requests"]:
             continue
-        features.append({**feature, "totals": usage["totals"],
-                         "weekly": usage["weekly"], "monthly": usage["monthly"],
-                         "branches": usage["branches"]})
-    features.sort(key=lambda item: -item["totals"]["cost"])
-    return {
-        "link": link,
-        "project": {k: v for k, v in project.items()
-                    if k not in {"budgets", "uncommitted"}},
-        "calendar": calendar["cells"],
-        "daily": _bucket_cells(calendar["cells"], "day"),
-        "weekly": _bucket_cells(calendar["cells"], "week"),
-        "monthly": _bucket_cells(calendar["cells"], "month"),
+        features.append(_share_feature({**usage, "name": feature["name"],
+                                        "color": feature.get("color")}))
+    features.sort(key=lambda item: -(item["totals"].get("cost") or 0))
+    cells = calendar["cells"]
+    payload = _share_project(project, link)
+    payload.update({
+        "calendar": cells,
+        "daily": _bucket_cells(cells, "day"),
+        "weekly": _bucket_cells(cells, "week"),
+        "monthly": _bucket_cells(cells, "month"),
         "features": features,
-    }
+    })
+    return payload
 
 
-@router.get("/settings/shares", dependencies=[Depends(Auth("admin"))])
+@router.get("/settings/shares", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def list_shares(request: Request, project_key: str | None = None):
     return {"shares": await _run(_store(request).list_share_links, project_key)}
 
 
-@router.post("/settings/shares", dependencies=[Depends(Auth("admin"))])
+@router.post("/settings/shares", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def create_share(request: Request):
     body = await _json(request)
     project_key = str(body.get("project_key") or "").strip()
@@ -1219,12 +1561,14 @@ async def create_share(request: Request):
                            body.get("label"), body.get("expires_at"))
     except Exception as exc:
         raise _bad(exc) from exc
-    share["absolute_url"] = (
-        (_settings(request).public_url or str(request.base_url).rstrip("/")) + share["url"])
+    base = _public_base_url(request)
+    # Without a trusted public URL/host, fall back to a relative link instead of
+    # trusting the request Host header.
+    share["absolute_url"] = (base + share["url"]) if base else share["url"]
     return {"share": share}
 
 
-@router.delete("/settings/shares/{link_id}", dependencies=[Depends(Auth("admin"))])
+@router.delete("/settings/shares/{link_id}", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def delete_share(link_id: str, request: Request):
     if not await _run(_store(request).revoke_share_link, link_id):
         raise HTTPException(404, "unknown share link")
@@ -1237,6 +1581,40 @@ def _catalog_path(request: Request) -> pathlib.Path:
     return pathlib.Path(config_dir) / "catalog.yaml"
 
 
+#: Provider fields the catalog API may return.  Literal secrets (``api_key``),
+#: headers and arbitrary provider options are deliberately excluded.
+_CATALOG_PROVIDER_FIELDS = ("id", "name", "base_url", "api_key_env", "enabled",
+                            "balance", "discovery", "models_url", "priority")
+
+
+def _safe_providers(raw: Any) -> list[dict]:
+    items: list[dict] = []
+    if isinstance(raw, Mapping):
+        items = [{"name": name, **dict(value or {})} for name, value in raw.items()]
+    elif isinstance(raw, list):
+        items = [dict(item) for item in raw if isinstance(item, Mapping)]
+    else:
+        items = []
+    safe: list[dict] = []
+    for item in items:
+        ident = item.get("id") or item.get("name") or ""
+        api_key_env = str(item.get("api_key_env") or "")
+        inline = bool(item.get("api_key") or item.get("key"))
+        env_key = bool(api_key_env and os.environ.get(api_key_env))
+        if inline:
+            key_source = "inline"
+        elif env_key:
+            key_source = "env"
+        else:
+            key_source = "none"
+        entry = {field: item.get(field) for field in _CATALOG_PROVIDER_FIELDS}
+        entry.update({"id": ident, "name": item.get("name") or ident,
+                      "api_key_env": api_key_env, "has_key": key_source != "none",
+                      "key_source": key_source})
+        safe.append(entry)
+    return safe
+
+
 @router.get("/settings/catalog", dependencies=[Depends(Auth("read"))])
 async def read_catalog(request: Request):
     path = _catalog_path(request)
@@ -1247,15 +1625,13 @@ async def read_catalog(request: Request):
     except yaml.YAMLError as exc:
         raise HTTPException(400, f"catalog.yaml is not valid YAML: {exc}") from exc
     models = data.get("models") or []
-    providers = data.get("providers") or {}
-    if isinstance(providers, dict):
-        providers = [{"name": name, **(value or {})} for name, value in providers.items()]
     return {"available": True, "models": models,
-            "presets": data.get("presets") or {}, "providers": providers,
+            "presets": data.get("presets") or {},
+            "providers": _safe_providers(data.get("providers")),
             "path": str(path), "writable": getattr(request.app.state, "wt_app_mode", "") == "all"}
 
 
-@router.put("/settings/catalog", dependencies=[Depends(Auth("admin"))])
+@router.put("/settings/catalog", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def write_catalog(request: Request):
     if getattr(request.app.state, "wt_app_mode", "") != "all":
         raise HTTPException(409, "catalog editing requires APP_MODE=all")
@@ -1300,7 +1676,7 @@ async def write_catalog(request: Request):
     return {"ok": True, "reloaded": reloaded, "models": len(models)}
 
 
-@router.get("/settings/alerts", dependencies=[Depends(Auth("admin"))])
+@router.get("/settings/alerts", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def read_alerts(request: Request):
     store = _store(request)
     return {"smtp": notify.public_config(store),
@@ -1308,7 +1684,7 @@ async def read_alerts(request: Request):
             "log": await _run(store.recent_alerts, 30)}
 
 
-@router.put("/settings/alerts", dependencies=[Depends(Auth("admin"))])
+@router.put("/settings/alerts", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def write_alerts(request: Request):
     store = _store(request)
     body = await _json(request)
@@ -1324,7 +1700,7 @@ async def write_alerts(request: Request):
     return {"smtp": smtp, "thresholds": thresholds}
 
 
-@router.post("/settings/alerts/test", dependencies=[Depends(Auth("admin"))])
+@router.post("/settings/alerts/test", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def test_alerts(request: Request):
     try:
         return await _run(notify.test_email, _store(request))
@@ -1332,7 +1708,7 @@ async def test_alerts(request: Request):
         raise _bad(exc) from exc
 
 
-@router.post("/settings/alerts/send", dependencies=[Depends(Auth("admin"))])
+@router.post("/settings/alerts/send", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def send_alerts(request: Request):
     try:
         sent = await _run(notify.deliver, _store(request))
@@ -1379,7 +1755,7 @@ async def list_jobs(request: Request):
             "presets": sorted(_preset_names(request))}
 
 
-@router.put("/jobs/{name}", dependencies=[Depends(Auth("admin"))])
+@router.put("/jobs/{name}", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def upsert_job(name: str, request: Request):
     payload = await _json(request)
     try:
@@ -1391,7 +1767,7 @@ async def upsert_job(name: str, request: Request):
     return {"job": saved}
 
 
-@router.delete("/jobs/{name}", dependencies=[Depends(Auth("admin"))])
+@router.delete("/jobs/{name}", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def delete_job(name: str, request: Request):
     if not await _run(_store(request).delete_job, name):
         raise HTTPException(404, "unknown job profile")
@@ -1420,7 +1796,7 @@ async def export_jobs(request: Request):
     return job_profiles.export(_job_profiles(request))
 
 
-@router.post("/jobs/import", dependencies=[Depends(Auth("admin"))])
+@router.post("/jobs/import", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def import_jobs(request: Request):
     payload = await _json(request)
     try:
@@ -1443,7 +1819,7 @@ async def refresh_status(request: Request):
                                      getattr(request.app.state, "wt_state_dir", "state"))}
 
 
-@router.post("/refresh", dependencies=[Depends(Auth("admin"))])
+@router.post("/refresh", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def refresh_now(request: Request):
     from .refresh_scheduler import refresh_all
 
@@ -1470,8 +1846,15 @@ WAKATIME_CSV_FIELDS = ("id", "time", "project", "project_key", "branch", "entity
 
 
 def _upload_root() -> pathlib.Path:
-    root = pathlib.Path(tempfile.gettempdir()) / "niktrack-uploads"
-    root.mkdir(parents=True, exist_ok=True)
+    # Keep partial backups in the app-owned state volume when available instead
+    # of a shared /tmp directory that other local users can inspect.
+    base = pathlib.Path(os.environ.get("ROUTER_STATE_DIR") or tempfile.gettempdir())
+    root = base / "niktrack-uploads"
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(root, 0o700)
+    except OSError:
+        pass
     return root
 
 
@@ -1624,19 +2007,28 @@ def _import_wakatime(store: TrackerStore, entries: list[tuple[int, Any]],
     }
 
 
+def _csv_safe(value: Any) -> Any:
+    """Prevent spreadsheet formula execution from exported text cells."""
+    if not isinstance(value, str):
+        return value
+    if value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
 def _wakatime_csv(rows: list[dict]) -> str:
     out = io.StringIO(newline="")
     writer = csv.DictWriter(out, fieldnames=WAKATIME_CSV_FIELDS, extrasaction="ignore")
     writer.writeheader()
     for row in rows:
-        writer.writerow({key: ("" if row.get(key) is None else
-                               ("true" if row.get(key) is True else
-                                "false" if row.get(key) is False else row.get(key)))
+        writer.writerow({key: _csv_safe("" if row.get(key) is None else
+                                        ("true" if row.get(key) is True else
+                                         "false" if row.get(key) is False else row.get(key)))
                          for key in WAKATIME_CSV_FIELDS})
     return out.getvalue()
 
 
-@router.get("/settings/backups/wakatime", dependencies=[Depends(Auth("admin"))])
+@router.get("/settings/backups/wakatime", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def export_wakatime_backup(request: Request, format: str = "json", days: int = 0,
                                  project_key: str | None = None):
     output = format.lower()
@@ -1660,7 +2052,7 @@ async def export_wakatime_backup(request: Request, format: str = "json", days: i
                     media_type="application/json", headers=headers)
 
 
-@router.post("/settings/backups/wakatime", dependencies=[Depends(Auth("admin"))])
+@router.post("/settings/backups/wakatime", dependencies=[Depends(Auth("admin", require_configured=True))])
 async def import_wakatime_backup(request: Request, dry_run: bool = False):
     raw = await _upload_body(request, MAX_WAKATIME_BACKUP_BYTES)
     try:
@@ -1672,7 +2064,7 @@ async def import_wakatime_backup(request: Request, dry_run: bool = False):
 
 
 @router.post("/settings/backups/wakatime/chunk",
-             dependencies=[Depends(Auth("admin"))])
+             dependencies=[Depends(Auth("admin", require_configured=True))])
 async def import_wakatime_chunk(request: Request, upload_id: str, index: int,
                                 total: int, dry_run: bool = False):
     """Receive one short slice of a large backup and import it on the last slice.
@@ -1721,7 +2113,7 @@ async def import_wakatime_chunk(request: Request, upload_id: str, index: int,
 
 
 @router.post("/settings/backups/wakatime/recompute",
-             dependencies=[Depends(Auth("admin"))])
+             dependencies=[Depends(Auth("admin", require_configured=True))])
 async def recompute_wakatime_durations(request: Request, project_key: str | None = None):
     """Replace imported per-heartbeat defaults with gap-based coding time."""
     result = await _run(_store(request).recompute_heartbeat_durations, project_key)
@@ -1866,3 +2258,10 @@ async def waka_durations(request: Request, date: str | None = None):
 async def waka_projects(request: Request):
     projects = await _run(_store(request).list_projects, 0)
     return {"data": [{"id": p["key"], "name": p["display_name"]} for p in projects]}
+
+
+# Router control-plane routes live in their own module; mount them last so the
+# existing tracker endpoints keep their exact paths and dependencies.
+from .router_routes import router as router_admin_routes  # noqa: E402
+
+router.include_router(router_admin_routes)

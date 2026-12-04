@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 
 from catalog import Catalog, Model
+from worktracker.netguard import validate_url
 
 DEFAULT_EXCLUDES = ["embed", "whisper", "tts", "moderation", "rerank",
                     "dall-e", "stable-diffusion", "flux", "audio"]
@@ -103,7 +104,11 @@ def _metadata(item: dict, dconf: dict) -> dict:
 def fetch_model_items(client: httpx.Client, prov) -> list[dict]:
     """Fetch the provider's model records, preserving metadata when supplied."""
     url = prov.models_url or f"{prov.base_url}/models"
-    r = client.get(url, headers=prov.auth_headers(), timeout=25)
+    validate_url(url, allow_private=bool(getattr(prov, "allow_private", False)))
+    # Discovery is server-side SSRF surface: never follow a redirect to a host
+    # that was not validated above.
+    r = client.get(url, headers=prov.auth_headers(), timeout=25,
+                   follow_redirects=False)
     r.raise_for_status()
     payload = r.json()
     items = payload.get("data") if isinstance(payload, dict) else payload

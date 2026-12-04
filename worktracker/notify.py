@@ -14,9 +14,11 @@ from email.message import EmailMessage
 from typing import Any
 
 from . import attention
+from .secrets import MasterKeyMissing, SecretBox, SecretError, load_master_key
 from .store import TrackerStore, utcnow
 
 SETTINGS_KEY = "alerts.smtp"
+SECRET_PROVIDER = "alerts.smtp"
 DEFAULT: dict[str, Any] = {
     "enabled": False,
     "host": "",
@@ -30,12 +32,38 @@ DEFAULT: dict[str, Any] = {
 }
 
 
+def _secret_box() -> SecretBox | None:
+    found = load_master_key()
+    return SecretBox(found[0]) if found else None
+
+
+def _binding(host: str) -> str:
+    # SecretBox binds to an origin. SMTP has no URL, so use the configured host
+    # as the stable binding; changing hosts deliberately invalidates the key.
+    return f"https://{host.strip()}"
+
+
 def config(store: TrackerStore) -> dict[str, Any]:
     stored = store.get_setting(SETTINGS_KEY, {}) or {}
     out = dict(DEFAULT)
     for key, value in stored.items():
         if key in out:
             out[key] = value
+    envelope = stored.get("password_enc")
+    out["password_locked"] = False
+    if isinstance(envelope, dict):
+        box = _secret_box()
+        if box is None:
+            out["password"] = ""
+            out["password_locked"] = True
+        else:
+            try:
+                out["password"] = box.decrypt(
+                    envelope, provider_id=SECRET_PROVIDER,
+                    base_url=_binding(str(out.get("host") or "")))
+            except SecretError:
+                out["password"] = ""
+                out["password_locked"] = True
     env = {
         "host": os.environ.get("TRACKER_SMTP_HOST"),
         "port": os.environ.get("TRACKER_SMTP_PORT"),
@@ -63,12 +91,15 @@ def public_config(store: TrackerStore) -> dict[str, Any]:
 
 def save_config(store: TrackerStore, payload: dict[str, Any]) -> dict[str, Any]:
     current = config(store)
+    stored = store.get_setting(SETTINGS_KEY, {}) or {}
+    old_host = str(current.get("host") or "")
+    new_password = ""
     for key in DEFAULT:
         if key not in payload:
             continue
         if key == "password":
             if str(payload[key]):
-                current[key] = str(payload[key])
+                new_password = str(payload[key])
             continue
         if key == "port":
             current[key] = int(payload[key])
@@ -84,6 +115,27 @@ def save_config(store: TrackerStore, payload: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("host, sender and recipient are required to enable email")
     if current["recipient"] and "@" not in current["recipient"]:
         raise ValueError("recipient must be an email address")
+
+    host_changed = str(current.get("host") or "") != old_host
+    password = new_password or ("" if host_changed else str(current.get("password") or ""))
+    if password:
+        box = _secret_box()
+        if box is None:
+            raise MasterKeyMissing(
+                "configure the router master key before saving an SMTP password")
+        envelope = box.encrypt(
+            password, provider_id=SECRET_PROVIDER,
+            base_url=_binding(str(current.get("host") or "")))
+        current.pop("password", None)
+        current.pop("password_locked", None)
+        current["password_enc"] = envelope
+    elif host_changed:
+        current.pop("password_enc", None)
+        current.pop("password", None)
+    elif isinstance(stored.get("password_enc"), dict):
+        current["password_enc"] = stored["password_enc"]
+        current.pop("password", None)
+    current.pop("password_locked", None)
     store.set_setting(SETTINGS_KEY, current)
     return public_config(store)
 

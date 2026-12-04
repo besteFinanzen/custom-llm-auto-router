@@ -1,17 +1,20 @@
 import { api } from "../api.js";
 import {
   card, pageHead, stat, pill, table, bindTable, empty, lineChart, bindChart, toast,
-  modal, field, kv, openInspector, errorBox, bar, segmented, bindSegmented,
+  modal, field, kv, openInspector, errorBox, bar, segmented, bindSegmented, confirmDialog,
+  el,
 } from "../ui.js";
 import {
   usd, usdCompact, compact, integer, pct, ratio, rangeDays, qs, modelPath,
-  projectPath, dateTime, ago, titleCase,
+  projectPath, dateTime, ago, titleCase, esc, attr,
 } from "../lib.js";
-import { navigate } from "../router.js";
 
 const TABS = [
   { key: "usage", label: "Usage" },
-  { key: "catalog", label: "Catalog & presets" },
+  { key: "models", label: "Models" },
+  { key: "providers", label: "Providers" },
+  { key: "presets", label: "Presets & policy" },
+  { key: "catalog", label: "Curated catalog" },
   { key: "benchmarks", label: "Benchmarks" },
 ];
 
@@ -35,7 +38,9 @@ async function renderDetail(host, ctx) {
     body: table({
       columns: [{ label: title }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Cost", num: true }],
       rows: (rows || []).slice(0, 10).map((row) => [
-        destination ? `<a class="link" href="${destination(row)}" data-link>${row.name || "—"}</a>` : (row.name || "—"),
+        destination
+          ? `<a class="link" href="${attr(destination(row))}" data-link>${esc(row.name || "—")}</a>`
+          : esc(row.name || "—"),
         `<span class="num">${integer(row.requests)}</span>`,
         `<span class="num">${compact(row.tokens)}</span>`,
         `<span class="num">${usd(row.cost)}</span>`,
@@ -49,7 +54,7 @@ async function renderDetail(host, ctx) {
   host.innerHTML = pageHead({
     eyebrow: "Model",
     title: model,
-    subtitle: `${provider ? provider.provider : "provider unknown"} · last ${days} days`,
+    subtitle: `${esc(provider ? provider.provider : "provider unknown")} · last ${days} days`,
     actions: `<a class="btn sm" href="/models?range=${ctx.range}" data-link>← All models</a>
       <a class="btn sm" href="/spend?range=${ctx.range}&by=model" data-link>Open in spend</a>`,
   }) + `
@@ -88,7 +93,7 @@ async function renderUsage(host, ctx, providers) {
     const rows = (provider.models || []).map((model) => {
       const metrics = model.observed || observed[model.model] || {};
       return [
-        `<a class="link" href="${modelPath(model.model, { range: ctx.range })}" data-link><span class="mono">${model.model}</span></a>`,
+        `<a class="link" href="${attr(modelPath(model.model, { range: ctx.range }))}" data-link><span class="mono">${esc(model.model)}</span></a>`,
         `<div class="row" style="justify-content:flex-end"><span class="num">${usd(model.cost)}</span>
           <div class="bar" style="width:54px"><i style="width:${Math.max(2, model.share || 0)}%"></i></div>
           <span class="num muted" style="width:44px">${pct(model.share || 0)}</span></div>`,
@@ -119,7 +124,7 @@ async function renderUsage(host, ctx, providers) {
     <div class="stat-grid">
       ${stat({ label: "Providers", value: integer((providers.providers || []).length), sub: `${integer((observedData.models || []).length)} models used` })}
       ${stat({ label: "Spend", value: usd(totalCost), sub: `last ${days} days` })}
-      ${stat({ label: "Top model", value: (observedData.models || [])[0]?.name || "—", sub: (observedData.models || [])[0] ? usd((observedData.models || [])[0].cost) : "" })}
+      ${stat({ label: "Top model", value: esc((observedData.models || [])[0]?.name || "—"), sub: (observedData.models || [])[0] ? usd((observedData.models || [])[0].cost) : "" })}
       ${stat({ label: "Router samples", value: integer(Object.values(observed).reduce((total, item) => total + Number(item.rt_requests || 0), 0)), sub: "latency observations" })}
     </div>
     <div class="grid g2" style="margin-top:16px">${sections.join("") || empty({ title: "No model usage", sub: "Route a request first." })}</div>`;
@@ -127,23 +132,23 @@ async function renderUsage(host, ctx, providers) {
 
 function catalogEditor(models, presets) {
   const rows = models.map((model, index) => `<tr data-row="${index}">
-    <td><input data-field="id" value="${String(model.id || "").replace(/"/g, "&quot;")}"></td>
-    <td><input data-field="provider" value="${String(model.provider || "").replace(/"/g, "&quot;")}"></td>
-    <td><input data-field="cost_in" type="number" step="0.001" value="${model.cost_in ?? 0}"></td>
-    <td><input data-field="cost_out" type="number" step="0.001" value="${model.cost_out ?? 0}"></td>
-    <td><input data-field="context" type="number" value="${model.context ?? ""}"></td>
+    <td><input data-field="id" value="${attr(model.id || "")}"></td>
+    <td><input data-field="provider" value="${attr(model.provider || "")}"></td>
+    <td><input data-field="cost_in" type="number" step="0.001" value="${attr(model.cost_in ?? 0)}"></td>
+    <td><input data-field="cost_out" type="number" step="0.001" value="${attr(model.cost_out ?? 0)}"></td>
+    <td><input data-field="context" type="number" value="${attr(model.context ?? "")}"></td>
     <td><input data-field="tools" type="checkbox" ${model.tools ? "checked" : ""}></td>
     <td><button class="btn sm danger" data-remove="${index}">Remove</button></td>
   </tr>`).join("");
   const presetCards = Object.entries(presets || {}).map(([name, preset]) => `
-    <div class="card pad" data-preset="${name}">
-      <div class="row" style="margin-bottom:10px"><h2 class="mono">${name}</h2></div>
+    <div class="card pad" data-preset="${attr(name)}">
+      <div class="row" style="margin-bottom:10px"><h2 class="mono">${esc(name)}</h2></div>
       <div class="field-row">
-        ${field("Max cost", `<input data-preset-field="max_cost" type="number" step="0.01" value="${preset.max_cost ?? ""}">`)}
-        ${field("Min context", `<input data-preset-field="min_context" type="number" value="${preset.min_context ?? ""}">`)}
+        ${field("Max cost", `<input data-preset-field="max_cost" type="number" step="0.01" value="${attr(preset.max_cost ?? "")}">`)}
+        ${field("Min context", `<input data-preset-field="min_context" type="number" value="${attr(preset.min_context ?? "")}">`)}
         ${field("Require tools", `<input data-preset-field="require_tools" type="checkbox" ${preset.require_tools ? "checked" : ""}>`)}
       </div>
-      ${field("Weights (JSON)", `<textarea data-preset-field="weights" style="min-height:60px">${JSON.stringify(preset.weights || {}, null, 0)}</textarea>`)}
+      ${field("Weights (JSON)", `<textarea data-preset-field="weights" style="min-height:60px">${esc(JSON.stringify(preset.weights || {}, null, 0))}</textarea>`)}
     </div>`).join("");
   return { rows, presetCards };
 }
@@ -237,6 +242,548 @@ async function renderCatalog(host, ctx) {
   });
 }
 
+function routerMeta(item) {
+  return (item && item.router) || {};
+}
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value ?? null));
+}
+
+function providerLabel(item) {
+  const meta = routerMeta(item);
+  return meta.provider ? `${meta.provider}${meta.upstream ? ` / ${meta.upstream}` : ""}` : "—";
+}
+
+function keyTone(provider) {
+  if (provider.key_locked) return "bad";
+  if (provider.has_key) return "good";
+  return "warn";
+}
+
+function keyLabel(provider) {
+  if (provider.key_locked) return "key locked";
+  if (provider.key_source === "env") return "env key";
+  if (provider.key_source === "secret") return "encrypted key";
+  if (provider.key_source === "inline") return "inline key";
+  return "no key";
+}
+
+function fieldNode(label, control, hint = "") {
+  return el("div", { class: "field" },
+    el("label", { text: label }), control,
+    hint ? el("span", { class: "hint", text: hint }) : null);
+}
+
+async function renderRouterModels(host, ctx) {
+  const [router, inventory] = await Promise.all([
+    api.get("/settings/router"),
+    api.get("/settings/router/models"),
+  ]);
+  const all = inventory.models || [];
+  const providers = (router.providers || []).map((item) => item.id);
+  const writable = Boolean(router.writable);
+  ctx.routerOverrides = router.model_overrides || {};
+  const presetCounts = all.filter((item) => routerMeta(item).kind === "canonical").length;
+  const aliasCounts = all.filter((item) => routerMeta(item).kind === "alias").length;
+  host.innerHTML = `
+    <div class="stat-grid">
+      ${stat({ label: "Exposed models", value: integer(all.length), sub: `${presetCounts} canonical · ${aliasCounts} aliases` })}
+      ${stat({ label: "Providers", value: integer(providers.length), sub: `${integer((router.providers || []).filter((item) => item.has_key).length)} with a key` })}
+      ${stat({ label: "Discovered", value: integer(router.models ? router.models.discovered : 0), sub: router.discovery?.fetched_at ? `refreshed ${ago(router.discovery.fetched_at)}` : "not refreshed yet" })}
+      ${stat({ label: "Encryption", value: router.encryption?.configured ? "ready" : "locked", sub: router.encryption?.configured ? "write-only provider keys" : "mount the master key to save keys" })}
+    </div>
+    ${card({
+      title: "Model inventory",
+      meta: `${all.length} entries`,
+      actions: `<button class="btn sm" id="refresh-discovery" ${writable ? "" : "disabled"}>Refresh discovery</button>`,
+      body: `<div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:10px">
+          <input id="model-search" placeholder="Search model, provider or upstream" style="min-width:240px;flex:1">
+          <select id="model-kind"><option value="">All kinds</option><option value="canonical">Canonical</option><option value="alias">Provider alias</option><option value="preset">Preset</option></select>
+          <select id="model-provider"><option value="">All providers</option>${providers.map((id) => `<option value="${attr(id)}">${esc(id)}</option>`).join("")}</select>
+        </div><div id="model-rows"></div>`,
+      flush: true,
+      note: "Canonical IDs route to the cheapest healthy provider. Aliases pin one provider and never silently fall back.",
+    })}`;
+
+  const body = host.querySelector("#model-rows");
+  const draw = () => {
+    const needle = host.querySelector("#model-search").value.trim().toLowerCase();
+    const kind = host.querySelector("#model-kind").value;
+    const provider = host.querySelector("#model-provider").value;
+    const rows = all.filter((item) => {
+      const meta = routerMeta(item);
+      if (kind && meta.kind !== kind) return false;
+      if (provider && meta.provider !== provider) return false;
+      const hay = `${item.id} ${meta.canonical || ""} ${meta.provider || ""} ${meta.upstream || ""}`.toLowerCase();
+      return !needle || hay.includes(needle);
+    }).map((item) => {
+      const meta = routerMeta(item);
+      const blocked = item.blocked;
+      const tone = blocked ? "bad" : (meta.available ? "good" : "warn");
+      const actions = meta.kind === "alias"
+        ? `<button class="btn sm" data-edit="${attr(item.id)}" ${writable ? "" : "disabled"}>Edit</button>
+           <button class="btn sm ${blocked ? "" : "danger"}" data-block="${attr(item.id)}" ${writable ? "" : "disabled"}>${blocked ? "Unblock" : "Block"}</button>`
+        : `<span class="muted">${meta.kind === "canonical" ? "group" : "preset"}</span>`;
+      return [
+        `<span class="mono">${esc(item.id)}</span>
+         <div class="row" style="gap:6px;margin-top:4px">
+           ${pill(meta.kind || "model", meta.kind === "canonical" ? "good" : "")}
+           <span class="muted">${esc(item.override && Object.keys(item.override).length ? "override" : "")}</span>
+         </div>`,
+        esc(providerLabel(item)),
+        meta.blended_cost != null ? `<span class="num">${usd(meta.blended_cost)}</span>` : "—",
+        meta.context ? `<span class="num">${compact(meta.context)}</span>` : "—",
+        `<span class="pill ${tone}">${blocked ? "blocked" : (meta.available ? "available" : "unavailable")}</span>`,
+        actions,
+      ];
+    });
+    body.innerHTML = table({
+      columns: [{ label: "Model" }, { label: "Provider" }, { label: "Blended $/1M", num: true },
+        { label: "Context", num: true }, { label: "Status" }, { label: "" }],
+      rows,
+      compact: true,
+      empty: empty({ title: "No models match", sub: "Adjust the filters or run discovery." }),
+    }).html;
+    bindTable(host, { html: body.innerHTML });
+  };
+
+  host.querySelector("#model-search").addEventListener("input", draw);
+  host.querySelector("#model-kind").addEventListener("change", draw);
+  host.querySelector("#model-provider").addEventListener("change", draw);
+  host.querySelector("#refresh-discovery").addEventListener("click", async () => {
+    try {
+      const result = await api.post("/settings/router/discover", {});
+      toast(`Discovery refreshed: ${integer(result.models || 0)} models`, "good");
+      ctx.reload();
+    } catch (error) {
+      toast(error.message, "err");
+    }
+  });
+  body.addEventListener("click", async (event) => {
+    const block = event.target.closest("[data-block]");
+    if (block) {
+      const id = block.dataset.block;
+      const next = block.textContent === "Unblock"
+        ? (router.blocklist || []).filter((item) => item !== id)
+        : [...(router.blocklist || []), id];
+      try {
+        await api.put("/settings/router/settings", { blocklist: next });
+        toast(block.textContent === "Unblock" ? "Unblocked" : "Blocked", "good");
+        ctx.reload();
+      } catch (error) {
+        toast(error.message, "err");
+      }
+      return;
+    }
+    const edit = event.target.closest("[data-edit]");
+    if (!edit) return;
+    const item = all.find((row) => row.id === edit.dataset.edit);
+    if (!item) return;
+    editOverride(item, ctx);
+  });
+  draw();
+}
+
+function editOverride(item, ctx) {
+  const meta = routerMeta(item);
+  const override = item.override || {};
+  const value = (key, fallback = "") => attr(override[key] ?? fallback);
+  openInspector({
+    title: item.id,
+    subtitle: esc(`${meta.provider || "provider"} / ${meta.upstream || "upstream"}`),
+    body: `<div class="field-row">
+        ${field("Input $/1M", `<input id="ov-cost-in" type="number" step="0.001" value="${value("cost_in", meta.cost_in ?? "")}">`)}
+        ${field("Output $/1M", `<input id="ov-cost-out" type="number" step="0.001" value="${value("cost_out", meta.cost_out ?? "")}">`)}
+      </div>
+      <div class="field-row">
+        ${field("Context", `<input id="ov-context" type="number" value="${value("context", meta.context ?? "")}">`)}
+        ${field("Output tokens", `<input id="ov-output" type="number" value="${value("output", meta.output ?? "")}">`)}
+      </div>
+      <div class="field-row">
+        ${field("Canonical group", `<input id="ov-canonical" value="${value("canonical", meta.canonical || "")}" placeholder="optional">`)}
+        ${field("Rank override", `<input id="ov-rank" type="number" step="0.1" value="${value("rank_override")}" placeholder="score">`)}
+      </div>
+      <div class="field-row">
+        ${field("Cost override $/1M", `<input id="ov-cost" type="number" step="0.001" value="${value("cost_override")}" placeholder="blended">`)}
+        ${field("Enabled", `<input id="ov-enabled" type="checkbox" ${override.enabled === false ? "" : "checked"}>`)}
+      </div>
+      ${kv([
+        ["Effective input", `$${Number(meta.cost_in ?? 0).toFixed(4)} / 1M`],
+        ["Effective output", `$${Number(meta.cost_out ?? 0).toFixed(4)} / 1M`],
+        ["Source", meta.source || "—"],
+      ])}
+      <p class="muted">Overrides are written to <span class="mono">model_overrides</span> in catalog.yaml. They do not change provider or upstream.</p>`,
+    actions: `<button class="btn" data-close-inspector>Cancel</button>
+      <button class="btn primary" id="save-model-override">Save override</button>`,
+    onMount(panel) {
+      panel.querySelector("#save-model-override").addEventListener("click", async () => {
+        const output = { ...(item.override || {}) };
+        const numeric = { cost_in: "ov-cost-in", cost_out: "ov-cost-out", context: "ov-context",
+          output: "ov-output", rank_override: "ov-rank", cost_override: "ov-cost" };
+        for (const [key, id] of Object.entries(numeric)) {
+          const input = panel.querySelector(`#${id}`);
+          if (!input.value.trim()) delete output[key];
+          else output[key] = Number(input.value);
+        }
+        const canonical = panel.querySelector("#ov-canonical").value.trim();
+        if (canonical) output.canonical = canonical; else delete output.canonical;
+        output.enabled = panel.querySelector("#ov-enabled").checked;
+        try {
+          const overrides = { ...(ctx.routerOverrides || {}) };
+          overrides[item.id] = output;
+          await api.put("/settings/router/settings", { model_overrides: overrides });
+          toast("Model override saved", "good");
+          ctx.reload();
+        } catch (error) {
+          toast(error.message, "err");
+        }
+      });
+    },
+  });
+}
+
+function providerForm(provider, prefill) {
+  const base = { ...(prefill || {}), ...(provider || {}) };
+  const id = provider ? provider.id : (base.id || "");
+  const input = (key, extra = {}) => el("input", {
+    value: base[key] ?? "", "data-provider-field": key, ...extra,
+  });
+  const checkbox = (key, label) => fieldNode(label, el("input", {
+    type: "checkbox", checked: Boolean(base[key]), "data-provider-check": key,
+  }));
+  const body = el("div", {},
+    fieldNode("Provider id", el("input", {
+      value: id, "data-provider-field": "id", disabled: Boolean(provider),
+      placeholder: "my-provider",
+    }), "lowercase letters, digits, dot, underscore or dash"),
+    fieldNode("Display name", input("name")),
+    fieldNode("Base URL", input("base_url"), "OpenAI-compatible /v1 endpoint"),
+    fieldNode("Models URL", input("models_url"), "optional; defaults to base URL + /models"),
+    fieldNode("API key env", input("api_key_env"), "optional; you can store the key encrypted below"),
+    fieldNode("models.dev provider", input("mdev_provider"), "used for model prices/canonical names"),
+    fieldNode("Priority", input("priority", { type: "number" }), "higher wins cost ties"),
+    checkbox("enabled", "Enabled"),
+    checkbox("allow_private", "Allow private network (SSRF risk)"),
+  );
+  return {
+    body,
+    payload: () => {
+      const out = { id: body.querySelector('[data-provider-field="id"]').value.trim() };
+      body.querySelectorAll("[data-provider-field]").forEach((node) => {
+        if (node.dataset.providerField === "id") return;
+        const key = node.dataset.providerField;
+        if (node.value.trim()) out[key] = node.type === "number" ? Number(node.value) : node.value.trim();
+        else if (["models_url", "api_key_env", "mdev_provider"].includes(key)) out[key] = "";
+      });
+      body.querySelectorAll("[data-provider-check]").forEach((node) => {
+        out[node.dataset.providerCheck] = node.checked;
+      });
+      return out;
+    },
+  };
+}
+
+function pickModelsDev(onPick) {
+  const search = el("input", { placeholder: "Search models.dev providers" });
+  const results = el("div", { class: "stack", style: "margin-top:10px" });
+  const dialog = modal({
+    title: "Add from models.dev",
+    subtitle: "OpenAI-compatible providers only. Native SDKs are not supported by this gateway.",
+    body: el("div", {}, fieldNode("Provider", search), results),
+    actions: [{ label: "Close" }],
+  });
+  const draw = async () => {
+    results.replaceChildren(el("div", { class: "muted", text: "Loading…" }));
+    try {
+      const data = await api.get(`/settings/router/catalog?q=${encodeURIComponent(search.value)}&compatible=true`);
+      results.replaceChildren();
+      if (!(data.providers || []).length) {
+        results.append(el("div", { class: "muted", text: "No compatible provider found." }));
+        return;
+      }
+      for (const item of data.providers.slice(0, 40)) {
+        results.append(el("button", {
+          class: "btn sm", style: "justify-content:space-between;width:100%",
+          onclick: async () => {
+            try {
+              const prefill = await api.get(`/settings/router/catalog/${encodeURIComponent(item.id)}`);
+              dialog.close();
+              onPick(prefill);
+            } catch (error) {
+              toast(error.message, "err");
+            }
+          },
+        }, `${item.name} · ${item.models} models`));
+      }
+    } catch (error) {
+      results.replaceChildren(el("div", { class: "muted", text: error.message }));
+    }
+  };
+  search.addEventListener("input", draw);
+  draw();
+}
+
+function openProviderForm(ctx, provider = null, prefill = null) {
+  const form = providerForm(provider, prefill);
+  modal({
+    title: provider ? `Edit ${provider.id}` : "Add provider",
+    subtitle: provider ? "Changing the base URL origin removes the stored key." : "Keys are write-only and encrypted with the master key.",
+    body: form.body,
+    actions: [
+      { label: "Cancel" },
+      {
+        label: provider ? "Save provider" : "Add provider",
+        class: "primary",
+        onClick: async () => {
+          const payload = form.payload();
+          try {
+            if (provider) await api.put(`/settings/router/providers/${encodeURIComponent(provider.id)}`, payload);
+            else await api.post("/settings/router/providers", payload);
+            toast(provider ? "Provider updated" : "Provider added", "good");
+            ctx.reload();
+          } catch (error) {
+            toast(error.message, "err");
+            return false;
+          }
+        },
+      },
+    ],
+  });
+}
+
+function openKeyForm(ctx, provider) {
+  const input = el("input", { type: "password", autocomplete: "new-password", placeholder: "Paste provider API key" });
+  const body = el("div", {},
+    el("p", { class: "muted", text: "The key is encrypted at rest and never returned by the API. Only its configured/locked status is visible." }),
+    fieldNode("API key", input, "Writing a new key replaces the old one."),
+    provider.key_locked ? el("p", { class: "warn", text: "The master key is missing; this provider key cannot be decrypted." }) : null,
+  );
+  modal({
+    title: `Key for ${provider.id}`,
+    subtitle: keyLabel(provider),
+    body,
+    actions: [
+      { label: "Cancel" },
+      {
+        label: "Save key",
+        class: "primary",
+        onClick: async () => {
+          if (!input.value.trim()) { toast("Enter a key first", "err"); return false; }
+          try {
+            await api.put(`/settings/router/providers/${encodeURIComponent(provider.id)}/key`, { key: input.value });
+            toast("Key encrypted and saved", "good");
+            ctx.reload();
+          } catch (error) {
+            toast(error.message, "err");
+            return false;
+          }
+        },
+      },
+    ],
+  });
+}
+
+async function renderProviders(host, ctx) {
+  const router = await api.get("/settings/router");
+  const providers = router.providers || [];
+  const status = (router.status || {}).providers || {};
+  const writable = Boolean(router.writable);
+  const rows = providers.map((provider) => {
+    const runtime = status[provider.id] || {};
+    return [
+      `<span class="mono">${esc(provider.id)}</span><div class="muted">${esc(provider.name || "")}</div>`,
+      `<span class="mono">${esc(provider.base_url || "—")}</span>
+       <div class="muted">${esc(provider.models_url || "models URL default")}</div>`,
+      `<span class="pill ${keyTone(provider)}">${esc(keyLabel(provider))}</span>
+       <div class="muted">${provider.api_key_env ? `env ${esc(provider.api_key_env)}` : "no env name"}</div>`,
+      `<span class="num">${integer(provider.models || 0)}</span>`,
+      `<span class="pill ${provider.enabled ? "good" : "warn"}">${provider.enabled ? "enabled" : "disabled"}</span>
+       ${runtime.enabled === false ? `<div class="muted">runtime off</div>` : ""}`,
+      `<div class="row" style="gap:4px;justify-content:flex-end">
+        <button class="btn sm" data-test="${attr(provider.id)}" ${writable ? "" : "disabled"}>Test</button>
+        <button class="btn sm" data-key="${attr(provider.id)}" ${writable ? "" : "disabled"}>Key</button>
+        <button class="btn sm" data-edit-provider="${attr(provider.id)}" ${writable ? "" : "disabled"}>Edit</button>
+        <button class="btn sm danger" data-delete-provider="${attr(provider.id)}" ${writable ? "" : "disabled"}>Delete</button>
+      </div>`,
+    ];
+  });
+  host.innerHTML = `
+    ${!router.encryption?.configured ? card({
+      title: "Master key not configured",
+      body: `<p class="muted">Provider keys cannot be written until the master key file is mounted. Generate it with <span class="mono">python -m worktracker.secrets_cli generate --path ./router_master_key</span>, store it outside <span class="mono">/data</span>, and mount it at <span class="mono">/run/secrets/router_master_key</span>.</p>`,
+      class: "pad",
+    }) : ""}
+    <div class="stat-grid">
+      ${stat({ label: "Providers", value: integer(providers.length), sub: `${providers.filter((item) => item.enabled).length} enabled` })}
+      ${stat({ label: "With keys", value: integer(providers.filter((item) => item.has_key).length), sub: `${providers.filter((item) => item.key_locked).length} locked` })}
+      ${stat({ label: "Discovery", value: router.discovery?.enabled ? "on" : "off", sub: router.discovery?.fetched_at ? ago(router.discovery.fetched_at) : "never refreshed" })}
+      ${stat({ label: "Encryption", value: router.encryption?.configured ? "ready" : "locked", sub: "AES-256-GCM" })}
+    </div>
+    ${card({
+      title: "Providers",
+      meta: `${providers.length} configured`,
+      actions: `<button class="btn sm" id="discover-now" ${router.writable ? "" : "disabled"}>Discover models</button>
+        <button class="btn sm primary" id="add-provider" ${router.writable ? "" : "disabled"}>Add provider</button>`,
+      body: table({
+        columns: [{ label: "Provider" }, { label: "Endpoint" }, { label: "Key" }, { label: "Models", num: true },
+          { label: "Status" }, { label: "" }],
+        rows, compact: true, empty: empty({ title: "No providers", sub: "Add an OpenAI-compatible provider." }),
+      }).html,
+      flush: true,
+      note: "Discovery uses the provider's /models endpoint. Private-network and metadata URLs are blocked unless explicitly allowed.",
+    })}`;
+  const byId = Object.fromEntries(providers.map((provider) => [provider.id, provider]));
+  host.querySelector("#add-provider")?.addEventListener("click", () => pickModelsDev((prefill) => openProviderForm(ctx, null, prefill)));
+  host.querySelector("#discover-now")?.addEventListener("click", async () => {
+    try {
+      const result = await api.post("/settings/router/discover", {});
+      toast(`Discovered ${integer(result.models || 0)} models`, "good");
+      ctx.reload();
+    } catch (error) {
+      toast(error.message, "err");
+    }
+  });
+  host.addEventListener("click", async (event) => {
+    const test = event.target.closest("[data-test]");
+    if (test) {
+      try {
+        const result = await api.post(`/settings/router/providers/${encodeURIComponent(test.dataset.test)}/test`, {});
+        toast(`${integer(result.models || 0)} models · ${integer(result.latency_ms || 0)} ms`, "good");
+      } catch (error) {
+        toast(error.message, "err");
+      }
+      return;
+    }
+    const key = event.target.closest("[data-key]");
+    if (key) { openKeyForm(ctx, byId[key.dataset.key]); return; }
+    const edit = event.target.closest("[data-edit-provider]");
+    if (edit) { openProviderForm(ctx, byId[edit.dataset.editProvider]); return; }
+    const del = event.target.closest("[data-delete-provider]");
+    if (del) {
+      const provider = byId[del.dataset.deleteProvider];
+      if (!(await confirmDialog({
+        title: `Delete ${provider.id}?`,
+        body: "This removes the provider and its encrypted key. Curated models that reference it block deletion.",
+        confirmLabel: "Delete provider", danger: true,
+      }))) return;
+      try {
+        await api.del(`/settings/router/providers/${encodeURIComponent(provider.id)}`);
+        toast("Provider deleted", "good");
+        ctx.reload();
+      } catch (error) {
+        toast(error.message, "err");
+      }
+    }
+  });
+}
+
+async function renderRouterPresets(host, ctx) {
+  const router = await api.get("/settings/router");
+  const presets = clone(router.presets || {});
+  const policy = clone(router.policy || {});
+  const writable = Boolean(router.writable);
+  const presetCards = () => Object.entries(presets).map(([name, preset]) => `
+    <div class="card pad" data-preset="${attr(name)}">
+      <div class="row" style="margin-bottom:10px"><h2 class="mono">${esc(name)}</h2>
+        <button class="btn sm danger" data-remove-preset="${attr(name)}" ${writable ? "" : "disabled"}>Remove</button></div>
+      <div class="field-row">
+        ${field("Max blended $/1M", `<input data-preset-field="max_cost" type="number" step="0.01" value="${attr(preset.max_cost ?? "")}">`)}
+        ${field("Min context", `<input data-preset-field="min_context" type="number" value="${attr(preset.min_context ?? "")}">`)}
+        ${field("Require tools", `<input data-preset-field="require_tools" type="checkbox" ${preset.require_tools ? "checked" : ""}>`)}
+      </div>
+      ${field("Weights (JSON)", `<textarea data-preset-field="weights" style="min-height:70px">${esc(JSON.stringify(preset.weights || {}, null, 0))}</textarea>`)}
+    </div>`).join("");
+  host.innerHTML = `
+    ${card({
+      title: "Presets",
+      meta: `${Object.keys(presets).length} routing profiles`,
+      actions: `<button class="btn sm" id="add-preset" ${writable ? "" : "disabled"}>Add preset</button>
+        <button class="btn sm primary" id="save-router-settings" ${writable ? "" : "disabled"}>Save &amp; reload</button>`,
+      body: `<div class="grid" style="gap:12px" id="preset-cards">${presetCards()}</div>`,
+      note: "Presets keep working by name. Canonical model IDs route across providers; presets remain the safe fallback.",
+    })}
+    <div class="grid g2" style="margin-top:16px">
+      ${card({
+        title: "Policy",
+        body: `<div class="field-row">
+            ${field("Max failovers", `<input data-policy-field="max_failovers" type="number" value="${attr(policy.max_failovers ?? 3)}">`)}
+            ${field("Canonical fallback", `<input data-policy-field="canonical_fallback_preset" value="${attr(policy.canonical_fallback_preset ?? "medium")}">`)}
+          </div>
+          <div class="field-row">
+            ${field("Context headroom", `<input data-policy-field="context_headroom" type="number" step="0.01" value="${attr(policy.context_headroom ?? 1.1)}">`)}
+            ${field("Output reserve", `<input data-policy-field="output_reserve_tokens" type="number" value="${attr(policy.output_reserve_tokens ?? 4096)}">`)}
+          </div>
+          <div class="field-row">
+            ${field("Discovery", `<input data-policy-discovery type="checkbox" ${(policy.discovery || {}).enabled !== false ? "checked" : ""}>`)}
+            ${field("Discovery cache", `<input data-policy-field="balance_cache_seconds" type="number" value="${attr(policy.balance_cache_seconds ?? 3600)}">`)}
+          </div>`,
+      })}
+      ${card({
+        title: "Blocklist",
+        body: field("Blocked model IDs (one per line)", `<textarea id="blocklist-text" style="min-height:160px">${esc((router.blocklist || []).join("\n"))}</textarea>`),
+        note: "Blocks exact provider/model aliases. Canonical groups automatically skip blocked variants.",
+      })}
+    </div>`;
+
+  const installPresetRemoval = () => host.querySelectorAll("[data-remove-preset]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const name = button.dataset.removePreset;
+      delete presets[name];
+      host.querySelectorAll("[data-preset]").forEach((node) => {
+        if (node.dataset.preset === name) node.remove();
+      });
+    });
+  });
+  installPresetRemoval();
+  host.querySelector("#add-preset")?.addEventListener("click", () => {
+    modal({
+      title: "Add preset",
+      body: fieldNode("Name", el("input", { id: "new-preset-name", placeholder: "fast" })),
+      actions: [{ label: "Cancel" }, {
+        label: "Add", class: "primary", onClick: (dialog) => {
+          const name = dialog.querySelector("#new-preset-name").value.trim();
+          if (!/^[a-z0-9_-]+$/.test(name)) { toast("Use lowercase letters, digits, _ or -", "err"); return false; }
+          if (presets[name]) { toast("Preset already exists", "err"); return false; }
+          presets[name] = { max_cost: 1, min_context: 0, require_tools: false, weights: { aa_intelligence: 1 } };
+          host.querySelector("#preset-cards").innerHTML = presetCards();
+          installPresetRemoval();
+        },
+      }],
+    });
+  });
+  host.querySelector("#save-router-settings")?.addEventListener("click", async () => {
+    const output = {};
+    try {
+      host.querySelectorAll("[data-preset]").forEach((node) => {
+        const preset = { ...(presets[node.dataset.preset] || {}) };
+        node.querySelectorAll("[data-preset-field]").forEach((input) => {
+          if (input.dataset.presetField === "require_tools") preset.require_tools = input.checked;
+          else if (input.dataset.presetField === "weights") preset.weights = JSON.parse(input.value || "{}");
+          else if (input.value !== "") preset[input.dataset.presetField] = Number(input.value);
+        });
+        output[node.dataset.preset] = preset;
+      });
+    } catch {
+      toast("Preset weights must be valid JSON", "err");
+      return;
+    }
+    host.querySelectorAll("[data-policy-field]").forEach((input) => {
+      if (input.value !== "") policy[input.dataset.policyField] = Number(input.value);
+    });
+    policy.discovery = { ...(policy.discovery || {}), enabled: host.querySelector("[data-policy-discovery]").checked };
+    const blocklist = host.querySelector("#blocklist-text").value.split("\n").map((line) => line.trim()).filter(Boolean);
+    try {
+      await api.put("/settings/router/settings", { presets: output, policy, blocklist });
+      toast("Router settings saved and reloaded", "good");
+      ctx.reload();
+    } catch (error) {
+      toast(error.message, "err");
+    }
+  });
+}
+
+
 async function renderBenchmarks(host) {
   const [bench, refresh] = await Promise.all([
     api.get("/benchmarks").catch(() => ({ models: {}, sources: {} })),
@@ -245,11 +792,11 @@ async function renderBenchmarks(host) {
   const models = Object.entries(bench.models || {});
   const components = [...new Set(models.flatMap(([_model, scores]) => Object.keys(scores || {})))].slice(0, 8);
   const rows = models.slice(0, 80).map(([model, scores]) => [
-    `<span class="mono">${model}</span>`,
+    `<span class="mono">${esc(model)}</span>`,
     ...components.map((component) => `<span class="num">${scores[component] != null ? Number(scores[component]).toFixed(1) : "—"}</span>`),
   ]);
   const sources = Object.entries(bench.sources || {}).map(([name, source]) => [
-    name, source.status || "—", source.url || "—", dateTime(source.fetched_at),
+    esc(name), esc(source.status || "—"), esc(source.url || "—"), dateTime(source.fetched_at),
   ]);
   host.innerHTML = `
     <div class="grid g-side">
@@ -264,7 +811,7 @@ async function renderBenchmarks(host) {
     </div>
     <div style="margin-top:16px">${card({ title: "Refresh history", body: table({
       columns: [{ label: "Source" }, { label: "Status" }, { label: "Started" }, { label: "Finished" }],
-      rows: (refresh.runs || []).map((run) => [run.source, run.status, dateTime(run.started_at), dateTime(run.finished_at)]),
+      rows: (refresh.runs || []).map((run) => [esc(run.source), esc(run.status), dateTime(run.started_at), dateTime(run.finished_at)]),
       compact: true, empty: empty({ title: "No refreshes yet" }),
     }).html, flush: true })}</div>`;
 }
@@ -288,6 +835,12 @@ export async function render(host, ctx) {
   if (tab === "usage") {
     const providers = await api.get(`/providers?days=${days}`);
     await renderUsage(body, ctx, providers);
+  } else if (tab === "models") {
+    await renderRouterModels(body, ctx);
+  } else if (tab === "providers") {
+    await renderProviders(body, ctx);
+  } else if (tab === "presets") {
+    await renderRouterPresets(body, ctx);
   } else if (tab === "catalog") {
     await renderCatalog(body, ctx);
   } else {

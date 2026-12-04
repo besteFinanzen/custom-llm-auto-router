@@ -103,8 +103,12 @@ def oc_indexes(oc: dict) -> tuple[dict[str, list[str]], dict[str, float], dict[s
     return idx, ret, pop
 
 
-def mdev_record(mdev, provider: str, model) -> dict | None:
+def mdev_record(mdev, provider: str, model, catalog: Catalog | None = None) -> dict | None:
     prov_key = MODELS_DEV_PROVIDERS.get(provider)
+    if catalog is not None:
+        configured = catalog.providers.get(provider)
+        if configured is not None:
+            prov_key = getattr(configured, "mdev_provider", None) or provider
     if not (isinstance(mdev, dict) and prov_key):
         return None
     prov_models = ((mdev.get(prov_key) or {}).get("models")) or {}
@@ -188,7 +192,7 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
         else:
             audit_oc = {"how": "skipped"}
 
-        rec = mdev_record(mdev, m.provider, m)
+        rec = mdev_record(mdev, m.provider, m, catalog)
         if rec:
             cost = rec.get("cost") or {}
             limit = rec.get("limit") or {}
@@ -204,6 +208,13 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
                 data["output"] = int(limit["output"])
             if rec.get("tool_call") is not None:
                 data["tools"] = bool(rec["tool_call"])
+            canonical = str(rec.get("canonical_model_id") or "").strip()
+            if canonical:
+                data["canonical"] = canonical
+            if rec.get("family"):
+                data["family"] = str(rec["family"])
+            if rec.get("name"):
+                data["name"] = str(rec["name"])
 
         # A ':free' variant is free by definition. Guard against stale/paid
         # models.dev data (or an old snapshot) re-introducing a price.
@@ -261,6 +272,10 @@ def main() -> int:
             print("  - Artificial Analysis skipped (no AA_API_KEY or fetch failed)")
         oc = fetch_json(client, OC_URL)
         mdev = fetch_json(client, MODELS_DEV_URL)
+        if isinstance(mdev, dict) and mdev:
+            from worktracker.modelsdev import write_snapshot
+
+            write_snapshot(sdir / "models_dev.json", mdev)
 
         if not args.no_discovery and (catalog.policy.get("discovery") or {}).get("enabled", True):
             sync = sync_discovered(catalog, sdir, client)

@@ -4,7 +4,7 @@ import {
 } from "../ui.js";
 import {
   usd, usdCompact, compact, integer, dur, pct, weekLabel, monthLabel, dateTime,
-  dateShort, rangeDays,
+  dateShort, rangeDays, esc,
 } from "../lib.js";
 
 function bucketTable(rows, formatter) {
@@ -50,15 +50,15 @@ export async function render(host, ctx) {
       <div>${bucketTable(feature.weekly, weekLabel).html}</div>
       <div>${bucketTable(feature.monthly, monthLabel).html}</div>
     </div>`,
-    note: `${(feature.branches || []).map((branch) => `<span class="mono">${branch.name}</span>`).join(" · ") || "No branches linked"}`,
+    note: `${(feature.branches || []).map((branch) => `<span class="mono">${esc(branch.name)}</span>`).join(" · ") || "No branches linked"}`,
   })).join("");
 
   const commits = table({
     columns: [{ label: "Commit" }, { label: "Branch" }, { label: "AI cost", num: true }, { label: "Committed" }],
     rows: (data.project.commits || []).slice(0, 40).map((commit) => [
-      `<div class="stack" style="gap:1px"><span class="primary">${(commit.message || "").split("\n")[0] || "(no message)"}</span>
-        <span class="sub mono">${(commit.sha || "").slice(0, 10)}</span></div>`,
-      `<span class="mono">${commit.branch || "—"}</span>`,
+      `<div class="stack" style="gap:1px"><span class="primary">${esc((commit.message || "").split("\n")[0] || "(no message)")}</span>
+        <span class="sub mono">${esc((commit.sha || "").slice(0, 10))}</span></div>`,
+      `<span class="mono">${esc(commit.branch || "—")}</span>`,
       `<span class="num">${usd((commit.ai || {}).cost || 0)}</span>`,
       `<span class="muted">${dateTime(commit.committed_at)}</span>`,
     ]),
@@ -70,8 +70,8 @@ export async function render(host, ctx) {
     <div class="share-head">
       <div class="stack" style="gap:4px;min-width:0">
         <span class="eyebrow">NikTrack · read-only</span>
-        <h1>${project.display_name || project.key}</h1>
-        <div class="muted mono">${project.key}</div>
+        <h1>${esc(project.display_name || project.key)}</h1>
+        <div class="muted mono">${esc(project.key)}</div>
       </div>
       <div class="right row">
         <span class="share-badge">${pill("Read only", "accent")} weekly &amp; monthly</span>
@@ -102,7 +102,7 @@ export async function render(host, ctx) {
     <div style="margin-top:16px">${card({ title: "Commits", meta: "last 40 in the last year", body: commits.html, flush: true })}</div>
 
     <div class="row muted" style="margin-top:20px;justify-content:space-between;font-size:11.5px">
-      <span>Shared from NikTrack${data.link.label ? ` · ${data.link.label}` : ""}</span>
+      <span>Shared from NikTrack${data.link.label ? ` · ${esc(data.link.label)}` : ""}</span>
       <span>${data.link.expires_at ? `Link expires ${dateShort(data.link.expires_at)}` : "No expiry"}</span>
     </div>
   </div>`;

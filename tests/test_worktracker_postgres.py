@@ -6,6 +6,7 @@ the tracker tables first, so point it at a scratch database only.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 import httpx
@@ -460,3 +461,56 @@ def test_api_keys_store_expiry_and_touch(store):
         "UPDATE tracker_api_keys SET expires_at = now() - interval '1 day' WHERE id = %s",
         (key_id,))
     assert store.resolve_api_key(key) is None
+
+
+def test_project_registry_redacts_paths_and_remote_aliases(postgres_url):
+    settings = dataclasses.replace(_settings(postgres_url), redact_paths=True)
+    db = TrackerStore(postgres_url, settings)
+    db.clear()
+    try:
+        db.resolve_project(
+            "path:/repo/demo", root="/repo/demo",
+            remote="https://user:pass@github.com/acme/demo.git?token=leak")
+        registry = db.project_registry()
+        assert len(registry) == 1
+        project = registry[0]
+        assert project["root_path"] == "[redacted]"
+        # The registry projection never includes the remote at all.
+        assert "repo_remote" not in project
+        # Path- and remote-kind aliases are redacted; the opaque project key stays.
+        assert project["aliases"].count("[redacted]") == 2
+        assert "user:pass" not in repr(project)
+
+        detail = db.project_detail("path:/repo/demo")
+        assert detail is not None
+        assert detail["project"]["root_path"] == "[redacted]"
+        assert detail["project"]["repo_remote"] == "[redacted]"
+
+        aliases = db.project_aliases("path:/repo/demo")
+        hidden = {row["value"] for row in aliases if row["kind"] in {"root", "remote"}}
+        assert hidden == {"[redacted]"}
+    finally:
+        db.clear()
+        db.close()
+
+
+def test_usage_events_normalise_remotes_before_storage(postgres_url):
+    db = TrackerStore(postgres_url, _settings(postgres_url))
+    db.clear()
+    try:
+        db.record_usage_event(_usage(
+            "abababab-abab-abab-abab-abababababab",
+            project_id="https://user:pass@github.com/acme/demo.git",
+            project_root="/repo/demo",
+            repo_remote="git@github.com:acme/demo.git?token=leak#frag"))
+        row = db._fetchone("SELECT project_id, repo_remote FROM usage_events LIMIT 1")
+        assert row is not None
+        assert row["repo_remote"] == "github.com/acme/demo"
+        assert row["project_id"] == "github.com/acme/demo"
+        project = db.lookup_project("github.com/acme/demo")
+        assert project is not None
+        assert project["repo_remote"] == "github.com/acme/demo"
+        assert "user:pass" not in repr(row) and "token=leak" not in repr(row)
+    finally:
+        db.clear()
+        db.close()

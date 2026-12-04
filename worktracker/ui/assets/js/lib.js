@@ -55,6 +55,59 @@ export function attr(value) {
   }[ch]));
 }
 
+// A fragment that is already HTML. Only `html` templates and the explicit
+// `raw()` wrapper produce one; everything else is escaped when interpolated.
+export class SafeHtml {
+  constructor(value) {
+    this.value = String(value ?? "");
+    Object.freeze(this);
+  }
+
+  toString() {
+    return this.value;
+  }
+
+  valueOf() {
+    return this.value;
+  }
+
+  get [Symbol.toStringTag]() {
+    return "SafeHtml";
+  }
+}
+
+export function isSafeHtml(value) {
+  return value instanceof SafeHtml;
+}
+
+// Mark developer-authored (or already escaped) markup as trusted. Never wrap
+// request data, git metadata or anything else an attacker can influence.
+export function raw(value) {
+  return value instanceof SafeHtml ? value : new SafeHtml(value);
+}
+
+function interpolate(value) {
+  if (value === null || value === undefined || value === false) return "";
+  if (value instanceof SafeHtml) return value.value;
+  if (Array.isArray(value)) return value.map(interpolate).join("");
+  return esc(value);
+}
+
+// Tagged template for HTML. Static template text is trusted; every dynamic
+// value is escaped unless it is explicitly wrapped with `raw()` (or is itself
+// the result of `html`). This makes the safe path the default.
+export function html(strings, ...values) {
+  if (!Array.isArray(strings) || !Array.isArray(strings.raw)) {
+    return new SafeHtml(esc(strings));
+  }
+  let output = "";
+  for (let index = 0; index < strings.length; index += 1) {
+    output += strings[index];
+    if (index < values.length) output += interpolate(values[index]);
+  }
+  return new SafeHtml(output);
+}
+
 const USD = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 2 });
 const USD4 = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
 

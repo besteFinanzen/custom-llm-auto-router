@@ -57,11 +57,11 @@ and `/worktracker` smoke tests and >=85% coverage over `worktracker/` +
   OpenCode plugin.
 - **No prompt/response storage**; only operational metadata is recorded.
 - Docs to keep current: `README.md`, `docs/worktracker.md`, `deploy/DOKPLOY.md`,
-  `integrations/git/README.md`, `.env.example`.
+  `integrations/git/README.md`, `.env.example`, `SECURITY.md`, `docs/ai/README.md`.
 
 ## Project agents
 
 This repo ships a project agent team under `.opencode/agents/` (default agent:
-`orchestrator`) and two skills under `.opencode/skills/` (`worktracker-verify`,
-`worktracker-attribution`). See `docs/ai/README.md` for the roster and the map
-of where each kind of change belongs.
+`orchestrator`) and three skills under `.opencode/skills/` (`worktracker-verify`,
+`worktracker-attribution`, `worktracker-setup`). See `docs/ai/README.md` for the
+roster and the map of where each kind of change belongs.

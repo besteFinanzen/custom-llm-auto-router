@@ -1,7 +1,12 @@
 #!/bin/sh
 # Optional Worktracker git hook installer.
 #
-#   curl -fsSL https://raw.githubusercontent.com/besteFinanzen/custom-llm-auto-router/feat/worktracker/integrations/git/install-hook.sh | sh
+# Run from a pinned llm-auto-router checkout:
+#
+#   sh integrations/git/install-hook.sh
+#
+# The Worktracker setup helper invokes this local copy. Do not pipe an
+# unpinned copy into a shell; it needs the sibling worktracker_hook.py.
 #
 # Opens a guided setup on /dev/tty: it pre-fills saved values, validates the
 # tracker URL and hook token, lets you name the device, and asks for
@@ -18,7 +23,6 @@
 #   WORKTRACKER_URL=https://ai.example.com WORKTRACKER_TOKEN=wt_hook_... sh install-hook.sh
 set -eu
 
-REPO_RAW="${WORKTRACKER_RAW:-https://raw.githubusercontent.com/besteFinanzen/custom-llm-auto-router/feat/worktracker/integrations/git}"
 PYTHON="$(command -v python3 || true)"
 if [ -z "$PYTHON" ]; then
   echo "python3 is required for the worktracker hook" >&2
@@ -33,15 +37,12 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-if [ -f "$(dirname "$0")/worktracker_hook.py" ]; then
-  # running from a checkout
-  cp "$(dirname "$0")/worktracker_hook.py" "$TMP/worktracker_hook.py"
-else
-  if ! curl -fsSL "$REPO_RAW/worktracker_hook.py" -o "$TMP/worktracker_hook.py"; then
-    echo "could not download worktracker_hook.py; run the script from a checkout or retry" >&2
-    exit 1
-  fi
+if [ ! -f "$(dirname "$0")/worktracker_hook.py" ]; then
+  echo "worktracker_hook.py is missing next to install-hook.sh" >&2
+  echo "run this from a pinned llm-auto-router checkout; do not pipe unpinned code into sh" >&2
+  exit 1
 fi
+cp "$(dirname "$0")/worktracker_hook.py" "$TMP/worktracker_hook.py"
 
 # Accept `install-hook.sh install` as well as a bare `install-hook.sh`.
 if [ "${1:-}" = "install" ]; then
@@ -60,7 +61,7 @@ for arg in "$@"; do
 done
 
 # A fully configured install needs no terminal at all (CI, containers, ssh).
-# Otherwise hand the wizard the controlling terminal: `curl | sh` leaves
+# Otherwise hand the wizard the controlling terminal: a piped install leaves
 # stdin as a pipe, so /dev/tty is the only interactive stream.
 if [ "$force_interactive" -eq 0 ] && [ -n "${WORKTRACKER_URL:-}" ] \
     && [ -n "${WORKTRACKER_TOKEN:-}" ]; then

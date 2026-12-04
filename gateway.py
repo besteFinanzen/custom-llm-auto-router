@@ -32,10 +32,12 @@ from typing import Any
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import balance as balance_mod
-from catalog import ROOT, Catalog, Model, load_dotenv
+from catalog import ROOT, Catalog, Model, apply_provider_secrets, load_dotenv
 from discovery import load_discovered
+from model_index import ModelIndex
 from selector import (
     Ranks,
     cache_input_cost,
@@ -58,6 +60,8 @@ from worktracker.budgets import BudgetGate, RemoteBudgetClient
 from worktracker.budgets import payload as budget_payload
 from worktracker.config import Settings as WorktrackerSettings
 from worktracker.refresh_scheduler import start_alerts, start_scheduler
+from worktracker.secrets import SecretStore
+from worktracker.security_headers import install_security_headers
 from worktracker.store import TrackerStore
 
 FAILOVER_STATUSES = {401, 403, 408, 409, 429, 500, 502, 503, 504}
@@ -110,7 +114,7 @@ _V1_ALLOWED: dict[str, set[str]] = {
 _V1_REQUIRED: dict[str, set[str]] = {
     "chat": {"router"},
     "models": {"router", "read"},
-    "status": {"router", "read"},
+    "status": {"read"},
     "spend": {"read"},
     "history": {"read"},
     "work": {"hook"},
@@ -196,9 +200,16 @@ def v1_auth(required: str = "router"):
                 except Exception:
                     pass
 
-        # 3. No auth configured anywhere -> open for backward compatibility
+        # 3. No auth configured anywhere. Local development can opt into open
+        # mode; remote/unconfigured deployments fail closed.
         if not _any_v1_auth_configured(settings, store):
-            return
+            if getattr(settings, "router_allow_open", False):
+                return
+            raise HTTPException(
+                status_code=401,
+                detail="router auth is not configured; set ROUTER_API_KEY or ROUTER_ALLOW_OPEN=1 for local development",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
 
         # 4. Missing or invalid token
         if token_scope is None:
@@ -237,6 +248,9 @@ class Runtime:
         self.mode = mode
         self.wt_settings = WorktrackerSettings.from_env()
         self.catalog = Catalog.load(config_dir / "catalog.yaml")
+        self.provider_secrets = SecretStore(state_dir / "provider-secrets.json")
+        self.provider_secret_status = apply_provider_secrets(
+            self.catalog, self.provider_secrets)
         self.state = State(state_dir)
         self.started_at = time.time()
         self.ranks = Ranks(state_dir)
@@ -245,6 +259,8 @@ class Runtime:
         self.titles = TitleCache(state_dir / "titles.json")
         self.discovered: dict[str, Model] = {}
         self.models: dict[str, Model] = {}
+        self.model_index = ModelIndex(self.models, self.catalog.presets, self.ranks)
+        self.rate_events: dict[str, tuple[int, float]] = {}
         self.tracker_error: str | None = None
         self.worktracker_error: str | None = None
         self.worktracker: TrackerStore | None = None
@@ -298,6 +314,12 @@ class Runtime:
         else:
             self.discovered = {}
         self.models = {**self.discovered, **self.catalog.models}  # curated wins
+        self.catalog.apply_overrides(self.models)
+        self.model_index = ModelIndex(
+            self.models, self.catalog.presets, self.ranks,
+            providers=self.catalog.providers,
+            policy=self.catalog.policy,
+            blocklist=self.catalog.blocklist)
 
     def _timeout(self) -> httpx.Timeout:
         return httpx.Timeout(connect=10.0,
@@ -310,6 +332,8 @@ class Runtime:
 
     def reload(self) -> None:
         self.catalog = Catalog.load(self.config_dir / "catalog.yaml")
+        self.provider_secret_status = apply_provider_secrets(
+            self.catalog, self.provider_secrets)
         self.ranks.load()
         self.job_defaults = job_profiles.load_defaults(self.config_dir)
         self._metrics_at = 0.0
@@ -400,6 +424,10 @@ class Runtime:
                 "escalated": bool(rec.get("escalated")),
                 "preset_requested": rec.get("preset_requested"),
                 "cached_tokens": int((rec.get("usage") or {}).get("cached") or 0),
+                # Route provenance without schema changes: direct/preset/canonical/alias.
+                "requested_model": rec.get("requested_model"),
+                "route_kind": rec.get("route_kind"),
+                "canonical_model": rec.get("canonical_model"),
             },
         }
         if self.worktracker:
@@ -451,6 +479,48 @@ class Runtime:
 def err(status: int, msg: str, typ: str = "router_error") -> JSONResponse:
     return JSONResponse(status_code=status,
                         content={"error": {"message": msg, "type": typ, "code": str(status)}})
+
+
+async def _read_json_limited(request: Request, limit: int) -> tuple[Any, bool]:
+    """Read a JSON body with a hard byte ceiling before decoding it."""
+    raw = b""
+    async for chunk in request.stream():
+        raw += chunk
+        if len(raw) > limit:
+            return None, True
+    return json.loads(raw), False
+
+
+def _rate_key(request: Request) -> str:
+    token = _extract_bearer(request)
+    if token:
+        return "token:" + str(hash(token))
+    host = request.client.host if request.client else "unknown"
+    return "ip:" + host
+
+
+def _rate_limited(rt: Runtime, key: str) -> bool:
+    try:
+        limit = int(rt.catalog.policy.get("rate_limit_per_minute") or 120)
+    except (TypeError, ValueError):
+        limit = 120
+    if limit <= 0:
+        return False
+    now = time.monotonic()
+    if len(rt.rate_events) > 4096:
+        rt.rate_events = {
+            item: value for item, value in rt.rate_events.items()
+            if now - value[1] < 60
+        }
+        while len(rt.rate_events) > 4096:
+            rt.rate_events.pop(next(iter(rt.rate_events)), None)
+    count, started = rt.rate_events.get(key, (0, now))
+    if now - started >= 60:
+        count, started = 0, now
+    if count >= limit:
+        return True
+    rt.rate_events[key] = (count + 1, started)
+    return False
 
 
 def _json_all_time(rt: Runtime) -> dict:
@@ -564,7 +634,7 @@ def _request_cost_estimate(rt: Runtime, body: dict) -> float:
     tin = int(ctx.get("prompt_tokens") or 0)
     tout = int(ctx.get("output_reserve") or 0)
     worst = 0.0
-    for model in rt.catalog.models.values():
+    for model in rt.models.values():
         cin, cout, _, _ = effective(model, rt.ranks)
         worst = max(worst, tin / 1e6 * cin + tout / 1e6 * cout)
     return round(worst, 6)
@@ -575,6 +645,30 @@ def _any_preset(rt: Runtime) -> str:
         if name in rt.catalog.presets:
             return name
     return next(iter(rt.catalog.presets))
+
+
+def _merge_candidates(primary: list[Model], secondary: list[Model]) -> list[Model]:
+    """Concatenate candidates, keeping the first occurrence of each model id.
+
+    Canonical group members stay ahead of fallback-preset candidates so same-model
+    failover is always attempted before switching to a different model.
+    """
+    seen: set[str] = set()
+    merged: list[Model] = []
+    for model in [*primary, *secondary]:
+        if model.id in seen:
+            continue
+        seen.add(model.id)
+        merged.append(model)
+    return merged
+
+
+def _unknown_model_message(rt: Runtime, requested: str) -> str:
+    presets = ", ".join(rt.catalog.presets) or "(none)"
+    canonical = ", ".join(sorted(rt.model_index.canonical_groups)[:3]) or "(none)"
+    aliases = ", ".join(sorted(rt.model_index.aliases)[:3]) or "(none)"
+    return (f"unknown model '{requested}'. use a preset ({presets}), a canonical id "
+            f"({canonical}), an alias ({aliases}), or direct/<provider>/<upstream>")
 
 
 async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: dict) -> Response:
@@ -830,6 +924,11 @@ def create_app(config_dir: pathlib.Path | None = None,
         await rt.client.aclose()
 
     app = FastAPI(title="NikTrack", version="2.0.0", lifespan=lifespan)
+    install_security_headers(app)
+    allowed_hosts = [item.strip() for item in rt.wt_settings.allowed_hosts.split(",")
+                     if item.strip()]
+    if allowed_hosts:
+        app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
     app.state.wt_settings = rt.wt_settings
     app.state.wt_store = rt.worktracker
     app.state.wt_budget_gate = rt.budget if isinstance(rt.budget, BudgetGate) else None
@@ -844,10 +943,18 @@ def create_app(config_dir: pathlib.Path | None = None,
 
     @app.post("/v1/chat/completions", dependencies=[Depends(v1_auth("chat"))])
     async def chat(request: Request):
+        if _rate_limited(rt, _rate_key(request)):
+            return err(429, "too many requests; retry shortly", "rate_limited")
         try:
-            body = await request.json()
+            limit = int(rt.catalog.policy.get("max_request_bytes") or 10_485_760)
+        except (TypeError, ValueError):
+            limit = 10_485_760
+        try:
+            body, too_large = await _read_json_limited(request, max(1024, limit))
         except Exception:
             return err(400, "request body must be valid JSON", "bad_request")
+        if too_large:
+            return err(413, f"request body exceeds {limit} bytes", "request_too_large")
         if not isinstance(body, dict):
             return err(400, "request body must be a JSON object", "bad_request")
         requested = str(body.get("model") or "")
@@ -923,6 +1030,8 @@ def create_app(config_dir: pathlib.Path | None = None,
             job = profile
             rec["job"] = job_name
 
+        route_kind = "direct"
+        candidates: list[Model] = []
         if requested.startswith("direct/"):
             try:
                 _, pid, upstream = requested.split("/", 2)
@@ -935,70 +1044,101 @@ def create_app(config_dir: pathlib.Path | None = None,
                 return err(503, f"provider {pid} disabled (missing {prov.api_key_env})")
             candidates = [DirectModel({"id": requested, "provider": pid,
                                        "upstream": upstream, "seed_rank": 0})]
+            rec.update(route_kind="direct", requested_model=requested,
+                       canonical_model=None)
         else:
-            name = requested.split("/", 1)[1] if requested.startswith("router/") else requested
-            if name not in rt.catalog.presets:
-                return err(404, f"unknown model '{requested}'. use a preset "
-                                f"({', '.join(rt.catalog.presets)}) or direct/<provider>/<upstream>")
-            rec["preset_requested"] = name
-            if kind in rt.policy.get("aux_kinds", []):
-                # Title/compaction/generate are mechanical; they must not
-                # inherit an expensive job preset just because a session
-                # carries x-oc-job.
-                preset_eff = rt.policy.get("aux_preset", "low")
-            elif job:
-                preset_eff = job.get("base_preset") or "medium"
-            else:
-                preset_eff = name
-            if preset_eff not in rt.catalog.presets:
-                return err(400, f"unknown base preset '{preset_eff}' for job profile "
-                                f"'{job_name}'", "bad_job_preset")
-            rec["preset"] = preset_eff
-            for prov in rt.catalog.providers.values():
-                if prov.enabled and prov.balance.get("type") in ("openrouter", "deepseek"):
-                    await balance_mod.refresh_balance(prov, rt.state, rt.client, max_age)
-            metrics = await asyncio.to_thread(rt.model_metrics)
-            ranked = rank_for_request(rt.catalog, preset_eff, rt.ranks, rt.state,
-                                      rt.models, body, job=job, metrics=metrics)
-            candidates = ranked["candidates"]
-            rec["rejected"] = ranked["rejected"]
-            rec["context"] = ranked["context"]
-            if ranked.get("escalated"):
-                rec["preset"] = ranked["preset"]
-                rec["escalated"] = True
-                rec["requested_preset"] = preset_eff
-            if not candidates and job and job.get("on_no_match") in {"fallback", "cheapest"}:
-                relaxed = rank_for_request(rt.catalog, preset_eff, rt.ranks, rt.state,
-                                           rt.models, body, metrics=metrics)
-                candidates = relaxed["candidates"]
-                rec["rejected"] = relaxed["rejected"]
-                rec["context"] = relaxed["context"]
-                rec["job_fallback"] = job.get("on_no_match")
-                if candidates and job.get("on_no_match") == "cheapest":
-                    # Cheapest for *this request*, not the per-1M headline.
-                    ctx = relaxed["context"] or {}
-                    tin = int(ctx.get("prompt_tokens") or 0)
-                    tout = int(ctx.get("output_reserve") or 0)
+            resolution = rt.model_index.resolve(requested)
+            if resolution is None:
+                return err(404, _unknown_model_message(rt, requested))
+            route_kind = str(resolution["kind"])
+            rec["route_kind"] = route_kind
+            rec["requested_model"] = requested
+            rec["canonical_model"] = resolution.get("canonical")
+            if route_kind == "preset":
+                name = resolution["preset"]
+                rec["preset_requested"] = name
+                if kind in rt.policy.get("aux_kinds", []):
+                    # Title/compaction/generate are mechanical; they must not
+                    # inherit an expensive job preset just because a session
+                    # carries x-oc-job.
+                    preset_eff = rt.policy.get("aux_preset", "low")
+                elif job:
+                    preset_eff = job.get("base_preset") or "medium"
+                else:
+                    preset_eff = name
+                if preset_eff not in rt.catalog.presets:
+                    return err(400, f"unknown base preset '{preset_eff}' for job profile "
+                                    f"'{job_name}'", "bad_job_preset")
+                rec["preset"] = preset_eff
+                for prov in rt.catalog.providers.values():
+                    if prov.enabled and prov.balance.get("type") in ("openrouter", "deepseek"):
+                        await balance_mod.refresh_balance(prov, rt.state, rt.client, max_age)
+                metrics = await asyncio.to_thread(rt.model_metrics)
+                ranked = rank_for_request(rt.catalog, preset_eff, rt.ranks, rt.state,
+                                          rt.models, body, job=job, metrics=metrics)
+                candidates = ranked["candidates"]
+                rec["rejected"] = ranked["rejected"]
+                rec["context"] = ranked["context"]
+                if ranked.get("escalated"):
+                    rec["preset"] = ranked["preset"]
+                    rec["escalated"] = True
+                    rec["requested_preset"] = preset_eff
+                if not candidates and job and job.get("on_no_match") in {"fallback", "cheapest"}:
+                    relaxed = rank_for_request(rt.catalog, preset_eff, rt.ranks, rt.state,
+                                               rt.models, body, metrics=metrics)
+                    candidates = relaxed["candidates"]
+                    rec["rejected"] = relaxed["rejected"]
+                    rec["context"] = relaxed["context"]
+                    rec["job_fallback"] = job.get("on_no_match")
+                    if candidates and job.get("on_no_match") == "cheapest":
+                        # Cheapest for *this request*, not the per-1M headline.
+                        ctx = relaxed["context"] or {}
+                        tin = int(ctx.get("prompt_tokens") or 0)
+                        tout = int(ctx.get("output_reserve") or 0)
 
-                    def req_cost(m: Model) -> float:
-                        cin, cout, _, _ = effective(m, rt.ranks)
-                        return tin / 1e6 * cin + tout / 1e6 * cout
+                        def req_cost(m: Model) -> float:
+                            cin, cout, _, _ = effective(m, rt.ranks)
+                            return tin / 1e6 * cin + tout / 1e6 * cout
 
-                    candidates = sorted(candidates, key=req_cost)
-                if candidates:
-                    rec["preset"] = relaxed["preset"]
-                    if relaxed.get("escalated"):
-                        rec["escalated"] = True
-                        rec["requested_preset"] = preset_eff
+                        candidates = sorted(candidates, key=req_cost)
+                    if candidates:
+                        rec["preset"] = relaxed["preset"]
+                        if relaxed.get("escalated"):
+                            rec["escalated"] = True
+                            rec["requested_preset"] = preset_eff
+            elif route_kind in {"canonical", "alias"}:
+                for prov in rt.catalog.providers.values():
+                    if prov.enabled and prov.balance.get("type") in ("openrouter", "deepseek"):
+                        await balance_mod.refresh_balance(prov, rt.state, rt.client, max_age)
+                requirement = rt.model_index.context_requirement(body)
+                target = resolution.get("canonical") if route_kind == "canonical" \
+                    else resolution.get("alias")
+                candidates, rejected = rt.model_index.candidates(
+                    str(target), rt.state, body,
+                    required_context=int(requirement["required_context"]))
+                rec["rejected"] = list(rejected)
+                rec["context"] = requirement
+                rec["preset"] = route_kind
+                if route_kind == "canonical":
+                    # Group members are tried first; only after the whole group is
+                    # exhausted does the fallback preset contribute candidates.
+                    fallback = rank_for_request(
+                        rt.catalog, rt.model_index.fallback_preset(), rt.ranks,
+                        rt.state, rt.models, body)
+                    rec["rejected"].extend(fallback["rejected"])
+                    candidates = _merge_candidates(candidates, fallback["candidates"])
 
         if not candidates:
             rec["error"] = "no candidates"
             rt.log_decision(rec)
             if rec.get("rejected") and any("context too small" in str(item.get("reason"))
                                            for item in rec["rejected"]):
+                preset_for_error = str(rec.get("preset") or "medium")
+                if preset_for_error not in rt.catalog.presets:
+                    preset_for_error = rt.model_index.fallback_preset() or "medium"
                 return JSONResponse(
                     status_code=400,
-                    content=context_error(rt.catalog, rt.ranks, rec.get("preset") or "medium",
+                    content=context_error(rt.catalog, rt.ranks, preset_for_error,
                                           rec.get("context") or {}, rt.models))
             if job and job.get("on_no_match") == "error":
                 return err(422, f"no model satisfies job profile '{job_name}'; "
@@ -1008,8 +1148,19 @@ def create_app(config_dir: pathlib.Path | None = None,
                             "/v1/status and state/decisions.jsonl", "no_candidates")
 
         failure_policy = rt.policy.get("failures") or {}
+        max_failovers = int(rt.policy.get("max_failovers", 3))
         tried = 0
-        limit = 1 + int(rt.policy.get("max_failovers", 3))
+        limit = 1 + max_failovers
+        if route_kind == "canonical":
+            # Same-model failover: every eligible member of the canonical group is
+            # attempted before the cross-model preset fallback; max_failovers caps
+            # only those fallback attempts.
+            group = rt.model_index.canonical_groups.get(
+                str(rec.get("canonical_model") or ""), [])
+            group_ids = {m.id for m in group}
+            group_tries = sum(1 for m in candidates if m.id in group_ids)
+            fallback_tries = len(candidates) - group_tries
+            limit = group_tries + (1 + max_failovers if fallback_tries else 0)
         for m in candidates:
             if tried >= limit:
                 break
@@ -1052,11 +1203,11 @@ def create_app(config_dir: pathlib.Path | None = None,
 
     @app.get("/v1/models", dependencies=[Depends(v1_auth("models"))])
     async def models():
-        now = int(time.time())
-        data = []
-        for name in rt.catalog.presets:
-            data.append({"id": name, "object": "model", "created": now, "owned_by": "router",
-                         "router": preset_estimate(rt.catalog, name, rt.ranks, rt.state, rt.models)})
+        estimates = {
+            name: preset_estimate(rt.catalog, name, rt.ranks, rt.state, rt.models)
+            for name in rt.catalog.presets
+        }
+        data = rt.model_index.list_models(rt.state, preset_estimates=estimates)
         return {"object": "list", "data": data}
 
     @app.get("/v1/status", dependencies=[Depends(v1_auth("status"))])
@@ -1078,6 +1229,10 @@ def create_app(config_dir: pathlib.Path | None = None,
                     "balance": p.balance,
                     "balance_cached": rt.state.balance_any(pid),
                     "usage_today": rt.state.usage_today(pid),
+                    "priority": p.priority,
+                    "mdev_provider": p.mdev_provider,
+                    "allow_private": p.allow_private,
+                    **(rt.provider_secret_status.get(pid) or {}),
                 } for pid, p in rt.catalog.providers.items()
             },
             "cooldowns": {mid: round(rt.state.cooldown_remaining(mid))

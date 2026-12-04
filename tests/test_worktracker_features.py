@@ -19,6 +19,7 @@ from worktracker import attention, notify
 from worktracker import auth as web_auth
 from worktracker.app import create_tracker_app
 from worktracker.config import Settings
+from worktracker.secrets import generate_master_key, write_master_key
 from worktracker.store import TrackerStore
 
 PROJECT = "path:/repo/demo"
@@ -43,7 +44,15 @@ def _settings(url: str) -> Settings:
 
 
 @pytest.fixture
-def store(postgres_url):
+def master_key(tmp_path, monkeypatch):
+    path = tmp_path / "master.key"
+    write_master_key(path, generate_master_key())
+    monkeypatch.setenv("ROUTER_MASTER_KEY_FILE", str(path))
+    return path
+
+
+@pytest.fixture
+def store(postgres_url, master_key):
     db = TrackerStore(postgres_url, _settings(postgres_url))
     db.clear()
     for key in ("alerts.smtp", "alerts.thresholds"):
@@ -410,6 +419,9 @@ def test_notify_config_save_compose_send_and_deliver(store, monkeypatch):
     assert saved["port"] == 465
     assert saved["cooldown_hours"] == 168
     assert saved["has_password"] is True
+    raw = store.get_setting(notify.SETTINGS_KEY, {})
+    assert "password" not in raw and raw.get("password_enc", {}).get("alg") == "A256GCM"
+    assert "secret" not in json.dumps(raw)
     stored = notify.config(store)
     assert stored["password"] == "secret"
     # an empty password keeps the saved one
@@ -477,7 +489,7 @@ def test_notify_deliver_records_smtp_errors(store, monkeypatch):
 
 # ------------------------------------------------------------------ HTTP API
 @pytest.fixture
-def api(postgres_url, tmp_path):
+def api(postgres_url, tmp_path, master_key):
     settings = _settings(postgres_url)
     db = TrackerStore(postgres_url, settings)
     db.clear()
@@ -499,8 +511,9 @@ def api(postgres_url, tmp_path):
 
 
 def _cookie_client(client: httpx.AsyncClient) -> None:
-    # httpx keeps cookies on the client automatically; helper documents intent.
-    return None
+    # httpx keeps cookies on the client automatically; cookie-authenticated
+    # unsafe methods also need same-origin CSRF metadata.
+    client.headers["origin"] = "http://tracker"
 
 
 def test_owner_auth_flow_over_http(api):
@@ -636,7 +649,10 @@ def test_attention_features_share_and_window_endpoints(api):
     public = run(client.get(f"/worktracker/api/share/{share['token']}"))
     assert public.status_code == 200
     payload = public.json()
-    assert payload["link"]["project_key"] == PROJECT
+    # The public DTO never exposes the stored project key or paths.
+    assert "project_key" not in payload["link"]
+    assert payload["project"]["project"]["key"] == "shared"
+    assert PROJECT not in json.dumps(payload)
     assert payload["daily"] and payload["weekly"] and payload["monthly"]
     assert payload["features"][0]["totals"]["cost"] == pytest.approx(4.0)
     assert "budgets" not in payload["project"]

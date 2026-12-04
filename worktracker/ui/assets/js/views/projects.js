@@ -5,7 +5,7 @@ import {
 } from "../ui.js";
 import {
   usd, compact, dur, ago, pct, integer, budgetTone, projectPath, shortKey,
-  rangeDays, spendPath, dateShort, esc, attr,
+  rangeDays, spendPath, dateShort, esc, attr, html as htmlTag, raw,
 } from "../lib.js";
 import { navigate } from "../router.js";
 
@@ -13,11 +13,11 @@ function newProjectDialog(reload) {
   const dialog = modal({
     title: "New project",
     subtitle: "Create a project before its first request, or rename one that already exists.",
-    body: `<div class="stack" style="gap:12px">
-      ${field("Project key", `<input name="key" placeholder="path:/repo/demo or github.com/me/demo">`,
-        "The stable id used by attribution. Existing keys are renamed, not duplicated.")}
-      ${field("Display name", `<input name="display_name" placeholder="Demo app">`)}
-      ${field("Colour", `<input name="color" placeholder="#7c8cff">`, "Optional. Used for markers and charts.")}
+    body: htmlTag`<div class="stack" style="gap:12px">
+      ${raw(field("Project key", `<input name="key" placeholder="path:/repo/demo or github.com/me/demo">`,
+        "The stable id used by attribution. Existing keys are renamed, not duplicated."))}
+      ${raw(field("Display name", `<input name="display_name" placeholder="Demo app">`))}
+      ${raw(field("Colour", `<input name="color" placeholder="#7c8cff">`, "Optional. Used for markers and charts."))}
     </div>`,
     actions: [
       { label: "Cancel" },
@@ -48,9 +48,9 @@ function mergeProjectsDialog(projects, reload) {
   const dialog = modal({
     title: "Merge projects",
     subtitle: "Fold several projects into one and keep their requests, commits, budgets and features.",
-    body: `<div class="stack" style="gap:14px">
-      ${field("Keep this project", select("merge-target", options, projects[0].key),
-        "Everything selected below is moved into this project.")}
+    body: htmlTag`<div class="stack" style="gap:14px">
+      ${raw(field("Keep this project", select("merge-target", options, projects[0].key),
+        "Everything selected below is moved into this project."))}
       <div class="field">
         <label>Projects to merge</label>
         <div id="merge-list" class="merge-list"></div>
@@ -160,10 +160,10 @@ export async function render(host, ctx) {
       cells: [
         `<div class="stack" style="gap:1px">
           <span class="row" style="gap:6px;justify-content:flex-start">
-            <span class="primary">${project.display_name || project.key}</span>
+            <span class="primary">${esc(project.display_name || project.key)}</span>
             ${project.archived ? pill("Archived", "warn") : ""}
           </span>
-          <span class="sub mono">${shortKey(project.key)}</span>
+          <span class="sub mono">${esc(shortKey(project.key))}</span>
         </div>`,
         `<span class="num">${usd(project.cost)}</span>`,
         project.budget_pct == null
@@ -171,7 +171,7 @@ export async function render(host, ctx) {
           : `<div class="row" style="justify-content:flex-end">${ring(project.budget_pct, tone)}
              <div class="stack" style="gap:1px;align-items:flex-end">
                <span class="num">${pct(project.budget_pct)}</span>
-               <span class="sub">${project.budget_period || ""}</span>
+               <span class="sub">${esc(project.budget_period || "")}</span>
              </div></div>`,
         project.budget_projected_pct == null
           ? "—"
@@ -202,7 +202,7 @@ export async function render(host, ctx) {
     title: "Projects",
     subtitle: `${list.length} project${list.length === 1 ? "" : "s"}${archivedCount ? ` · ${archivedCount} archived` : ""} · last ${days === 730 ? "two years" : `${days} day${days === 1 ? "" : "s"}`}`,
     actions: `<div class="row">
-      <input id="project-filter" placeholder="Filter projects" value="${(ctx.params.q || "").replace(/"/g, "&quot;")}" style="width:190px">
+      <input id="project-filter" placeholder="Filter projects" value="${attr(ctx.params.q || "")}" style="width:190px">
       <a class="btn sm" href="/spend?range=${range}" data-link>Spend</a>
       <a class="btn sm" href="${archiveHref}" data-link>${archivedView ? "Hide archived" : "Show archived"}</a>
       ${!archivedView && list.length > 1 ? `<button class="btn sm" id="merge-projects">Merge projects</button>` : ""}
@@ -218,7 +218,7 @@ export async function render(host, ctx) {
   <div class="stat-grid">
     ${stat({ label: "Total spend", value: usd(totalCost), sub: `${integer(list.length)} projects` })}
     ${stat({ label: "Budgeted", value: `${budgeted.length}/${list.length}`, sub: "projects with a budget" })}
-    ${stat({ label: "Over budget", value: integer(over.length), sub: over.length ? over.map((item) => item.display_name).slice(0, 2).join(", ") : "all clear" })}
+    ${stat({ label: "Over budget", value: integer(over.length), sub: over.length ? esc(over.map((item) => item.display_name).slice(0, 2).join(", ")) : "all clear" })}
     ${stat({ label: "Commits", value: integer(list.reduce((total, project) => total + Number(project.commits || 0), 0)), sub: "in this range" })}
     ${stat({ label: "Active time", value: dur(totalActive), sub: activeOutsideRange ? `${dur(totalActiveAll)} all time` : "human + AI" })}
   </div>

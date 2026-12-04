@@ -3,12 +3,17 @@
 The OpenCode plugin already reports commits it observes. The hook covers the
 rest: commits made from a terminal, another IDE, a script or a CI job.
 
+Install from a pinned checkout, or point the onboarding helper at one:
+
 ```bash
-curl -fsSL https://raw.githubusercontent.com/besteFinanzen/custom-llm-auto-router/feat/worktracker/integrations/git/install-hook.sh | sh
+sh integrations/git/install-hook.sh
 ```
 
-The installer opens a guided setup on `/dev/tty` (so it also works through
-`curl | sh`):
+The Worktracker setup helper invokes this local installer and refuses to run a
+standalone script that has no sibling `worktracker_hook.py`; it never downloads
+an unpinned reporter with `curl | sh`.
+
+The installer opens a guided setup on `/dev/tty`:
 
 1. shows the repository and project the hook will credit, plus whether an
    existing `post-commit` will be appended to or its Worktracker block updated

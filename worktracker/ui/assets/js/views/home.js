@@ -6,7 +6,7 @@ import {
 } from "../ui.js";
 import {
   usd, usdCompact, compact, integer, dur, pct, dateShort, dayLabel, ago, isoDay,
-  budgetTone, projectPath, spendPath, severityRank,
+  budgetTone, projectPath, spendPath, severityRank, esc, attr,
 } from "../lib.js";
 import { navigate } from "../router.js";
 
@@ -59,10 +59,10 @@ export async function render(host, ctx) {
 
   const attention = items.length
     ? `<div class="attention">${items.map((item) => `
-        <a class="alert ${item.severity}" href="${item.href}" data-link>
+        <a class="alert ${attr(item.severity)}" href="${attr(item.href)}" data-link>
           <div class="a-main">
-            <div class="a-title">${item.title}</div>
-            <div class="a-detail">${item.detail}</div>
+            <div class="a-title">${esc(item.title)}</div>
+            <div class="a-detail">${esc(item.detail)}</div>
           </div>
           <div class="a-value">${item.kind === "outlier" || item.kind === "projection"
             ? pct(item.value) : item.value && item.value <= 100 ? pct(item.value) : ""}</div>
@@ -85,7 +85,7 @@ export async function render(host, ctx) {
     return {
       href,
       cells: [
-        `<a class="link" href="${href}" data-link>${project.name}</a>`,
+        `<a class="link" href="${attr(href)}" data-link>${esc(project.name)}</a>`,
         `<span class="num">${usd(project.cost)}</span>`,
         project.budget_pct == null
           ? `<span class="faint">no budget</span>`
@@ -111,8 +111,8 @@ export async function render(host, ctx) {
       href,
       cells: [
         `<span class="mono">${dateShort(outlier.ts)} ${new Date(outlier.ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</span>`,
-        outlier.project_id ? `<a class="link" href="${href}" data-link>${outlier.project_id}</a>` : "—",
-        `<span class="mono">${outlier.model || "—"}</span>`,
+        outlier.project_id ? `<a class="link" href="${attr(href)}" data-link>${esc(outlier.project_id)}</a>` : "—",
+        `<span class="mono">${esc(outlier.model || "—")}</span>`,
         `<span class="num">${usd(outlier.cost)}</span>`,
       ],
     };
@@ -126,9 +126,9 @@ export async function render(host, ctx) {
 
   const liveRows = (recent.recent || []).slice(0, 8).map((event) => [
     `<span class="t">${new Date(event.ts).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>`,
-    event.project_id || "—",
-    `<span class="branch">${event.branch || "—"}</span>`,
-    `<span class="model">${event.model || "—"}</span>`,
+    esc(event.project_id || "—"),
+    `<span class="branch">${esc(event.branch || "—")}</span>`,
+    `<span class="model">${esc(event.model || "—")}</span>`,
     `<span class="right">${compact(event.tokens)}</span>`,
     `<span class="right">${usd(event.cost)}</span>`,
   ]);
@@ -158,7 +158,7 @@ export async function render(host, ctx) {
     ${stat({ label: "Requests today", value: integer(report.today.requests),
       sub: `${compact(report.today.tokens)} tokens · ${dur(report.today.active_s)} active` })}
     ${stat({ label: "Live sessions", value: integer(live.length),
-      sub: live.length ? `${live[0].project_key || "unassigned"} · ${ago(live[0].last_seen)}` : "nothing active now",
+      sub: live.length ? `${esc(live[0].project_key || "unassigned")} · ${ago(live[0].last_seen)}` : "nothing active now",
       href: "/live" })}
   </div>
 
@@ -215,9 +215,9 @@ export async function render(host, ctx) {
         title: "Spend health",
         subtitle: `${items.length} ranked item${items.length === 1 ? "" : "s"}`,
         body: `<div class="attention">${items.sort((a, b) => severityRank(a.severity) - severityRank(b.severity))
-          .map((item) => `<div class="alert ${item.severity}" data-href="${item.href}">
-            <div class="a-main"><div class="a-title">${item.title}</div>
-            <div class="a-detail">${item.detail}</div></div><span class="muted">→</span></div>`).join("")}</div>
+          .map((item) => `<div class="alert ${attr(item.severity)}" data-href="${attr(item.href)}">
+            <div class="a-main"><div class="a-title">${esc(item.title)}</div>
+            <div class="a-detail">${esc(item.detail)}</div></div><span class="muted">→</span></div>`).join("")}</div>
           ${kv([["Today", usd(report.today.cost)], ["Month to date", usd(report.month.cost)],
                 ["Projected", usd(report.month.projected)], ["Outlier cap", usd(report.outlier_cap)],
                 ["p99 cost", usd(report.percentile_p99, { precise: true })]])}`,

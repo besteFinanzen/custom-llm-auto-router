@@ -4,8 +4,8 @@ import {
   select, kv, confirmDialog, openInspector, errorBox,
 } from "../ui.js";
 import {
-  esc, usd, integer, pct, dateTime, dateShort, ago, qs, compact, projectPath,
-  rangeDays, sharePath, dur,
+  esc, attr, html as htmlTag, raw, usd, integer, pct, dateTime, dateShort, ago, qs, compact,
+  projectPath, rangeDays, sharePath, dur,
 } from "../lib.js";
 import { navigate } from "../router.js";
 
@@ -73,8 +73,8 @@ async function renderGeneral(host) {
 }
 
 function miniCard(title, body) {
-  return `<div class="card pad"><div class="eyebrow" style="margin-bottom:6px">${title}</div>
-    <div class="muted" style="font-size:12px">${body}</div></div>`;
+  return `<div class="card pad"><div class="eyebrow" style="margin-bottom:6px">${esc(title)}</div>
+    <div class="muted" style="font-size:12px">${esc(body)}</div></div>`;
 }
 
 async function renderSecurity(host) {
@@ -83,12 +83,14 @@ async function renderSecurity(host) {
     api.get("/auth/status").catch(() => ({})),
   ]);
   const rows = (sessions.sessions || []).map((session) => [
-    session.current ? `${pill("this device", "good")} <span class="mono">${session.ip || ""}</span>` : `<span class="mono">${session.ip || "—"}</span>`,
-    `<span class="truncate muted" style="display:block;max-width:320px">${session.user_agent || "—"}</span>`,
+    session.current
+      ? `${pill("this device", "good")} <span class="mono">${esc(session.ip || "")}</span>`
+      : `<span class="mono">${esc(session.ip || "—")}</span>`,
+    `<span class="truncate muted" style="display:block;max-width:320px">${esc(session.user_agent || "—")}</span>`,
     dateTime(session.created_at),
     ago(session.last_seen_at),
     dateTime(session.expires_at),
-    session.current ? "" : `<button class="btn sm danger" data-revoke="${session.id}">Revoke</button>`,
+    session.current ? "" : `<button class="btn sm danger" data-revoke="${attr(session.id)}">Revoke</button>`,
   ]);
   const sessionTable = table({
     columns: [{ label: "Device" }, { label: "User agent" }, { label: "Created" }, { label: "Last seen" },
@@ -136,8 +138,8 @@ async function renderSecurity(host) {
 
 function stagedMethod(title, body, stage) {
   return `<div class="list-item" style="padding:12px 0">
-    <div class="li-main"><div class="li-title">${title} ${pill(stage, "warn")}</div>
-      <div class="li-sub">${body}</div></div>
+    <div class="li-main"><div class="li-title">${esc(title)} ${pill(stage, "warn")}</div>
+      <div class="li-sub">${esc(body)}</div></div>
   </div>`;
 }
 
@@ -152,21 +154,21 @@ async function renderAlerts(host) {
         <label class="row" style="font-size:12px"><input type="checkbox" id="smtp-enabled" ${smtp.enabled ? "checked" : ""}>
           Send spend alerts by email</label>
         <div class="field-row">
-          ${field("SMTP host", `<input id="smtp-host" value="${smtp.host || ""}" placeholder="smtp.example.com">`)}
-          ${field("Port", `<input id="smtp-port" type="number" value="${smtp.port || 587}">`)}
+          ${field("SMTP host", `<input id="smtp-host" value="${attr(smtp.host || "")}" placeholder="smtp.example.com">`)}
+          ${field("Port", `<input id="smtp-port" type="number" value="${attr(smtp.port || 587)}">`)}
           ${field("Security", select("smtp-security", [
             { value: "starttls", label: "STARTTLS" }, { value: "ssl", label: "SSL/TLS" },
             { value: "none", label: "None" }], smtp.security || "starttls"))}
         </div>
         <div class="field-row">
-          ${field("Username", `<input id="smtp-user" value="${smtp.username || ""}" autocomplete="off">`)}
+          ${field("Username", `<input id="smtp-user" value="${attr(smtp.username || "")}" autocomplete="off">`)}
           ${field("Password", `<input id="smtp-pass" type="password" autocomplete="new-password"
             placeholder="${smtp.has_password ? "unchanged" : "app password"}">`)}
         </div>
         <div class="field-row">
-          ${field("From", `<input id="smtp-sender" value="${smtp.sender || ""}" placeholder="niktrack@example.com">`)}
-          ${field("To", `<input id="smtp-recipient" value="${smtp.recipient || ""}" placeholder="you@example.com">`)}
-          ${field("Cooldown (hours)", `<input id="smtp-cooldown" type="number" value="${smtp.cooldown_hours || 20}">`)}
+          ${field("From", `<input id="smtp-sender" value="${attr(smtp.sender || "")}" placeholder="niktrack@example.com">`)}
+          ${field("To", `<input id="smtp-recipient" value="${attr(smtp.recipient || "")}" placeholder="you@example.com">`)}
+          ${field("Cooldown (hours)", `<input id="smtp-cooldown" type="number" value="${attr(smtp.cooldown_hours || 20)}">`)}
         </div>
         <div class="row"><button class="btn primary" id="smtp-save">Save</button>
           <button class="btn" id="smtp-test">Send test email</button>
@@ -174,19 +176,19 @@ async function renderAlerts(host) {
         <div class="muted" style="font-size:11.5px">The password is stored in the tracker database. Prefer an app-specific password.</div>
       </div>` })}
     ${card({ title: "Thresholds", body: `<div class="stack" style="gap:10px">
-      ${field("Warn at % of budget", `<input id="th-warn" type="number" value="${limits.warn_pct ?? 80}">`)}
-      ${field("Outlier floor ($)", `<input id="th-floor" type="number" step="0.01" value="${limits.outlier_floor_usd ?? 0.25}">`, "Requests below this are never called outliers.")}
-      ${field("Hard outlier cap ($)", `<input id="th-cap" type="number" step="0.01" value="${limits.outlier_cap_usd ?? 2}">`, "Anything above this is always an outlier.")}
-      ${field("p99 multiplier", `<input id="th-ratio" type="number" step="0.1" value="${limits.outlier_min_ratio ?? 1}">`)}
-      ${field("Lookback (hours)", `<input id="th-hours" type="number" value="${limits.outlier_hours ?? 24}">`)}
+      ${field("Warn at % of budget", `<input id="th-warn" type="number" value="${attr(limits.warn_pct ?? 80)}">`)}
+      ${field("Outlier floor ($)", `<input id="th-floor" type="number" step="0.01" value="${attr(limits.outlier_floor_usd ?? 0.25)}">`, "Requests below this are never called outliers.")}
+      ${field("Hard outlier cap ($)", `<input id="th-cap" type="number" step="0.01" value="${attr(limits.outlier_cap_usd ?? 2)}">`, "Anything above this is always an outlier.")}
+      ${field("p99 multiplier", `<input id="th-ratio" type="number" step="0.1" value="${attr(limits.outlier_min_ratio ?? 1)}">`)}
+      ${field("Lookback (hours)", `<input id="th-hours" type="number" value="${attr(limits.outlier_hours ?? 24)}">`)}
       <button class="btn" id="th-save">Save thresholds</button>
     </div>` })}
   </div>
   <div style="margin-top:16px">${card({ title: "Delivery log", body: table({
     columns: [{ label: "When" }, { label: "Kind" }, { label: "Channel" }, { label: "Status" }, { label: "Key" }],
-    rows: (data.log || []).map((entry) => [dateTime(entry.ts), entry.kind, entry.channel,
+    rows: (data.log || []).map((entry) => [dateTime(entry.ts), esc(entry.kind), esc(entry.channel),
       entry.status === "sent" ? pill("sent", "good") : pill(entry.status, "bad"),
-      `<span class="mono">${entry.dedupe_key}</span>`]),
+      `<span class="mono">${esc(entry.dedupe_key)}</span>`]),
     compact: true, empty: empty({ title: "No emails sent yet" }),
   }).html, flush: true })}</div>`;
 
@@ -242,14 +244,14 @@ async function renderSharing(host) {
   const list = shares.shares || [];
   const projectOptions = (projects.projects || []).map((project) => ({ value: project.key, label: project.display_name }));
   const rows = list.map((share) => [
-    `<a class="link mono" href="${projectPath(share.project_key)}" data-link>${share.project_key}</a>`,
-    `<span class="mono">${share.prefix}</span>`,
-    share.label || "—",
+    `<a class="link mono" href="${attr(projectPath(share.project_key))}" data-link>${esc(share.project_key)}</a>`,
+    `<span class="mono">${esc(share.prefix)}</span>`,
+    esc(share.label || "—"),
     dateShort(share.created_at),
     share.expires_at ? dateShort(share.expires_at) : "never",
     share.last_viewed_at ? ago(share.last_viewed_at) : "never",
     share.revoked_at ? pill("revoked", "bad") : pill("active", "good"),
-    share.revoked_at ? "" : `<button class="btn sm danger" data-revoke="${share.id}">Revoke</button>`,
+    share.revoked_at ? "" : `<button class="btn sm danger" data-revoke="${attr(share.id)}">Revoke</button>`,
   ]);
   const built = table({
     columns: [{ label: "Project" }, { label: "Prefix" }, { label: "Label" }, { label: "Created" },
@@ -290,7 +292,7 @@ async function renderSharing(host) {
       const url = result.share.absolute_url;
       host.querySelector("#share-result").innerHTML = `<div class="field" style="margin-top:8px">
         <label>Read-only link</label>
-        <div class="row"><input readonly value="${url.replace(/"/g, "&quot;")}" id="new-share-url">
+        <div class="row"><input readonly value="${attr(url)}" id="new-share-url">
         <button class="btn sm" id="copy-share">Copy</button></div>
         <span class="hint">The full token is only shown once.</span></div>`;
       host.querySelector("#copy-share").addEventListener("click", async () => {
@@ -473,13 +475,13 @@ async function renderKeys(host) {
   }
   const keys = data.keys || [];
   const rows = keys.map((key) => [
-    `<div class="stack" style="gap:1px"><span class="primary">${key.name}</span>
-      <span class="sub mono">${key.prefix}</span></div>`,
-    `<span class="mono">${key.scope}</span>`,
+    `<div class="stack" style="gap:1px"><span class="primary">${esc(key.name)}</span>
+      <span class="sub mono">${esc(key.prefix)}</span></div>`,
+    `<span class="mono">${esc(key.scope)}</span>`,
     dateShort(key.created_at),
     key.last_used_at ? ago(key.last_used_at) : "never",
     key.revoked_at ? pill("revoked", "bad") : key.expires_at && new Date(key.expires_at) < new Date() ? pill("expired", "bad") : pill("active", "good"),
-    key.revoked_at ? "" : `<button class="btn sm danger" data-revoke="${key.id}">Revoke</button>`,
+    key.revoked_at ? "" : `<button class="btn sm danger" data-revoke="${attr(key.id)}">Revoke</button>`,
   ]);
   const built = table({
     columns: [{ label: "Name" }, { label: "Scope" }, { label: "Created" }, { label: "Last used" },
@@ -501,15 +503,15 @@ async function renderKeys(host) {
   host.querySelector("#new-key").addEventListener("click", () => {
     modal({
       title: "Create API key",
-      body: `<div class="stack" style="gap:12px">
-        ${field("Name", `<input id="key-name" placeholder="OpenCode on laptop">`)}
-        ${field("Scope", select("key-scope", [
+      body: htmlTag`<div class="stack" style="gap:12px">
+        ${raw(field("Name", `<input id="key-name" placeholder="OpenCode on laptop">`))}
+        ${raw(field("Scope", select("key-scope", [
           { value: "hook", label: "hook — commits and snapshots" },
           { value: "editor", label: "editor — heartbeats and writes" },
           { value: "read", label: "read — dashboards only" },
           { value: "router", label: "router — inference only" },
-          { value: "admin", label: "admin — everything" }], "hook"))}
-        ${field("Expires", `<input id="key-expires" type="date">`, "Optional.")}
+          { value: "admin", label: "admin — everything" }], "hook")))}
+        ${raw(field("Expires", `<input id="key-expires" type="date">`, "Optional."))}
       </div>`,
       actions: [{ label: "Cancel" }, { label: "Create", class: "primary", onClick: async (root) => {
         try {
@@ -521,7 +523,7 @@ async function renderKeys(host) {
           modal({
             title: "Copy your key now",
             subtitle: "It will not be shown again.",
-            body: `<div class="field"><label>API key</label>
+            body: htmlTag`<div class="field"><label>API key</label>
               <div class="row"><input readonly value="${result.key}">
               <button class="btn sm" id="copy-key">Copy</button></div></div>`,
             actions: [{ label: "Done" }],
@@ -542,12 +544,12 @@ async function renderJobs(host) {
   const data = await api.get("/jobs");
   const jobs = data.jobs || [];
   const rows = jobs.map((job) => [
-    `<span class="mono">${job.name}</span>`,
-    job.base_preset || "—",
-    `<span class="mono">${JSON.stringify(job.min_scores || {})}</span>`,
+    `<span class="mono">${esc(job.name)}</span>`,
+    esc(job.base_preset || "—"),
+    `<span class="mono">${esc(JSON.stringify(job.min_scores || {}))}</span>`,
     job.max_latency_p95_ms ? `${integer(job.max_latency_p95_ms)} ms` : "—",
     job.min_success_rate != null ? pct(job.min_success_rate * 100) : "—",
-    job.on_no_match || "error",
+    esc(job.on_no_match || "error"),
     job.source === "yaml" ? pill("default") : pill("override", "good"),
   ]);
   const built = table({
@@ -566,16 +568,16 @@ async function renderJobs(host) {
   const openEditor = (job = {}) => {
     editor.innerHTML = card({ title: job.name ? `Edit ${job.name}` : "New job", body: `<div class="stack" style="gap:10px">
       <div class="field-row">
-        ${field("Job name", `<input id="job-name" value="${job.name || ""}" placeholder="x-oc-job value">`)}
-        ${field("Base preset", `<input id="job-base" value="${job.base_preset || "medium"}">`)}
+        ${field("Job name", `<input id="job-name" value="${attr(job.name || "")}" placeholder="x-oc-job value">`)}
+        ${field("Base preset", `<input id="job-base" value="${attr(job.base_preset || "medium")}">`)}
         ${field("No match", select("job-nomatch", [
           { value: "error", label: "error" }, { value: "fallback", label: "fallback" },
           { value: "cheapest", label: "cheapest" }], job.on_no_match || "error"))}
       </div>
       <div class="field-row">
-        ${field("Min scores (JSON)", `<input id="job-scores" value='${JSON.stringify(job.min_scores || {})}'>`)}
-        ${field("Max p95 ms", `<input id="job-latency" type="number" value="${job.max_latency_p95_ms || ""}">`)}
-        ${field("Min success 0-1", `<input id="job-success" type="number" step="0.01" value="${job.min_success_rate ?? ""}">`)}
+        ${field("Min scores (JSON)", `<input id="job-scores" value='${attr(JSON.stringify(job.min_scores || {}))}'>`)}
+        ${field("Max p95 ms", `<input id="job-latency" type="number" value="${attr(job.max_latency_p95_ms || "")}">`)}
+        ${field("Min success 0-1", `<input id="job-success" type="number" step="0.01" value="${attr(job.min_success_rate ?? "")}">`)}
       </div>
       <div class="row"><button class="btn primary" id="job-save">Save</button>
         <button class="btn" id="job-preview">Preview routing</button></div>
@@ -610,9 +612,9 @@ async function renderJobs(host) {
         });
         editor.querySelector("#job-result").innerHTML = `<div class="card pad" style="margin-top:8px">
           <div class="eyebrow">Would route to</div>
-          <div class="mono" style="margin:4px 0 10px">${result.would_route || "(none)"}</div>
+          <div class="mono" style="margin:4px 0 10px">${esc(result.would_route || "(none)")}</div>
           ${table({ columns: [{ label: "Candidate" }, { label: "Score", num: true }, { label: "$/1M", num: true }],
-            rows: (result.candidates || []).map((item) => [`<span class="mono">${item.model}</span>`,
+            rows: (result.candidates || []).map((item) => [`<span class="mono">${esc(item.model)}</span>`,
               `<span class="num">${Number(item.score).toFixed(2)}</span>`,
               `<span class="num">${usd(item.blended_cost, { precise: true })}</span>`]), compact: true }).html}
         </div>`;
@@ -637,7 +639,7 @@ async function renderJobs(host) {
   host.querySelector("#job-import").addEventListener("click", () => {
     modal({
       title: "Import jobs",
-      body: `<textarea id="jobs-json" placeholder="Paste exported JSON" style="min-height:160px"></textarea>`,
+      body: htmlTag`<textarea id="jobs-json" placeholder="Paste exported JSON" style="min-height:160px"></textarea>`,
       actions: [{ label: "Cancel" }, { label: "Import", class: "primary", onClick: async (root) => {
         try {
           await api.post("/jobs/import", root.querySelector("#jobs-json").value);
@@ -665,15 +667,16 @@ async function renderAttribution(host) {
   const rejectedTable = table({
     columns: [{ label: "When" }, { label: "Session" }, { label: "Project" }, { label: "Missing" }],
     rows: (rejected.rejected || []).map((row) => [dateTime(row.ts),
-      `<span class="mono">${(row.session_id || "—").slice(0, 12)}</span>`,
-      row.project_key || "—", `<span class="mono">${(row.missing || []).join(", ")}</span>`]),
+      `<span class="mono">${esc((row.session_id || "—").slice(0, 12))}</span>`,
+      esc(row.project_key || "—"),
+      `<span class="mono">${esc((row.missing || []).join(", "))}</span>`]),
     compact: true, empty: empty({ title: "No rejected requests", sub: "Attribution is complete." }),
   });
   host.innerHTML = `
   <div class="stat-grid">
-    ${stat({ label: "Mode", value: config.attribution_mode, sub: config.attribution_mode === "enforce" ? "missing headers are rejected" : "missing headers are recorded" })}
+    ${stat({ label: "Mode", value: esc(config.attribution_mode), sub: config.attribution_mode === "enforce" ? "missing headers are rejected" : "missing headers are recorded" })}
     ${stat({ label: "Rejected", value: integer((rejected.rejected || []).length), sub: "most recent 50" })}
-    ${stat({ label: "Timezone", value: config.timezone, sub: "day boundaries" })}
+    ${stat({ label: "Timezone", value: esc(config.timezone), sub: "day boundaries" })}
   </div>
   <div class="grid g2" style="margin-top:16px">
     ${card({ title: "Required headers", body: table({
@@ -684,7 +687,7 @@ async function renderAttribution(host) {
     ${card({ title: "Install the client", body: `<div class="stack" style="gap:12px">
       ${installStep("OpenCode", "Install the router-tags plugin from <span class=\"mono\">integrations/opencode</span>. It adds every header and snapshots git state automatically.")}
       ${installStep("Git hook", `Run <span class="mono">curl -fsSL …/integrations/git/install-hook.sh | sh</span> inside a repository. Commits are queued offline and retried.`)}
-      ${installStep("VS Code", `Install the official WakaTime extension, point its API URL at <span class="mono">${config.public_url || location.origin}</span>, and use an editor key.`)}
+      ${installStep("VS Code", `Install the official WakaTime extension, point its API URL at <span class="mono">${esc(config.public_url || location.origin)}</span>, and use an editor key.`)}
     </div>` })}
   </div>
   <div style="margin-top:16px">${card({ title: "Missing attribution", body: rejectedTable.html, flush: true })}</div>`;
@@ -701,7 +704,9 @@ async function renderRuntime(host) {
     api.get("/refresh"),
     fetch("/healthz").then((response) => response.ok ? response.json() : { status: "unavailable" }).catch(() => ({ status: "unreachable" })),
   ]);
-  const configRows = Object.entries(config).map(([key, value]) => [`<span class="mono">${key}</span>`, `<span class="mono">${String(value)}</span>`]);
+  const configRows = Object.entries(config).map(([key, value]) => [
+    `<span class="mono">${esc(key)}</span>`, `<span class="mono">${esc(String(value))}</span>`,
+  ]);
   host.innerHTML = `
   <div class="grid g-side">
     ${card({ title: "Runtime", meta: health.status || "unknown", body: table({
@@ -715,10 +720,10 @@ async function renderRuntime(host) {
   </div>
   <div style="margin-top:16px">${card({ title: "Refresh runs", body: table({
     columns: [{ label: "Source" }, { label: "Status" }, { label: "Started" }, { label: "Finished" }, { label: "Counts" }],
-    rows: (refresh.runs || []).map((run) => [run.source,
+    rows: (refresh.runs || []).map((run) => [esc(run.source),
       run.status === "ok" ? pill("ok", "good") : pill(run.status, "bad"),
       dateTime(run.started_at), dateTime(run.finished_at),
-      `<span class="mono">${JSON.stringify(run.counts || {})}</span>`]),
+      `<span class="mono">${esc(JSON.stringify(run.counts || {}))}</span>`]),
     compact: true, empty: empty({ title: "No refresh runs yet" }),
   }).html, flush: true })}</div>`;
   host.querySelector("#do-refresh").addEventListener("click", async () => {

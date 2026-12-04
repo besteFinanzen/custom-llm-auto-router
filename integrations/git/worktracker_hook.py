@@ -280,7 +280,7 @@ _LAST_CHECK: tuple[int, dict] | None = None
 
 
 class _Console:
-    """Prompt on the controlling terminal, so `curl | sh` keeps working."""
+    """Prompt on the controlling terminal, so a piped invocation can still prompt."""
 
     def __init__(self, stream: TextIO) -> None:
         self.stream = stream

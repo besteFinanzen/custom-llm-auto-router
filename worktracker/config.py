@@ -32,6 +32,15 @@ class Settings:
     public_url: str = ""
     router_api_key: str = ""
     router_api_keys: str = ""
+    # Security knobs.  ``allow_open`` keeps the historical open mode available
+    # for local development only; ``setup_token`` is the one-time credential
+    # required to claim a remote deployment; ``allowed_hosts`` is the Host
+    # allowlist used when building absolute share URLs without TRACKER_PUBLIC_URL.
+    allow_open: bool = False
+    setup_token: str = ""
+    allowed_hosts: str = ""
+    trusted_proxies: str = ""
+    router_allow_open: bool = False
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -62,6 +71,11 @@ class Settings:
             public_url=(os.environ.get("TRACKER_PUBLIC_URL") or "").rstrip("/"),
             router_api_key=os.environ.get("ROUTER_API_KEY", ""),
             router_api_keys=os.environ.get("ROUTER_API_KEYS", ""),
+            allow_open=_bool("TRACKER_ALLOW_OPEN", False),
+            setup_token=os.environ.get("TRACKER_SETUP_TOKEN", ""),
+            allowed_hosts=os.environ.get("TRACKER_ALLOWED_HOSTS", ""),
+            trusted_proxies=os.environ.get("TRACKER_TRUSTED_PROXIES", ""),
+            router_allow_open=_bool("ROUTER_ALLOW_OPEN", False),
         )
 
     @property

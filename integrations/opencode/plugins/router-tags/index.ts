@@ -1,8 +1,15 @@
-import { Plugin } from "@opencode/plugin"
+import { Plugin, Provider } from "@opencode/plugin"
 import { hostname } from "node:os"
 import * as path from "node:path"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
+import {
+  PROVIDER_NAME,
+  PROVIDER_PACKAGE,
+  RouterDiscovery,
+  parseRouterOptions,
+  resolveApiKey,
+} from "./discovery.js"
 import {
   COMMIT_LOG_FORMAT,
   CommitWatcher,
@@ -140,6 +147,58 @@ async function post(pathname: string, body: unknown): Promise<void> {
 export default Plugin.define({
   id: "router-tags",
   async setup(ctx) {
+    // 0. dynamic `router` provider: mirror the gateway's /v1/models inventory.
+    // Provider transforms are synchronous, so the inventory is fetched and
+    // cached first; `ctx.provider.reload()` re-runs the transform afterwards.
+    const routerOptions = parseRouterOptions(ctx.options)
+    const discovery = new RouterDiscovery(routerOptions)
+    const routerProviderID = Provider.ID.make(routerOptions.providerID)
+
+    const providerInfo = (): Provider.Info => {
+      const apiKey = resolveApiKey(routerOptions)
+      return {
+        ...Provider.Info.empty(routerProviderID),
+        name: PROVIDER_NAME,
+        activation: "enabled",
+        package: PROVIDER_PACKAGE,
+        settings: {
+          baseURL: discovery.apiBaseURL,
+          // `false` tells the OpenAI-compatible provider to send no key for an
+          // unauthenticated gateway; an absent key would trigger an auth prompt.
+          apiKey: apiKey ?? false,
+        },
+      }
+    }
+
+    const providerRegistration = await ctx.provider.transform((editor) => {
+      const info = providerInfo()
+      if (editor.get(routerProviderID)) {
+        editor.update(routerProviderID, (provider) => {
+          provider.name = info.name
+          provider.activation = info.activation
+          provider.package = info.package
+          provider.settings = info.settings
+        })
+        editor.models.set(routerProviderID, discovery.current())
+      } else {
+        editor.add({ info, models: discovery.current() })
+      }
+    })
+
+    let refreshing = false
+    const refreshInventory = async () => {
+      if (refreshing) return
+      refreshing = true
+      try {
+        if (await discovery.refresh()) await ctx.provider.reload()
+      } catch {
+        /* keep the last good inventory: discovery already ignores failures */
+      } finally {
+        refreshing = false
+      }
+    }
+    void refreshInventory()
+
     const watcher = new CommitWatcher()
     const fingerprints = new Map<string, string>()
     const identities: IdentityCache = new Map()
@@ -268,5 +327,18 @@ export default Plugin.define({
         /* host shut down */
       }
     })()
+
+    // 5. keep the model inventory fresh; 0 disables the periodic refresh.
+    let timer: ReturnType<typeof setInterval> | undefined
+    if (routerOptions.refreshSeconds > 0) {
+      timer = setInterval(() => void refreshInventory(), routerOptions.refreshSeconds * 1_000)
+      timer.unref?.()
+    }
+
+    return async () => {
+      if (timer) clearInterval(timer)
+      controller.abort()
+      await providerRegistration.dispose()
+    }
   },
 })

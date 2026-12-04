@@ -1,0 +1,195 @@
+"""Unit tests for canonical model grouping, slugs, aliases and /v1/models entries."""
+from __future__ import annotations
+
+import pathlib
+
+from catalog import Model, Provider
+from model_index import ModelIndex
+from selector import Ranks
+from state import State
+
+PRESETS = {
+    "low": {"max_cost": 0.0, "min_context": 0, "require_tools": False,
+            "weights": {}},
+    "medium": {"max_cost": 10.0, "min_context": 0, "require_tools": False,
+               "weights": {}},
+}
+
+
+def _model(model_id: str, provider: str, upstream: str, **kw) -> Model:
+    cfg = {"id": model_id, "provider": provider, "upstream": upstream,
+           "cost_in": kw.pop("cost_in", 1.0), "cost_out": kw.pop("cost_out", 1.0)}
+    cfg.update(kw)
+    return Model(cfg)
+
+
+def _index(tmp_path: pathlib.Path, models: list[Model], *,
+           presets: dict | None = None,
+           providers: dict | None = None) -> ModelIndex:
+    return ModelIndex(
+        {model.id: model for model in models},
+        presets if presets is not None else PRESETS,
+        Ranks(tmp_path / "ranks"),
+        providers=providers,
+    )
+
+
+def test_groups_same_last_segment_across_providers(tmp_path):
+    cheap = _model("pa/flash", "pa", "vendor/flash", cost_in=1, cost_out=1)
+    pricey = _model("pb/flash", "pb", "other/flash", cost_in=2, cost_out=2)
+
+    index = _index(tmp_path, [pricey, cheap])
+
+    assert set(index.canonical_groups) == {"flash"}
+    assert [m.id for m in index.canonical_groups["flash"]] == ["pa/flash", "pb/flash"]
+    assert index.canonical_by_model == {"pa/flash": "flash", "pb/flash": "flash"}
+    assert index.resolve("flash") == {"kind": "canonical", "requested": "flash",
+                                      "canonical": "flash"}
+
+
+def test_preset_name_collision_uses_vendor_prefix(tmp_path):
+    model = _model("e-infra/coder", "e_infra", "coder")
+
+    index = _index(tmp_path, [model], presets={"coder": PRESETS["medium"]})
+
+    assert "coder" not in index.canonical_groups
+    assert "e_infra--coder" in index.canonical_groups
+    assert index.resolve("coder")["kind"] == "preset"
+
+
+def test_explicit_canonical_groups_and_encodes_path(tmp_path):
+    first = _model("a/one", "a", "one", canonical="deepseek/deepseek-v4.1-flash")
+    second = _model("b/two", "b", "two", canonical="deepseek/deepseek-v4.1-flash")
+
+    index = _index(tmp_path, [first, second])
+
+    slug = "deepseek-v4.1-flash"
+    assert slug in index.canonical_groups
+    assert {m.id for m in index.canonical_groups[slug]} == {"a/one", "b/two"}
+    assert "/" not in slug
+
+
+def test_alias_only_model_is_not_canonical(tmp_path):
+    model = _model("openrouter/free", "openrouter", "openrouter/free", alias_only=True)
+
+    index = _index(tmp_path, [model])
+
+    assert "free" not in index.canonical_groups
+    assert "openrouter/free" in index.aliases
+    assert index.resolve("openrouter/free")["kind"] == "alias"
+
+
+def test_candidates_order_cost_then_priority_then_seed(tmp_path):
+    cheap = _model("p/cheap", "p", "vendor/flash", cost_in=1, cost_out=1, seed_rank=1)
+    priority = _model("q/priority", "q", "other/flash", cost_in=1, cost_out=1, seed_rank=1)
+    seeded = _model("r/seeded", "r", "third/flash", cost_in=1, cost_out=1, seed_rank=9)
+    providers = {
+        "p": Provider("p", {"base_url": "http://example", "priority": 0}),
+        "q": Provider("q", {"base_url": "http://example", "priority": 5}),
+        "r": Provider("r", {"base_url": "http://example", "priority": 0}),
+    }
+
+    index = _index(tmp_path, [cheap, priority, seeded], providers=providers)
+    models, rejected = index.candidates("flash", State(tmp_path / "state"))
+
+    assert rejected == []
+    assert [m.id for m in models] == ["q/priority", "r/seeded", "p/cheap"]
+
+
+def test_alias_candidates_are_strict(tmp_path):
+    cheap = _model("pa/flash", "pa", "vendor/flash", cost_in=0, cost_out=0)
+    pricey = _model("pb/flash", "pb", "other/flash", cost_in=9, cost_out=9)
+
+    index = _index(tmp_path, [cheap, pricey])
+    models, _ = index.candidates("pb/flash", State(tmp_path / "state"))
+
+    assert index.resolve("pb/flash")["kind"] == "alias"
+    assert [m.id for m in models] == ["pb/flash"]
+
+
+def test_candidates_apply_context_and_tools(tmp_path):
+    small = _model("a/flash", "a", "x/flash", context=8000, tools=True)
+    large = _model("b/flash", "b", "y/flash", context=200000, tools=False)
+    index = _index(tmp_path, [small, large])
+    state = State(tmp_path / "state")
+
+    models, rejected = index.candidates("flash", state, required_context=100000)
+    assert [m.id for m in models] == ["b/flash"]
+    assert any(item["id"] == "a/flash" and "context too small" in item["reason"]
+               for item in rejected)
+
+    models, rejected = index.candidates("flash", state, required_context=0,
+                                        require_tools=True)
+    assert [m.id for m in models] == ["a/flash"]
+    assert any(item["id"] == "b/flash" and "tool" in item["reason"]
+               for item in rejected)
+
+
+def test_list_models_orders_and_exposes_router_metadata(tmp_path):
+    paid = _model("pa/flash", "pa", "vendor/flash", cost_in=1, cost_out=1)
+    free = _model("openrouter/free", "openrouter", "openrouter/free", alias_only=True)
+    index = _index(tmp_path, [paid, free])
+    estimates = {
+        "low": {"candidates": 0, "top_model": None},
+        "medium": {"candidates": 1, "top_model": "pa/flash",
+                   "approx_cost_per_1m": 1.0, "max_cost": 10.0},
+    }
+
+    data = index.list_models(State(tmp_path / "state"),
+                             preset_estimates=estimates, created=7)
+
+    ids = [entry["id"] for entry in data]
+    assert ids == ["low", "medium", "flash", "openrouter/free", "pa/flash"]
+    assert len(ids) == len(set(ids))
+    by_id = {entry["id"]: entry for entry in data}
+    for entry in data:
+        assert entry["object"] == "model"
+        assert entry["created"] == 7
+        assert entry["owned_by"]
+        assert entry["router"]
+    assert by_id["low"]["router"]["kind"] == "preset"
+    assert by_id["low"]["router"]["available"] is False
+    assert by_id["medium"]["router"]["preset_estimate"]["max_cost"] == 10.0
+
+    canonical = by_id["flash"]["router"]
+    assert canonical["kind"] == "canonical"
+    assert canonical["canonical"] == "flash"
+    assert canonical["provider"] == "pa"
+    assert canonical["upstream"] == "vendor/flash"
+    for key in ("cost_in", "cost_out", "blended_cost", "context", "output",
+                "tools", "image", "source", "available"):
+        assert key in canonical
+
+    alias = by_id["openrouter/free"]["router"]
+    assert alias["kind"] == "alias"
+    assert alias["canonical"] is None
+    assert alias["provider"] == "openrouter"
+
+
+def test_resolve_precedence_and_unknown(tmp_path):
+    model = _model("pa/low", "pa", "low")
+    index = _index(tmp_path, [model], presets={"low": PRESETS["low"]})
+
+    assert index.resolve("low")["kind"] == "preset"
+    assert index.resolve("router/low")["kind"] == "preset"
+    assert index.resolve("direct/pa/up")["kind"] == "direct"
+    assert index.resolve("nope") is None
+
+
+def test_real_catalog_slugs_never_contain_slash_or_shadow_presets():
+    import tempfile
+
+    from catalog import Catalog
+
+    root = pathlib.Path(__file__).resolve().parents[1]
+    catalog = Catalog.load(root / "catalog.yaml")
+    index = ModelIndex(catalog.models, catalog.presets, Ranks(pathlib.Path(tempfile.mkdtemp())),
+                       providers=catalog.providers, policy=catalog.policy,
+                       blocklist=catalog.blocklist)
+
+    assert index.canonical_groups
+    assert not (set(index.canonical_groups) & set(catalog.presets))
+    assert all("/" not in slug for slug in index.canonical_groups)
+    # openrouter/free is explicitly alias-only in catalog.yaml.
+    assert "openrouter/free" in index.aliases
+    assert "free" not in index.canonical_groups

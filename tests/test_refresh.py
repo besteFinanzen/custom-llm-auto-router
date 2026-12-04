@@ -69,6 +69,20 @@ def test_compose_stores_cache_read_price():
     assert data["cost_cache_in"] == 0.003
 
 
+def test_mdev_record_uses_provider_mdev_mapping():
+    from catalog import Catalog
+
+    catalog = Catalog({"providers": {
+        "acme": {"base_url": "https://acme.example/v1", "mdev_provider": "openrouter"},
+    }})
+    m = _model(mid="acme/model", upstream="acme-model")
+    mdev = {"openrouter": {"models": {
+        "acme-model": {"cost": {"input": 1, "output": 2}},
+    }}}
+    rec = mdev_record(mdev, "acme", m, catalog)
+    assert rec["cost"] == {"input": 1, "output": 2}
+
+
 def test_compose_keeps_paid_prices_for_non_free_models():
     m = _model(mid="openrouter/paid", upstream="vendor/model")
     old = {"openrouter/paid": {"data": {"cost_in": 1.5, "cost_out": 2.5}}}

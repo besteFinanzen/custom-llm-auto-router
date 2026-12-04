@@ -23,7 +23,7 @@ import pathlib
 from collections.abc import Mapping
 from typing import Any
 
-from catalog import Catalog, Model
+from catalog import Catalog, Model, Provider
 from state import State
 
 
@@ -163,6 +163,73 @@ def cache_input_cost(model: Model, ranks: Ranks) -> float:
     return float(d.get("cost_in", model.cost_in))
 
 
+def eligibility_reason(
+        model: Model, ranks: Ranks, state: State,
+        providers: Mapping[str, Provider], policy: Mapping,
+        blocklist: set[str], *,
+        cost_ceiling: float | int | None = None,
+        context_floor: int = 0,
+        require_tools: bool = False,
+        job_floors: Mapping[str, float] | None = None,
+        max_latency: float | None = None,
+        min_success: float | None = None,
+        metrics: Mapping[str, Mapping] | None = None) -> str | None:
+    """First routing-policy reason this model is ineligible, or None.
+
+    Shared by preset ranking and canonical/alias routing so every route applies
+    the same disabled/blocklist/context/tools/cooldown/failure/balance checks.
+    Preset-specific limits (max_cost, job floors) are optional and off by default.
+    """
+    prov = providers[model.provider]
+    cost_in, cost_out, context, tools = effective(model, ranks)
+    observed = (metrics or {}).get(model.id) or {}
+    if model.id in blocklist:
+        return "blocklisted"
+    if not model.enabled:
+        return "model disabled in catalog"
+    if not prov.enabled:
+        return (f"provider disabled (missing {prov.api_key_env})"
+                if prov.api_key_env and not prov.api_key else "provider disabled in catalog")
+    if cost_ceiling is not None and blended_cost(cost_in, cost_out) > float(cost_ceiling):
+        return (f"over cost ceiling "
+                f"({blended_cost(cost_in, cost_out):.2f} > {cost_ceiling})")
+    if context < context_floor:
+        return (f"context too small ({context} < required {context_floor}: "
+                "prompt + output reserve)")
+    if require_tools and not tools:
+        return "no tool calling"
+    if job_floors:
+        missing = next((f"{key}={_component(model, ranks, key)} < {value}"
+                        for key, value in job_floors.items()
+                        if (_component(model, ranks, key) or 0.0) < value
+                        and _component(model, ranks, key) is not None), None)
+        if missing:
+            return f"below job score floor ({missing})"
+    # Job latency/success floors need enough samples to mean anything;
+    # below the minimum the model is judged on other criteria only.
+    enough = int(observed.get("rt_requests") or 0) >= JOB_METRIC_MIN_SAMPLES
+    if (max_latency is not None and enough
+            and observed.get("rt_latency_p95_ms") is not None
+            and float(observed["rt_latency_p95_ms"]) > float(max_latency)):
+        return (f"latency p95 {float(observed['rt_latency_p95_ms']):.0f}ms "
+                f"> {float(max_latency):.0f}ms")
+    if (min_success is not None and enough
+            and observed.get("rt_success_rate") is not None
+            and float(observed["rt_success_rate"]) < float(min_success) * 100):
+        return (f"success rate {float(observed['rt_success_rate']):.1f}% "
+                f"< {float(min_success) * 100:.1f}%")
+    if (rem := state.cooldown_remaining(model.id)) > 0:
+        return f"cooling down ({rem:.0f}s left)"
+    failures = policy.get("failures") or {}
+    if failures.get("enabled", True) and state.is_model_failed(model.id, failures):
+        return "model excluded after consecutive failures"
+    if failures.get("enabled", True) and state.is_provider_failed(model.provider, failures):
+        return f"provider {model.provider} excluded after consecutive failures"
+    if not (state.balance_any(model.provider) or {}).get("ok", True):
+        return "balance exhausted"
+    return None
+
+
 def _text_length(value: Any) -> int:
     if isinstance(value, str):
         return len(value)
@@ -253,7 +320,6 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
     constraints.  `required_context` is the estimated prompt + output reserve.
     """
     preset = _preset_for_job(catalog.presets[preset_name], job)
-    failures = catalog.policy.get("failures") or {}
     source = models if models is not None else catalog.models
     floors = {str(k): float(v) for k, v in (job or {}).get("min_scores", {}).items()}
     max_latency = (job or {}).get("max_latency_p95_ms")
@@ -268,57 +334,19 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
     chosen: list[tuple[float, float, Model]] = []
     rejected: list[dict] = []
     for m in source.values():
-        reason = None
-        prov = catalog.providers[m.provider]
-        cost_in, cost_out, context, tools = effective(m, ranks)
-        observed = (metrics or {}).get(m.id) or {}
-        if m.id in catalog.blocklist:
-            reason = "blocklisted"
-        elif not m.enabled:
-            reason = "model disabled in catalog"
-        elif not prov.enabled:
-            reason = (f"provider disabled (missing {prov.api_key_env})"
-                      if prov.api_key_env and not prov.api_key else "provider disabled in catalog")
-        elif blended_cost(cost_in, cost_out) > float(preset["max_cost"]):
-            reason = f"over cost ceiling ({blended_cost(cost_in, cost_out):.2f} > {preset['max_cost']})"
-        elif context < context_floor:
-            reason = (f"context too small ({context} < required {context_floor}: "
-                      "prompt + output reserve)")
-        elif preset.get("require_tools") and not tools:
-            reason = "no tool calling"
-        if reason is None and floors:
-            missing = next((f"{key}={_component(m, ranks, key)} < {value}"
-                            for key, value in floors.items()
-                            if (_component(m, ranks, key) or 0.0) < value
-                            and _component(m, ranks, key) is not None), None)
-            if missing:
-                reason = f"below job score floor ({missing})"
-        # Job latency/success floors need enough samples to mean anything;
-        # below the minimum the model is judged on other criteria only.
-        enough = int(observed.get("rt_requests") or 0) >= JOB_METRIC_MIN_SAMPLES
-        if (reason is None and max_latency is not None and enough
-                and observed.get("rt_latency_p95_ms") is not None
-                and float(observed["rt_latency_p95_ms"]) > float(max_latency)):
-            reason = (f"latency p95 {float(observed['rt_latency_p95_ms']):.0f}ms "
-                      f"> {float(max_latency):.0f}ms")
-        if (reason is None and min_success is not None and enough
-                and observed.get("rt_success_rate") is not None
-                and float(observed["rt_success_rate"]) < float(min_success) * 100):
-            reason = (f"success rate {float(observed['rt_success_rate']):.1f}% "
-                      f"< {float(min_success) * 100:.1f}%")
-        if reason is None and (rem := state.cooldown_remaining(m.id)) > 0:
-            reason = f"cooling down ({rem:.0f}s left)"
-        if (reason is None and failures.get("enabled", True)
-                and state.is_model_failed(m.id, failures)):
-            reason = "model excluded after consecutive failures"
-        if (reason is None and failures.get("enabled", True)
-                and state.is_provider_failed(m.provider, failures)):
-            reason = f"provider {m.provider} excluded after consecutive failures"
-        if reason is None and not (state.balance_any(m.provider) or {}).get("ok", True):
-            reason = "balance exhausted"
+        reason = eligibility_reason(
+            m, ranks, state, catalog.providers, catalog.policy, catalog.blocklist,
+            cost_ceiling=preset.get("max_cost"),
+            context_floor=context_floor,
+            require_tools=bool(preset.get("require_tools")),
+            job_floors=floors or None,
+            max_latency=max_latency,
+            min_success=min_success,
+            metrics=metrics)
         if reason:
             rejected.append({"id": m.id, "reason": reason})
         else:
+            cost_in, cost_out, _, _ = effective(m, ranks)
             chosen.append((score(m, preset, ranks, job),
                            blended_cost(cost_in, cost_out), m))
     # highest rank first; ties -> cheaper first

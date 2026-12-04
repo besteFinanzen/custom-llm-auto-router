@@ -1,4 +1,7 @@
-import { esc, attr, usdCompact, compact, dayLabel, weekLabel, monthLabel, pct, isoDay } from "./lib.js";
+import {
+  esc, attr, html as htmlTag, isSafeHtml, usdCompact, compact, dayLabel, weekLabel,
+  monthLabel, pct, isoDay,
+} from "./lib.js";
 
 export function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
@@ -6,8 +9,11 @@ export function el(tag, attrs = {}, ...children) {
     if (value === undefined || value === null || value === false) continue;
     if (key === "class") node.className = value;
     else if (key === "text") node.textContent = value;
-    else if (key === "html") node.innerHTML = value;
-    else if (key === "dataset") Object.assign(node.dataset, value);
+    else if (key === "html") {
+      if (isSafeHtml(value)) node.innerHTML = value.toString();
+      else if (value instanceof Node) node.append(value);
+      else node.textContent = String(value);
+    } else if (key === "dataset") Object.assign(node.dataset, value);
     else if (key.startsWith("on") && typeof value === "function") {
       node.addEventListener(key.slice(2).toLowerCase(), value);
     } else if (key === "value") node.value = value;
@@ -75,7 +81,11 @@ export function modal({ title, subtitle = "", body = "", actions = [], onClose }
         subtitle ? el("div", { class: "sub", text: subtitle }) : null)),
     el("button", { class: "icon-btn", "aria-label": "Close", onclick: close }, "✕"));
   dialog.append(head);
-  dialog.append(el("div", { class: "modal-body", html: body }));
+  const bodyNode = el("div", { class: "modal-body" });
+  if (body instanceof Node) bodyNode.append(body);
+  else if (isSafeHtml(body)) bodyNode.innerHTML = body.toString();
+  else if (body !== null && body !== undefined && body !== "") bodyNode.textContent = String(body);
+  dialog.append(bodyNode);
   if (actions.length) {
     const foot = el("div", { class: "modal-foot" });
     for (const action of actions) {
@@ -101,7 +111,7 @@ export function confirmDialog({ title, body = "", confirmLabel = "Confirm", dang
   return new Promise((resolve) => {
     modal({
       title,
-      body: `<p class="muted">${esc(body)}</p>`,
+      body: htmlTag`<p class="muted">${body}</p>`,
       actions: [
         { label: "Cancel", onClick: () => resolve(false) },
         { label: confirmLabel, class: danger ? "danger" : "primary", onClick: () => resolve(true) },
@@ -112,6 +122,9 @@ export function confirmDialog({ title, body = "", confirmLabel = "Confirm", dang
 }
 
 // ------------------------------------------------------------------ blocks
+// Text fields (`title`, `eyebrow`) are escaped here. `subtitle` and `actions`
+// are trusted markup: build them with `html`/`raw`, and call `esc()`/`attr()`
+// on any request, git or catalog value before interpolating it.
 export function pageHead({ title, subtitle = "", actions = "", eyebrow = "" }) {
   return `<div class="page-head">
     <div class="titles">
@@ -123,10 +136,12 @@ export function pageHead({ title, subtitle = "", actions = "", eyebrow = "" }) {
   </div>`;
 }
 
+// `title` and `meta` are escaped text. `actions`, `body` and `note` are trusted
+// markup, so callers must escape server data (or use the `html` template).
 export function card({ title = "", meta = "", actions = "", body = "", flush = false,
   href = "", note = "", class: klass = "" } = {}) {
   const head = title || meta || actions
-    ? `<div class="card-head"><h2>${esc(title)}</h2>${meta ? `<span class="meta">${meta}</span>` : ""}
+    ? `<div class="card-head"><h2>${esc(title)}</h2>${meta ? `<span class="meta">${esc(meta)}</span>` : ""}
        ${actions ? `<div class="actions">${actions}</div>` : ""}</div>`
     : "";
   const inner = `<div class="card-body${flush ? " flush" : ""}">${body}</div>`;
@@ -136,6 +151,8 @@ export function card({ title = "", meta = "", actions = "", body = "", flush = f
   return `<div class="card ${klass}">${head}${inner}${note ? `<div class="card-note">${note}</div>` : ""}</div>`;
 }
 
+// `label` and the tooltip `title` are escaped. `value`, `sub` and `spark` may
+// contain markup, so escape dynamic text before passing it in.
 export function stat({ label, value, sub = "", href = "", tone = "", spark = "", title = "" }) {
   const body = `<div class="label">${esc(label)}</div>
     <div class="value">${value}</div>
@@ -166,6 +183,7 @@ export function ring(value, tone = "", size = "") {
   return `<span class="ring ${tone} ${size}" style="--pct:${width}" role="img" aria-label="${pct(width)}"></span>`;
 }
 
+// `sub` and `action` are trusted markup; escape any request or git value first.
 export function empty({ title = "Nothing here yet", sub = "", action = "", icon = "∅" } = {}) {
   return `<div class="empty">
     <div class="e-mark">${esc(icon)}</div>
@@ -189,6 +207,9 @@ export function errorBox(error, retry = "") {
 }
 
 // ------------------------------------------------------------------ tables
+// Column labels, hrefs and row keys are escaped. Cell contents are trusted
+// markup, so a caller rendering a project, branch, model or commit must pass
+// `esc(value)` (or a `SafeHtml` fragment) rather than a raw string.
 export function table({ columns = [], rows = [], empty: emptyState = "", compact = false,
   onRow = null, rowKey = null } = {}) {
   if (!rows.length) {
@@ -196,7 +217,7 @@ export function table({ columns = [], rows = [], empty: emptyState = "", compact
       onRow: null };
   }
   const head = columns.map((column) =>
-    `<th class="${column.num ? "num" : ""} ${column.tight ? "tight" : ""}">${column.label ?? ""}</th>`).join("");
+    `<th class="${column.num ? "num" : ""} ${column.tight ? "tight" : ""}">${esc(column.label ?? "")}</th>`).join("");
   const body = rows.map((row, index) => {
     const cells = Array.isArray(row) ? row : row.cells;
     const clickable = Boolean((row && row.href) || onRow);
@@ -251,6 +272,7 @@ export function bindSegmented(host, onPick) {
   });
 }
 
+// `control` and `hint` are trusted markup; callers escape dynamic values.
 export function field(label, control, hint = "") {
   return `<div class="field"><label>${esc(label)}</label>${control}
     ${hint ? `<span class="hint">${hint}</span>` : ""}</div>`;
@@ -403,7 +425,7 @@ export function heatmap(cells, options = {}) {
       const cell = cellsForDay.find((item) => Number(item.hour) === hour) || {};
       const value = Number(cell[valueKey] || 0);
       return `<div class="c" style="background:${value ? tint(value, max) : "var(--raised)"}"
-        title="${label} ${hour}:00 · ${format(value)} · ${usdCompact(cell.cost)} · ${cell.requests || 0} req"></div>`;
+        title="${attr(`${label} ${hour}:00 · ${format(value)} · ${usdCompact(cell.cost)} · ${cell.requests || 0} req`)}"></div>`;
     }).join("");
     return `<div class="d">${label[0]}</div>${cols}`;
   }).join("");
@@ -432,7 +454,7 @@ export function calendarGrid(cells, { hrefFor = null } = {}) {
       const bg = cell ? (value ? tint(value, max) : "var(--raised)") : "transparent";
       const href = hrefFor && cell ? hrefFor(cell) : "";
       column.push(`<div class="c" style="background:${bg}" ${href ? `data-href="${attr(href)}"` : ""}
-        title="${key}${cell ? ` · ${usdCompact(cell.cost)} · ${cell.requests || 0} req · ${compact(cell.tokens)} tok` : " · no activity"}"></div>`);
+        title="${attr(`${key}${cell ? ` · ${usdCompact(cell.cost)} · ${cell.requests || 0} req · ${compact(cell.tokens)} tok` : " · no activity"}`)}"></div>`);
     }
     weeks.push(`<div class="col">${column.join("")}</div>`);
     cursor.setDate(cursor.getDate() + 7);
@@ -447,6 +469,8 @@ export function calendarGrid(cells, { hrefFor = null } = {}) {
 // ------------------------------------------------------------------ inspector
 let inspectorReturnFocus = null;
 
+// `title` is escaped here. `subtitle`, `body` and `actions` are trusted markup:
+// callers must escape request, commit, session and attribution data first.
 export function openInspector({ title, subtitle = "", body = "", actions = "", onMount } = {}) {
   const panel = document.getElementById("inspector");
   const scrim = document.getElementById("scrim");
@@ -487,9 +511,18 @@ export function closeInspector() {
   if (inspectorReturnFocus && inspectorReturnFocus.focus) inspectorReturnFocus.focus();
 }
 
-export function kv(pairs) {
-  return `<dl class="kv">${pairs.map(([key, value]) =>
-    `<dt>${esc(key)}</dt><dd>${value ?? "—"}</dd>`).join("")}</dl>`;
+// Values are escaped by default. Pass a `SafeHtml` fragment for developer
+// markup, or set `trusted` only for markup that is already known safe.
+export function kv(pairs, { trusted = false } = {}) {
+  return `<dl class="kv">${pairs.map(([key, value]) => {
+    let cell = "—";
+    if (value !== null && value !== undefined && value !== "") {
+      if (trusted) cell = String(value);
+      else if (isSafeHtml(value)) cell = value.toString();
+      else cell = esc(value);
+    }
+    return `<dt>${esc(key)}</dt><dd>${cell}</dd>`;
+  }).join("")}</dl>`;
 }
 
 export function toneFor(status) {

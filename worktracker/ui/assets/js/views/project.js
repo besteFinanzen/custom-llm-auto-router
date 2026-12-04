@@ -7,7 +7,7 @@ import {
 import {
   usd, compact, dur, ago, pct, integer, budgetTone, budgetLabel, projectPath,
   rangeDays, dayLabel, weekLabel, monthLabel, dateTime, dateShort, shortKey, qs,
-  sharePath, addDays, isoDay, bucketCells,
+  sharePath, addDays, isoDay, bucketCells, esc, attr, html as htmlTag, raw,
 } from "../lib.js";
 import { navigate } from "../router.js";
 
@@ -36,7 +36,7 @@ async function openCommit(key, sha, reload) {
   try {
     const detail = await api.get(`/commit?key=${encodeURIComponent(key)}&sha=${encodeURIComponent(sha)}`);
     const usageRows = (detail.usage || []).map((item) => [
-      `<span class="mono">${item.model || "—"}</span>`,
+      `<span class="mono">${esc(item.model || "—")}</span>`,
       `<span class="num">${compact((item.tokens_in || 0) + (item.tokens_out || 0))}</span>`,
       `<span class="num">${usd(item.cost_usd)}</span>`,
       `<span class="muted">${dateTime(item.ts)}</span>`,
@@ -48,7 +48,7 @@ async function openCommit(key, sha, reload) {
     });
     openInspector({
       title: (detail.message || detail.sha || "Commit").split("\n")[0],
-      subtitle: `<span class="mono">${(detail.sha || sha).slice(0, 10)}</span> · ${detail.branch || "no branch"} · ${dateTime(detail.committed_at)}`,
+      subtitle: `<span class="mono">${esc((detail.sha || sha).slice(0, 10))}</span> · ${esc(detail.branch || "no branch")} · ${esc(dateTime(detail.committed_at))}`,
       body: `
         <div class="stat-grid" style="grid-template-columns:repeat(2,1fr)">
           ${stat({ label: "AI cost", value: usd(detail.ai_cost || 0) })}
@@ -102,14 +102,14 @@ async function openFeature(featureId, days, bucket = "day") {
     });
     const branches = table({
       columns: [{ label: "Branch" }, { label: "Requests", num: true }, { label: "Cost", num: true }],
-      rows: data.branches.map((row) => [`<span class="mono">${row.name}</span>`,
+      rows: (data.branches || []).map((row) => [`<span class="mono">${esc(row.name)}</span>`,
         `<span class="num">${integer(row.requests)}</span>`, `<span class="num">${usd(row.cost)}</span>`]),
       compact: true,
       empty: empty({ title: "No branches linked" }),
     });
     openInspector({
       title: feature.name,
-      subtitle: `${feature.slug} · ${(feature.links || []).length} link(s) · ${label.toLowerCase()} buckets`,
+      subtitle: `${esc(feature.slug)} · ${(feature.links || []).length} link(s) · ${label.toLowerCase()} buckets`,
       body: `<div class="stat-grid" style="grid-template-columns:repeat(2,1fr)">
         ${stat({ label: "Spend", value: usd(data.totals.cost), sub: `last ${days} days` })}
         ${stat({ label: "Requests", value: integer(data.totals.requests) })}
@@ -134,7 +134,7 @@ function renderOverview(project, budgetCheck, days, bucket = "day", range = `${d
   const models = table({
     columns: [{ label: "Model" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Cost", num: true }],
     rows: (project.models || []).map((row) => [
-      `<a class="link" href="/models?model=${encodeURIComponent(row.model)}" data-link><span class="mono">${row.model || "—"}</span></a>`,
+      `<a class="link" href="${attr(`/models?model=${encodeURIComponent(row.model)}`)}" data-link><span class="mono">${esc(row.model || "—")}</span></a>`,
       `<span class="num">${integer(row.requests)}</span>`, `<span class="num">${compact(row.tokens)}</span>`,
       `<span class="num">${usd(row.cost)}</span>`]),
     empty: empty({ title: "No models used" }),
@@ -142,14 +142,14 @@ function renderOverview(project, budgetCheck, days, bucket = "day", range = `${d
   const branches = table({
     columns: [{ label: "Branch" }, { label: "Requests", num: true }, { label: "Tokens", num: true },
       { label: "Cost", num: true }, { label: "Last seen" }],
-    rows: (project.branches || []).map((row) => [`<span class="mono">${row.branch || "—"}</span>`,
+    rows: (project.branches || []).map((row) => [`<span class="mono">${esc(row.branch || "—")}</span>`,
       `<span class="num">${integer(row.requests)}</span>`, `<span class="num">${compact(row.tokens)}</span>`,
       `<span class="num">${usd(row.cost)}</span>`, `<span class="muted">${ago(row.last_seen)}</span>`]),
     empty: empty({ title: "No branches" }),
   });
   const files = table({
     columns: [{ label: "File" }, { label: "Touches", num: true }, { label: "+", num: true }, { label: "−", num: true }],
-    rows: (project.files || []).slice(0, 12).map((row) => [`<span class="mono">${row.path}</span>`,
+    rows: (project.files || []).slice(0, 12).map((row) => [`<span class="mono">${esc(row.path)}</span>`,
       `<span class="num">${integer(row.touches)}</span>`, `<span class="num" style="color:var(--good)">${integer(row.additions)}</span>`,
       `<span class="num" style="color:var(--bad)">${integer(row.deletions)}</span>`]),
     compact: true,
@@ -158,14 +158,14 @@ function renderOverview(project, budgetCheck, days, bucket = "day", range = `${d
   const budgetRings = budgets.length ? `<div class="list">${budgets.map((budget) => {
     const tone = budgetTone(budget.pct, budget.warn_pct);
     return `<div class="list-item">
-      <div class="li-main"><div class="li-title">${budget.metric} · ${budget.period}
-        ${budget.branch ? `<span class="pill">${budget.branch}</span>` : ""}</div>
+      <div class="li-main"><div class="li-title">${esc(budget.metric)} · ${esc(budget.period)}
+        ${budget.branch ? `<span class="pill">${esc(budget.branch)}</span>` : ""}</div>
         <div class="li-sub">${usd(budget.used)} of ${budget.metric === "cost" ? usd(budget.limit) : integer(budget.limit)}
           · projected ${pct(budget.projected_pct)}</div></div>
       ${ring(budget.pct, tone)}
     </div>`;
   }).join("")}</div>` : empty({ title: "No budget set", sub: "Add one in the Budgets tab to get alerts before you overspend.",
-    action: `<a class="btn sm" href="${tabHref(project.project.key, "budgets", range)}" data-link>Add a budget</a>` });
+    action: `<a class="btn sm" href="${attr(tabHref(project.project.key, "budgets", range))}" data-link>Add a budget</a>` });
 
   const uncommitted = (project.uncommitted || {}).branches || [];
   const uncommittedCost = uncommitted.reduce((total, row) => total + Number(row.cost || 0), 0);
@@ -201,9 +201,9 @@ function renderCommits(project) {
     columns: [{ label: "Commit" }, { label: "Branch" }, { label: "AI cost", num: true },
       { label: "Tokens", num: true }, { label: "Committed" }],
     rows: (project.commits || []).map((commit) => [
-      `<div class="stack" style="gap:1px"><span class="primary">${(commit.message || "").split("\n")[0] || "(no message)"}</span>
-        <span class="sub mono">${(commit.sha || "").slice(0, 10)}</span></div>`,
-      `<span class="mono">${commit.branch || "—"}</span>`,
+      `<div class="stack" style="gap:1px"><span class="primary">${esc((commit.message || "").split("\n")[0] || "(no message)")}</span>
+        <span class="sub mono">${esc((commit.sha || "").slice(0, 10))}</span></div>`,
+      `<span class="mono">${esc(commit.branch || "—")}</span>`,
       `<span class="num">${usd((commit.ai || {}).cost || 0)}</span>`,
       `<span class="num">${compact((commit.ai || {}).tokens || 0)}</span>`,
       `<span class="muted">${dateTime(commit.committed_at)}</span>`,
@@ -224,10 +224,10 @@ function renderSessions(sessions, project) {
     columns: [{ label: "Session" }, { label: "Branch" }, { label: "Model" }, { label: "Device" },
       { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Cost", num: true }, { label: "Last seen" }],
     rows: sessions.map((session) => [
-      `<span class="mono">${(session.session_id || "—").slice(0, 12)}</span>`,
-      `<span class="mono">${session.branch || "—"}</span>`,
-      `<span class="mono">${session.model || "—"}</span>`,
-      session.device || "—",
+      `<span class="mono">${esc((session.session_id || "—").slice(0, 12))}</span>`,
+      `<span class="mono">${esc(session.branch || "—")}</span>`,
+      `<span class="mono">${esc(session.model || "—")}</span>`,
+      esc(session.device || "—"),
       `<span class="num">${integer(session.requests)}</span>`,
       `<span class="num">${compact(session.tokens)}</span>`,
       `<span class="num">${usd(session.cost)}</span>`,
@@ -239,7 +239,7 @@ function renderSessions(sessions, project) {
       if (!session) return;
       openInspector({
         title: session.session_id || "Session",
-        subtitle: `${project.project.display_name} · ${ago(session.last_seen)}`,
+        subtitle: `${esc(project.project.display_name)} · ${ago(session.last_seen)}`,
         body: kv([
           ["Branch", session.branch || "—"], ["Model", session.model || "—"],
           ["Device", session.device || "—"], ["Tool", session.tool || "—"],
@@ -262,8 +262,8 @@ function renderFeatures(project, features, suggestions, days, bucket = "day", ra
     rows: features.map((feature) => ({
       href: projectPath(project.project.key, { tab: "features", range, bucket: bucket === "day" ? undefined : bucket, feature: feature.slug }),
       cells: [
-        `<div class="stack" style="gap:1px"><span class="primary">${feature.name}</span>
-          <span class="sub mono">${feature.slug}</span></div>`,
+        `<div class="stack" style="gap:1px"><span class="primary">${esc(feature.name)}</span>
+          <span class="sub mono">${esc(feature.slug)}</span></div>`,
         `<span class="num">${integer((feature.links || []).filter((link) => link.kind === "branch").length)}</span>`,
         `<span class="num">${integer((feature.totals || {}).requests || 0)}</span>`,
         `<span class="num">${usd((feature.totals || {}).cost || 0)}</span>`,
@@ -274,10 +274,10 @@ function renderFeatures(project, features, suggestions, days, bucket = "day", ra
     empty: empty({ title: "No features yet", sub: "Create one below, or accept a suggestion built from your branch names." }),
   });
   const suggestionRows = suggestions.map((suggestion) => [
-    `<div class="stack" style="gap:1px"><span class="primary">${suggestion.name}</span>
-      <span class="sub mono">${suggestion.branches.join(", ")}</span></div>`,
+    `<div class="stack" style="gap:1px"><span class="primary">${esc(suggestion.name)}</span>
+      <span class="sub mono">${esc(suggestion.branches.join(", "))}</span></div>`,
     `<span class="num">${usd(suggestion.cost)}</span>`,
-    `<button class="btn sm" data-suggest="${suggestion.slug}">Create</button>`,
+    `<button class="btn sm" data-suggest="${attr(suggestion.slug)}">Create</button>`,
   ]);
   const suggestionTable = table({
     columns: [{ label: "Suggested feature" }, { label: "Spend", num: true }, { label: "" }],
@@ -313,14 +313,14 @@ function renderBudgets(project, check, features, days) {
       { label: "Limit", num: true }, { label: "Burn", num: true }, { label: "Projected", num: true },
       { label: "Enforcement" }, { label: "" }],
     rows: budgets.map((budget) => [
-      budget.branch ? `<span class="mono">${budget.branch}</span>` : `<span class="muted">project-wide</span>`,
-      budget.metric, budget.period,
+      budget.branch ? `<span class="mono">${esc(budget.branch)}</span>` : `<span class="muted">project-wide</span>`,
+      esc(budget.metric), esc(budget.period),
       `<span class="num">${budget.metric === "cost" ? usd(budget.used) : integer(budget.used)}</span>`,
       `<span class="num">${budget.metric === "cost" ? usd(budget.limit) : integer(budget.limit)}</span>`,
       `<div class="row" style="justify-content:flex-end">${pct(budget.pct)} ${ring(budget.pct, budgetTone(budget.pct, budget.warn_pct))}</div>`,
       `<span class="num">${pct(projectedOf(budget))}</span>`,
       budget.hard_block ? pill("hard block", "warn") : pill("warn only"),
-      `<button class="btn sm danger" data-delete="${budget.id}">Delete</button>`,
+      `<button class="btn sm danger" data-delete="${attr(budget.id)}">Delete</button>`,
     ]),
     compact: true,
     empty: empty({ title: "No budgets", sub: "Budgets warn at the threshold and block new requests at 100%." }),
@@ -362,9 +362,9 @@ function shareDialog(project, reload) {
   modal({
     title: "Share this project",
     subtitle: "A read-only link with weekly and monthly intervals. No settings, no other projects.",
-    body: `<div class="stack" style="gap:12px" id="share-body">
-      ${field("Label", `<input id="share-label" placeholder="e.g. for Nik">`)}
-      ${field("Expires", `<input id="share-expires" type="date">`, "Leave empty for no expiry.")}
+    body: htmlTag`<div class="stack" style="gap:12px" id="share-body">
+      ${raw(field("Label", `<input id="share-label" placeholder="e.g. for Nik">`))}
+      ${raw(field("Expires", `<input id="share-expires" type="date">`, "Leave empty for no expiry."))}
       <div class="row"><button class="btn primary" id="share-create">Create link</button></div>
       <div id="share-result"></div>
       <div id="share-list" class="muted">Loading existing links…</div>
@@ -384,7 +384,7 @@ function shareDialog(project, reload) {
       const url = result.share.absolute_url;
       root.querySelector("#share-result").innerHTML = `<div class="field">
         <label>Read-only link</label>
-        <div class="row"><input id="share-url" readonly value="${url.replace(/"/g, "&quot;")}">
+        <div class="row"><input id="share-url" readonly value="${attr(url)}">
         <button class="btn sm" id="share-copy">Copy</button></div>
         <span class="hint">Anyone with this link can see this project's summary, spend, commits and sessions.</span></div>`;
       root.querySelector("#share-copy").addEventListener("click", async () => {
@@ -403,10 +403,10 @@ function shareDialog(project, reload) {
       const host = root.querySelector("#share-list");
       host.innerHTML = shares.length ? `<div class="eyebrow" style="margin:14px 0 6px">Existing links</div>
         <div class="list">${shares.map((share) => `<div class="list-item">
-          <div class="li-main"><div class="li-title mono">${share.prefix}</div>
-          <div class="li-sub">${share.label || "no label"} · created ${dateShort(share.created_at)}
+          <div class="li-main"><div class="li-title mono">${esc(share.prefix)}</div>
+          <div class="li-sub">${esc(share.label || "no label")} · created ${dateShort(share.created_at)}
             ${share.expires_at ? `· expires ${dateShort(share.expires_at)}` : ""}</div></div>
-          <button class="btn sm danger" data-revoke="${share.id}">Revoke</button></div>`).join("")}</div>` : "";
+          <button class="btn sm danger" data-revoke="${attr(share.id)}">Revoke</button></div>`).join("")}</div>` : "";
       host.querySelectorAll("[data-revoke]").forEach((button) => {
         button.addEventListener("click", async () => {
           if (!(await confirmDialog({ title: "Revoke this link?", body: "The URL stops working immediately.", confirmLabel: "Revoke", danger: true }))) return;
@@ -424,9 +424,9 @@ function shareDialog(project, reload) {
 function renameDialog(project, reload) {
   modal({
     title: "Rename project",
-    body: `<div class="stack" style="gap:12px">
-      ${field("Display name", `<input id="rename-name" value="${(project.project.display_name || "").replace(/"/g, "&quot;")}">`)}
-      ${field("Colour", `<input id="rename-color" value="${project.project.color || ""}" placeholder="#7c8cff">`)}
+    body: htmlTag`<div class="stack" style="gap:12px">
+      ${raw(field("Display name", `<input id="rename-name" value="${attr(project.project.display_name || "")}">`))}
+      ${raw(field("Colour", `<input id="rename-color" value="${attr(project.project.color || "")}" placeholder="#7c8cff">`))}
     </div>`,
     actions: [{ label: "Cancel" }, { label: "Save", class: "primary", onClick: async (root) => {
       try {
@@ -477,7 +477,7 @@ export async function render(host, ctx) {
   try {
     project = await api.get(`/project?key=${encodeURIComponent(key)}&days=${days}`);
   } catch (error) {
-    host.innerHTML = pageHead({ title: "Project not found", subtitle: shortKey(key) })
+    host.innerHTML = pageHead({ title: "Project not found", subtitle: esc(shortKey(key)) })
       + errorBox(error, `<a class="btn" href="/projects" data-link>Back to projects</a>`);
     return;
   }
@@ -527,7 +527,7 @@ export async function render(host, ctx) {
   host.innerHTML = pageHead({
     eyebrow: "Project",
     title: project.project.display_name || key,
-    subtitle: `<span class="mono">${key}</span> · ${activeNote} · ${integer(project.totals.commits)} commits${archived ? " · archived" : ""}`,
+    subtitle: `<span class="mono">${esc(key)}</span> · ${activeNote} · ${integer(project.totals.commits)} commits${archived ? " · archived" : ""}`,
     actions: `<div class="row">
       ${showBucket ? bucketSeg.html : ""}
       <a class="btn sm" href="/spend?range=${ctx.range}" data-link>Spend</a>
@@ -565,7 +565,7 @@ export async function render(host, ctx) {
       row.addEventListener("click", () => {
         openInspector({
           title: session.session_id || "Session",
-          subtitle: `${project.project.display_name} · ${ago(session.last_seen)}`,
+          subtitle: `${esc(project.project.display_name)} · ${ago(session.last_seen)}`,
           body: kv([
             ["Branch", session.branch || "—"], ["Model", session.model || "—"],
             ["Device", session.device || "—"], ["Tool", session.tool || "—"],
@@ -588,9 +588,9 @@ export async function render(host, ctx) {
       modal({
         title: "New feature",
         subtitle: "Group branches, commits and sessions under one name.",
-        body: `<div class="stack" style="gap:12px">
-          ${field("Name", `<input id="feature-name" placeholder="Checkout v2">`)}
-          ${field("Branch", `<input id="feature-branch" placeholder="feat/checkout-v2">`, "Optional; you can link more later.")}
+        body: htmlTag`<div class="stack" style="gap:12px">
+          ${raw(field("Name", `<input id="feature-name" placeholder="Checkout v2">`))}
+          ${raw(field("Branch", `<input id="feature-branch" placeholder="feat/checkout-v2">`, "Optional; you can link more later."))}
         </div>`,
         actions: [{ label: "Cancel" }, { label: "Create", class: "primary", onClick: async (root) => {
           const name = root.querySelector("#feature-name").value.trim();

@@ -65,9 +65,18 @@ def _clean_metadata(value: Any, depth: int = 0) -> Any:
     if depth > 3:
         return None
     if isinstance(value, Mapping):
-        blocked = ("prompt", "response", "content", "message", "messages", "text")
-        return {str(k)[:80]: _clean_metadata(v, depth + 1) for k, v in value.items()
-                if not any(word in str(k).lower() for word in blocked)}
+        blocked = ("prompt", "response", "content", "message", "messages", "text",
+                   "token", "secret", "password", "authorization", "api_key",
+                   "apikey", "cookie", "credential", "private")
+        out: dict[str, Any] = {}
+        # Cap the number of keys as well as each value: metadata is operational
+        # context, never a place to smuggle large or secret payloads.
+        for key, item in list(value.items())[:50]:
+            name = str(key)
+            if any(word in name.lower() for word in blocked):
+                continue
+            out[name[:80]] = _clean_metadata(item, depth + 1)
+        return out
     if isinstance(value, (list, tuple)):
         return [_clean_metadata(v, depth + 1) for v in value[:50]]
     if isinstance(value, (str, int, float, bool)) or value is None:
@@ -75,11 +84,70 @@ def _clean_metadata(value: Any, depth: int = 0) -> Any:
     return str(value)[:500]
 
 
+#: Fields that carry a local filesystem path or a git remote and must never be
+#: exposed by the read APIs when ``TRACKER_REDACT_PATHS`` is enabled.
+PATH_FIELDS = frozenset({
+    "project_root", "root_path", "session_directory", "worktree",
+    "repo_root", "repo_remote",
+})
+REDACTED = "[redacted]"
+_ALIAS_PATH_KINDS = frozenset({"root", "remote"})
+
+
+def redact_paths(value: Any, enabled: bool = True) -> Any:
+    """Recursively replace local paths/remotes with a constant placeholder.
+
+    Share links use a strict allowlist instead, but the authenticated read APIs
+    can return project and usage rows directly.  Keeping the redaction here (in
+    the store) covers both the standalone tracker app and the embedded router.
+    """
+    if not enabled:
+        return value
+    if isinstance(value, Mapping):
+        out: dict[Any, Any] = {}
+        for key, item in value.items():
+            name = str(key)
+            if name in PATH_FIELDS and item not in (None, ""):
+                out[key] = REDACTED
+            elif name == "aliases" and isinstance(item, list):
+                out[key] = [_redact_alias(alias) for alias in item]
+            else:
+                out[key] = redact_paths(item, enabled)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [redact_paths(item, enabled) for item in value]
+    if isinstance(value, str) and enabled:
+        if value.startswith(("path:", "/", "~/")):
+            return REDACTED
+        if len(value) > 2 and value[1] == ":" and value[2] in ("\\", "/"):
+            return REDACTED
+    return value
+
+
+def _redact_alias(alias: Any) -> Any:
+    if (isinstance(alias, Mapping) and str(alias.get("kind")) in _ALIAS_PATH_KINDS
+            and alias.get("value") not in (None, "")):
+        return {**alias, "value": REDACTED}
+    if isinstance(alias, str):
+        # ``project_registry`` already redacts root/remote-kind aliases and
+        # deliberately keeps the opaque ``path:/...`` project key.
+        if alias.startswith(("/", "~/")):
+            return REDACTED
+        if len(alias) > 2 and alias[1] == ":" and alias[2] in ("\\", "/"):
+            return REDACTED
+        return alias
+    return redact_paths(alias, True)
+
+
 def normalize_remote(remote: str | None) -> str | None:
-    """Normalise a git remote for stable project identity."""
+    """Normalise a git remote for stable project identity.
+
+    Userinfo, query strings and fragments are discarded so a credential embedded
+    in a remote can never reach storage, the API or a share link.
+    """
     if not remote:
         return None
-    raw = remote.strip()
+    raw = remote.strip().split("?", 1)[0].split("#", 1)[0].strip()
     if not raw:
         return None
     if "://" in raw:
@@ -88,7 +156,7 @@ def normalize_remote(remote: str | None) -> str | None:
         path = parsed.path
     else:
         # scp-like: git@github.com:org/repo.git
-        host_path = raw.split("@", 1)[-1]
+        host_path = raw.rsplit("@", 1)[-1]
         if ":" in host_path:
             host, path = host_path.split(":", 1)
         else:
@@ -98,6 +166,20 @@ def normalize_remote(remote: str | None) -> str | None:
     if path.endswith(".git"):
         path = path[:-4]
     return f"{host}{path}" if host else path.strip("/")
+
+
+def _remote_shorthand(value: str) -> bool:
+    """True for ``git@host:org/repo`` style remotes (not ``path:/...`` keys)."""
+    head = value.split("/", 1)[0]
+    return "@" in head and ":" in head
+
+
+def _clean_project_key(value: str) -> str:
+    """Strip credentials from a project key that is actually a git remote."""
+    key = value.strip()
+    if "://" in key or _remote_shorthand(key):
+        return normalize_remote(key) or key
+    return key
 
 
 def _slug(value: str) -> str:
@@ -182,6 +264,10 @@ class TrackerStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _redact(self, value: Any) -> Any:
+        """Apply ``TRACKER_REDACT_PATHS`` to a read result."""
+        return redact_paths(value, self.settings.redact_paths)
 
     # ------------------------------------------------------------------ schema
     def _init_schema(self) -> None:
@@ -516,7 +602,7 @@ class TrackerStore:
         remote_norm = normalize_remote(remote)
         if not key:
             key = remote_norm or (f"path:{root}" if root else "(unassigned)")
-        key = key.strip()[:512]
+        key = _clean_project_key(key)[:512]
         with self._lock:
             alias = self._conn.execute(
                 "SELECT project_key FROM tracker_project_aliases WHERE value = %s "
@@ -590,9 +676,12 @@ class TrackerStore:
                               (alias["project_key"],))
 
     def project_aliases(self, key: str) -> list[dict]:
-        return self._fetchall(
+        rows = self._fetchall(
             "SELECT id, kind, value, created_at FROM tracker_project_aliases "
             "WHERE project_key = %s ORDER BY kind, value", (key,))
+        if not self.settings.redact_paths:
+            return rows
+        return [_redact_alias(row) for row in rows]
 
     def create_api_key(self, name: str, scope: str, created_by: str,
                        expires_at: dt.datetime | None = None) -> tuple[str, str]:
@@ -874,10 +963,14 @@ class TrackerStore:
             return []
         aliases: dict[str, list[str]] = {}
         for row in self._fetchall(
-                "SELECT project_key, value FROM tracker_project_aliases ORDER BY kind, value"):
-            aliases.setdefault(row["project_key"], []).append(row["value"])
-        return [{**project, "aliases": aliases.get(project["key"], [])}
-                for project in projects]
+                "SELECT project_key, kind, value FROM tracker_project_aliases "
+                "ORDER BY kind, value"):
+            value = row["value"]
+            if self.settings.redact_paths and row["kind"] in _ALIAS_PATH_KINDS:
+                value = REDACTED
+            aliases.setdefault(row["project_key"], []).append(value)
+        return self._redact([{**project, "aliases": aliases.get(project["key"], [])}
+                             for project in projects])
 
     def list_projects(self, days: int = 0, include_archived: bool = False) -> list[dict]:
         self.sync_projects_from_usage()
@@ -933,7 +1026,7 @@ class TrackerStore:
         for item in out:
             for field in ("created_at", "updated_at"):
                 item[field] = _iso(item.get(field))
-        return out
+        return self._redact(out)
 
     # ------------------------------------------------------------------ heartbeats
     _HEARTBEAT_INSERT = """INSERT INTO tracker_heartbeats
@@ -1122,7 +1215,7 @@ class TrackerStore:
         for row in rows:
             row["ts"] = _iso(row["ts"])
             row["day"] = _iso(row["day"])
-        return rows
+        return self._redact(rows)
 
     # ------------------------------------------------------------------ snapshots/tools
     def record_git_snapshot(self, payload: Mapping) -> str:
@@ -1356,7 +1449,7 @@ class TrackerStore:
                 "tokens": int(usage["tokens_in"]) + int(usage["tokens_out"]),
                 "cost": float(usage["cost"]),
             }
-        return rows
+        return self._redact(rows)
 
     def commit_detail(self, project_key: str, sha: str) -> dict | None:
         commit = self._fetchone(
@@ -1375,7 +1468,7 @@ class TrackerStore:
             row["ts"] = _iso(row["ts"])
             row["day"] = _iso(row["day"])
             row["cost_usd"] = float(row["cost_usd"])
-        return {**commit, "usage": usage, "usage_count": len(usage)}
+        return self._redact({**commit, "usage": usage, "usage_count": len(usage)})
 
     def recompute_commit(self, project_key: str, sha: str) -> dict:
         commit = self._fetchone(
@@ -1422,7 +1515,7 @@ class TrackerStore:
             out.append({"branch": None, "since": _iso(unknown_start),
                         "requests": int(value["requests"]), "cost": float(value["cost"]),
                         "tokens": int(value["tokens"])})
-        return {"project_key": project_key, "branches": out}
+        return self._redact({"project_key": project_key, "branches": out})
 
     # ------------------------------------------------------------------ budgets
     def _usage_value(self, project_key: str, branch: str | None, metric: str,
@@ -1671,7 +1764,7 @@ class TrackerStore:
                 "tokens": int(spend["tokens"]) if spend else 0,
                 "cost": float(spend["cost"]) if spend else 0.0,
             }
-        return rows
+        return self._redact(rows)
 
     # ------------------------------------------------------------------ rejected / refresh / stats
     def record_rejected(self, payload: Mapping) -> int:
@@ -1771,11 +1864,12 @@ class TrackerStore:
         else:
             raise ValueError("usage event id must be a UUID string")
         project = payload.get("project_id") or payload.get("project")
+        repo_remote = normalize_remote(payload.get("repo_remote"))
         project_key = None
         if project:
             project_key = self.resolve_project(
                 project, root=payload.get("project_root"),
-                remote=payload.get("repo_remote"))["key"]
+                remote=repo_remote)["key"]
         tokens_in = int(payload.get("tokens_in") or payload.get("in") or 0)
         tokens_out = int(payload.get("tokens_out") or payload.get("out") or 0)
         self._execute(
@@ -1801,7 +1895,7 @@ class TrackerStore:
              payload.get("session_directory"), payload.get("device"), payload.get("tool"),
              payload.get("tool_version"), payload.get("job"), payload.get("agent"),
              payload.get("git_head"), payload.get("git_snapshot_id"),
-             payload.get("repo_remote"), payload.get("ttft_ms"),
+             repo_remote, payload.get("ttft_ms"),
              str(payload.get("outcome") or "success"),
              Jsonb(_clean_metadata(payload.get("metadata") or {}))))
         if project_key:
@@ -1984,7 +2078,7 @@ class TrackerStore:
                       sum(cost_usd) cost, max(model) model
                FROM usage_events""" + clause +
             " GROUP BY session_id ORDER BY last_seen DESC LIMIT 50", params)
-        return {
+        return self._redact({
             "project": {**project, "created_at": _iso(project.get("created_at")),
                         "updated_at": _iso(project.get("updated_at"))},
             "range": {"days": days},
@@ -2002,7 +2096,7 @@ class TrackerStore:
             "uncommitted": self.uncommitted(canonical),
             "budgets": self.list_budgets(canonical),
             "heatmap": self.heatmap(days, canonical),
-        }
+        })
 
     def time_breakdown(self, days: int = 30, project_key: str | None = None) -> dict:
         """Human-only, AI-only and mixed active time from interval unions."""
@@ -2184,7 +2278,7 @@ class TrackerStore:
             row["ai"] = {"requests": int(row.pop("ai_requests")),
                          "tokens": int(row.pop("ai_tokens")),
                          "cost": float(row.pop("ai_cost"))}
-        return rows
+        return self._redact(rows)
 
     def sessions(self, days: int = 30, project_key: str | None = None,
                  limit: int = 100) -> list[dict]:
@@ -2204,7 +2298,7 @@ class TrackerStore:
             row["tokens"] = int(row["tokens"] or 0)
             row["cost"] = float(row["cost"] or 0)
             row["requests"] = int(row["requests"])
-        return rows
+        return self._redact(rows)
 
     def breakdown(self, dimension: str, days: int = 30,
                   project_key: str | None = None) -> list[dict]:
@@ -2307,9 +2401,10 @@ class TrackerStore:
                    "tokens": int(row["tokens_in"] or 0) + int(row["tokens_out"] or 0)}
                   for row in rows[:min(limit, 200)]]
         totals["cost"] = round(totals["cost"], 10)
-        return {"minutes": minutes, "bucket_minutes": bucket_minutes,
-                "totals": totals, "buckets": [buckets[k] for k in sorted(buckets)],
-                "recent": recent}
+        return self._redact({"minutes": minutes, "bucket_minutes": bucket_minutes,
+                             "totals": totals,
+                             "buckets": [buckets[k] for k in sorted(buckets)],
+                             "recent": recent})
 
     def project_model_matrix(self, days: int = 30) -> list[dict]:
         clause, params = self._scope(days)
@@ -2348,7 +2443,7 @@ class TrackerStore:
         for row in rows:
             row["ts"] = _iso(row["ts"])
             row["day"] = _iso(row["day"])
-        return rows
+        return self._redact(rows)
 
     def project_files(self, project_key: str, days: int = 30,
                       limit: int = 50) -> list[dict]:

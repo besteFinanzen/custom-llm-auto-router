@@ -55,7 +55,8 @@ ignore = [
 [tool.mypy]
 python_version = "3.11"
 files = ["balance.py", "catalog.py", "discovery.py", "gateway.py", "matching.py",
-         "refresh.py", "selector.py", "sse.py", "state.py", "titles.py", "tracker.py",
+         "model_index.py", "refresh.py", "selector.py", "sse.py", "state.py",
+         "titles.py", "tracker.py",
          "worktracker", "integrations/git/worktracker_hook.py"]
 ignore_missing_imports = true
 warn_unused_ignores = true

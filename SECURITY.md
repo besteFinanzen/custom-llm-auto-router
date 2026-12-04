@@ -15,26 +15,58 @@ window to fix and release before any public disclosure.
 
 ## Scope
 
-llm-auto-router is a local gateway that proxies to third-party model providers. It
-has **no authentication of its own** and is intended to run on a trusted host /
-network (by default it binds `127.0.0.1:4141`). Exposing it to an untrusted
-network lets anyone spend your provider credit and use your keys — put it behind
-a reverse proxy with auth, or bind it to a private interface, if you need remote
-access.
+llm-auto-router is a self-hosted gateway and work tracker. `/v1/*` can require a
+router-scoped bearer key, and the tracker UI uses an owner password plus scoped
+API keys. A fresh deployment is fail-closed for administrative writes: it does
+not expose catalog/provider changes until an owner or token is configured. The
+gateway still binds `127.0.0.1:4141` by default; put it behind TLS and a reverse
+proxy before exposing it.
 
-In scope: credential leakage, path traversal, injection, denial of service via the
-gateway, and unsafe handling of upstream responses.
+Open mode (`TRACKER_ALLOW_OPEN=1`) exists only for local development and tests.
+Never enable it on an internet-facing deployment.
 
-Out of scope: vulnerabilities in third-party providers or in the models
-themselves; misconfiguration that deliberately exposes the gateway.
+In scope: credential leakage, authentication/authorization bypass, cross-site
+scripting, path traversal, injection, SSRF through provider configuration,
+denial of service, unsafe handling of upstream responses, and public share-link
+privacy.
+
+Out of scope: vulnerabilities in third-party providers or models; deliberately
+exposing the gateway without authentication; losing the master key without a
+backup.
 
 ## Handling secrets
 
-- Real API keys belong **only** in `.env`, which is gitignored and should be
-  `chmod 600`. Copy `.env.example` to get started; never edit `.env.example` to
-  contain real values.
-- `.env` is loaded at startup; unset keys disable the corresponding provider.
-- If you believe a key has been committed or otherwise leaked, **rotate it** at
-  the provider immediately — assume it is compromised.
-- Runtime state under `state/` (usage, balances, decision log, cached session
-  titles) is gitignored and may contain usage information; treat it as private.
+- Prefer the tracker UI for provider keys. They are encrypted at rest with
+  AES-256-GCM and are write-only: the API returns only `has_key`/`key_source`.
+- The encryption master key must live **outside** `/data`, PostgreSQL and the
+  repository — for example a Docker secret at `/run/secrets/router_master_key`, a
+  systemd credential named `router_master_key`, or a mode-`0400` file at
+  `/etc/llm-auto-router/master.key`. Generate one with:
+  `python -m worktracker.secrets_cli generate --path ./router_master_key`.
+- Back up the master key in a password manager. Losing it makes stored provider
+  and SMTP passwords unrecoverable; re-enter them after mounting a new key.
+- Environment values such as `OPENROUTER_API_KEY` still work and take precedence
+  over stored keys. `.env` is gitignored and should be `chmod 600`; never put real
+  values in `.env.example`.
+- If you believe a key has been committed or leaked, **rotate it at the provider
+  immediately**.
+- Runtime state under `state/` is gitignored and contains usage metadata,
+  provider-key ciphertext, discovery caches and decision logs. Treat the volume
+  as private and keep it out of public backups when possible.
+- Public share links use high-entropy tokens and expose a strict allowlist:
+  display name, totals, calendar and aggregated features. They never expose raw
+  project keys, filesystem paths, git remotes, aliases or session identities.
+
+## Deployment hardening
+
+- Set `TRACKER_PUBLIC_URL` so share links and CSRF checks use a fixed origin.
+- Set `TRACKER_ALLOWED_HOSTS` and `TRACKER_TRUSTED_PROXIES` when running behind a
+  reverse proxy. Forwarded headers from untrusted peers are ignored.
+- Set `TRACKER_SETUP_TOKEN` (or create `state/setup_token` with mode `0600`) on a
+  remote first boot; without it, owner setup is loopback-only.
+- Use TLS at the proxy. The app sends CSP, HSTS (when HTTPS), nosniff,
+  frame-deny and no-referrer headers.
+- Run a single replica unless the JSON routing state is shared, and keep the
+  master-key file outside the state volume.
+- Keep `/v1` key-protected and set a request rate/body policy in `catalog.yaml` if
+  the gateway is reachable by less-trusted clients.

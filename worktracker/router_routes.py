@@ -1,0 +1,327 @@
+"""Admin API for the router catalog, providers and write-only keys.
+
+The tracker already exposes usage views; these routes are the control plane.
+They are intentionally thin: validation and file handling live in
+``catalog_admin``/``router_admin``, and the gateway runtime is only used for
+inventory and reloads.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import pathlib
+from typing import Any
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+from worktracker.catalog_admin import CatalogAdmin, CatalogAdminError
+from worktracker.netguard import OutboundURLError
+from worktracker.provider_probe import ProbeError, probe_models
+from worktracker.router_admin import RouterAdmin
+from worktracker.secrets import MasterKeyMissing, SecretStore, load_master_key
+
+router = APIRouter()
+
+
+def _auth(scope: str, *, require_configured: bool = True):
+    async def dependency(request: Request) -> str:
+        from worktracker.api import Auth
+        return await Auth(scope, require_configured=require_configured)(request)
+
+    return dependency
+
+
+def _path(request: Request) -> pathlib.Path:
+    root = getattr(request.app.state, "wt_config_dir", None)
+    if root is None:
+        raise HTTPException(409, "catalog directory is not configured")
+    return pathlib.Path(root) / "catalog.yaml"
+
+
+def _admin(request: Request) -> CatalogAdmin:
+    runtime = getattr(request.app.state, "wt_runtime", None)
+    state_dir = pathlib.Path(
+        getattr(request.app.state, "wt_state_dir", None) or _path(request).parent)
+    if runtime is not None:
+        return CatalogAdmin(
+            _path(request),
+            secret_store=runtime.provider_secrets,
+            modelsdev_path=runtime.state.path / "models_dev.json",
+        )
+    return CatalogAdmin(
+        _path(request),
+        secret_store=SecretStore(state_dir / "provider-secrets.json"),
+        modelsdev_path=state_dir / "models_dev.json",
+    )
+
+
+def _runtime(request: Request):
+    runtime = getattr(request.app.state, "wt_runtime", None)
+    if runtime is None:
+        raise HTTPException(409, "router runtime requires APP_MODE=all")
+    return runtime
+
+
+def _reload(request: Request) -> None:
+    runtime = getattr(request.app.state, "wt_runtime", None)
+    if runtime is not None:
+        runtime.reload()
+
+
+def _require_all(request: Request) -> None:
+    if getattr(request.app.state, "wt_app_mode", "") != "all":
+        raise HTTPException(409, "router editing requires APP_MODE=all")
+
+
+async def _body(request: Request) -> dict[str, Any]:
+    try:
+        payload = await request.json()
+    except Exception as exc:
+        raise HTTPException(400, "request body must be JSON") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "request body must be an object")
+    return payload
+
+
+def _encryption() -> dict[str, Any]:
+    loaded = load_master_key()
+    return {"configured": loaded is not None}
+
+
+def _counts(runtime) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for model in runtime.models.values():
+        counts[model.provider] = counts.get(model.provider, 0) + 1
+    return counts
+
+
+@router.get("/settings/router", dependencies=[Depends(_auth("read"))])
+async def router_overview(request: Request):
+    admin = _admin(request)
+    runtime = getattr(request.app.state, "wt_runtime", None)
+    counts = _counts(runtime) if runtime is not None else {}
+    settings = RouterAdmin(_path(request)).settings()
+    data = {
+        "writable": getattr(request.app.state, "wt_app_mode", "") == "all",
+        "providers": admin.providers(counts),
+        "encryption": _encryption(),
+        **settings,
+    }
+    if runtime is not None:
+        data["discovery"] = _discovery(runtime)
+        data["models"] = {
+            "curated": len(runtime.catalog.models),
+            "discovered": len(runtime.discovered),
+            "canonical": len(runtime.model_index.canonical_groups),
+        }
+        data["status"] = {
+            "providers": {
+                pid: {
+                    "enabled": provider.enabled,
+                    "balance_cached": runtime.state.balance_any(pid),
+                    **runtime.provider_secret_status.get(pid, {}),
+                }
+                for pid, provider in runtime.catalog.providers.items()
+            },
+        }
+    return data
+
+
+def _discovery(runtime) -> dict[str, Any]:
+    import json
+
+    out: dict[str, Any] = {
+        "enabled": bool((runtime.catalog.policy.get("discovery") or {}).get("enabled", True)),
+        "models": len(runtime.discovered),
+    }
+    path = runtime.state.path / "discovered.json"
+    if path.exists():
+        try:
+            data = json.loads(path.read_text())
+            out["fetched_at"] = data.get("fetched_at")
+            out["providers"] = data.get("providers", {})
+        except Exception:
+            pass
+    return out
+
+
+@router.get("/settings/router/models", dependencies=[Depends(_auth("read"))])
+async def router_models(request: Request, q: str = "", provider: str | None = None,
+                        source: str | None = None, kind: str | None = None,
+                        available: bool | None = None):
+    runtime = _runtime(request)
+    items = runtime.model_index.list_models(runtime.state)
+    overrides = runtime.catalog.model_overrides
+    blocked = runtime.catalog.blocklist
+    needle = q.strip().lower()
+    out = []
+    for item in items:
+        model_id = str(item.get("id") or "")
+        router_meta = item.get("router") or {}
+        if provider and str(router_meta.get("provider") or "") != provider:
+            continue
+        if source and str(router_meta.get("source") or "") != source:
+            continue
+        if kind and str(router_meta.get("kind") or item.get("kind") or "") != kind:
+            continue
+        if available is not None and bool(router_meta.get("available", item.get("available"))) is not available:
+            continue
+        if needle and needle not in model_id.lower() and needle not in str(
+                router_meta.get("canonical") or "").lower() and needle not in str(
+                router_meta.get("provider") or "").lower() and needle not in str(
+                router_meta.get("upstream") or "").lower():
+            continue
+        enriched = dict(item)
+        enriched["router"] = dict(router_meta)
+        enriched["override"] = overrides.get(model_id) or {}
+        enriched["blocked"] = model_id in blocked
+        out.append(enriched)
+    return {"models": out, "count": len(out)}
+
+
+@router.put("/settings/router/settings",
+            dependencies=[Depends(_auth("admin"))])
+async def router_settings(request: Request):
+    _require_all(request)
+    payload = await _body(request)
+    try:
+        RouterAdmin(_path(request)).update(payload)
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _reload(request)
+    return {"ok": True}
+
+
+@router.get("/settings/router/catalog", dependencies=[Depends(_auth("read"))])
+async def router_catalog(request: Request, q: str = "", compatible: bool = True):
+    try:
+        return {"providers": _admin(request).catalog(q, compatible_only=compatible)}
+    except Exception as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/settings/router/catalog/{provider_id}",
+            dependencies=[Depends(_auth("read"))])
+async def router_catalog_prefill(request: Request, provider_id: str):
+    try:
+        return _admin(request).prefill(provider_id)
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/settings/router/providers", dependencies=[Depends(_auth("admin"))])
+async def router_provider_create(request: Request):
+    payload = await _body(request)
+    provider_id = str(payload.get("id") or "").strip()
+    if not provider_id:
+        raise HTTPException(400, "provider id is required")
+    return await _provider_upsert(request, provider_id, payload)
+
+
+@router.put("/settings/router/providers/{provider_id}",
+            dependencies=[Depends(_auth("admin"))])
+async def router_provider_update(request: Request, provider_id: str):
+    return await _provider_upsert(request, provider_id, await _body(request))
+
+
+async def _provider_upsert(request: Request, provider_id: str, payload: dict[str, Any]):
+    _require_all(request)
+    try:
+        result = _admin(request).upsert(provider_id, payload)
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _reload(request)
+    return {"ok": True, "provider": result}
+
+
+@router.delete("/settings/router/providers/{provider_id}",
+               dependencies=[Depends(_auth("admin"))])
+async def router_provider_delete(request: Request, provider_id: str):
+    _require_all(request)
+    try:
+        _admin(request).delete(provider_id)
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _reload(request)
+    return {"ok": True}
+
+
+@router.put("/settings/router/providers/{provider_id}/key",
+            dependencies=[Depends(_auth("admin"))])
+async def router_provider_key(request: Request, provider_id: str):
+    _require_all(request)
+    payload = await _body(request)
+    key = str(payload.get("key") or "")
+    try:
+        result = _admin(request).set_key(provider_id, key)
+    except MasterKeyMissing as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _reload(request)
+    return {"ok": True, "provider": result}
+
+
+@router.delete("/settings/router/providers/{provider_id}/key",
+               dependencies=[Depends(_auth("admin"))])
+async def router_provider_key_delete(request: Request, provider_id: str):
+    _require_all(request)
+    try:
+        result = _admin(request).clear_key(provider_id)
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _reload(request)
+    return {"ok": True, "provider": result}
+
+
+@router.post("/settings/router/providers/{provider_id}/migrate-key",
+             dependencies=[Depends(_auth("admin"))])
+async def router_provider_key_migrate(request: Request, provider_id: str):
+    _require_all(request)
+    try:
+        result = _admin(request).migrate_inline_key(provider_id)
+    except MasterKeyMissing as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _reload(request)
+    return {"ok": True, "provider": result}
+
+
+@router.post("/settings/router/providers/{provider_id}/test",
+             dependencies=[Depends(_auth("admin"))])
+async def router_provider_test(request: Request, provider_id: str):
+    runtime = _runtime(request)
+    provider = runtime.catalog.providers.get(provider_id)
+    if provider is None:
+        raise HTTPException(404, f"unknown provider: {provider_id}")
+    try:
+        result = await asyncio.to_thread(
+            probe_models,
+            provider.base_url,
+            models_url=provider.models_url,
+            headers=provider.auth_headers(),
+            allow_private=provider.allow_private,
+        )
+    except ProbeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return result
+
+
+@router.post("/settings/router/discover", dependencies=[Depends(_auth("admin"))])
+async def router_discover(request: Request):
+    runtime = _runtime(request)
+    from discovery import sync_discovered
+
+    client = httpx.Client()
+    try:
+        result = await asyncio.to_thread(
+            sync_discovered, runtime.catalog, runtime.state.path, client)
+    except (OutboundURLError, OSError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    finally:
+        client.close()
+    runtime.reload()
+    return {"ok": True, "discovery": result,
+            "models": len(runtime.discovered)}

@@ -3,7 +3,7 @@ import {
   card, pageHead, stat, dot, table, bindTable, empty, errorBox, sparkline, lineChart,
   bindChart, openInspector, kv, pill,
 } from "../ui.js";
-import { usd, compact, dur, ago, dateTime, pct, integer } from "../lib.js";
+import { usd, compact, dur, ago, dateTime, pct, integer, esc, attr } from "../lib.js";
 
 let source = null;
 let timer = null;
@@ -21,9 +21,9 @@ function eventRow(event) {
   const when = new Date(event.ts);
   return [
     `<span class="t">${when.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>`,
-    `<span class="truncate">${event.project_id || "—"}</span>`,
-    `<span class="branch truncate">${event.branch || "—"}</span>`,
-    `<span class="model truncate">${event.model || "—"}</span>`,
+    `<span class="truncate">${esc(event.project_id || "—")}</span>`,
+    `<span class="branch truncate">${esc(event.branch || "—")}</span>`,
+    `<span class="model truncate">${esc(event.model || "—")}</span>`,
     `<span class="right">${compact(event.tokens)}</span>`,
     `<span class="right">${usd(event.cost)}</span>`,
   ];
@@ -32,11 +32,11 @@ function eventRow(event) {
 function requestInspector(event) {
   openInspector({
     title: event.model || "Request",
-    subtitle: `${event.project_id || "unassigned"} · ${dateTime(event.ts)}`,
+    subtitle: `${esc(event.project_id || "unassigned")} · ${esc(dateTime(event.ts))}`,
     body: kv([
       ["Project", event.project_id || "—"],
       ["Branch", event.branch || "—"],
-      ["Session", `<span class="mono">${event.session_id || "—"}</span>`],
+      ["Session", event.session_id || "—"],
       ["Kind", event.kind || "primary"],
       ["Job", event.job || "—"],
       ["Provider", event.provider || "—"],
@@ -64,10 +64,10 @@ export async function render(host) {
   const live = presence.presence || [];
   const events = windowData.recent || [];
   const sessionRows = sessions.map((session) => [
-    `<span class="mono">${(session.session_id || "—").slice(0, 12)}</span>`,
-    `<span class="truncate">${session.project || "—"}</span>`,
-    `<span class="truncate">${session.branch || "—"}</span>`,
-    `<span class="mono truncate">${session.model || "—"}</span>`,
+    `<span class="mono">${esc((session.session_id || "—").slice(0, 12))}</span>`,
+    `<span class="truncate">${esc(session.project || "—")}</span>`,
+    `<span class="truncate">${esc(session.branch || "—")}</span>`,
+    `<span class="mono truncate">${esc(session.model || "—")}</span>`,
     `<span class="num">${integer(session.requests)}</span>`,
     `<span class="num">${compact(session.tokens)}</span>`,
     `<span class="num">${usd(session.cost)}</span>`,
@@ -84,7 +84,7 @@ export async function render(host) {
   host.innerHTML = pageHead({
     eyebrow: "Overview",
     title: "Live",
-    subtitle: `Requests arriving in the last ${windowData.minutes} minutes · updates every 5 seconds`,
+    subtitle: `Requests arriving in the last ${esc(windowData.minutes)} minutes · updates every 5 seconds`,
     actions: `<button class="btn sm" id="pause">${paused ? "Resume" : "Pause"}</button>
       <span class="pill good">${dot("live")} streaming</span>`,
   }) + `
@@ -100,15 +100,15 @@ export async function render(host) {
     ${card({ title: "Request stream", meta: `${events.length} most recent`,
       body: `<div class="feed" id="event-feed">
         <div class="feed-row feed-head"><span>Time</span><span>Project</span><span>Branch</span><span>Model</span><span class="right">Tokens</span><span class="right">Cost</span></div>
-        ${events.length ? events.map((event) => `<div class="feed-row" data-id="${event.id}">${eventRow(event).join("")}</div>`).join("")
+        ${events.length ? events.map((event) => `<div class="feed-row" data-id="${attr(event.id)}">${eventRow(event).join("")}</div>`).join("")
           : `<div class="muted" style="padding:16px">No requests in the last hour.</div>`}
       </div>` })}
     <div class="stack" style="gap:14px">
       ${card({ title: "Sessions that are active", body: live.length ? `<div class="list">${live.map((item) => `
         <div class="list-item"><span class="dot live"></span>
-          <div class="li-main"><div class="li-title">${item.project_key || "unassigned"}
-            <span class="muted mono">${(item.session_id || "").slice(0, 10)}</span></div>
-            <div class="li-sub">${item.branch || "no branch"} · ${item.device || "unknown device"} · ${item.tool || "tool"}</div></div>
+          <div class="li-main"><div class="li-title">${esc(item.project_key || "unassigned")}
+            <span class="muted mono">${esc((item.session_id || "").slice(0, 10))}</span></div>
+            <div class="li-sub">${esc(item.branch || "no branch")} · ${esc(item.device || "unknown device")} · ${esc(item.tool || "tool")}</div></div>
           <div class="right mono">${usd((item.today || {}).cost || 0)}</div>
         </div>`).join("")}</div>` : empty({ title: "Nothing active", sub: "Presence appears when a client sends heartbeats." }) })}
       ${card({ title: "Last hour", body: lineChart(windowData.buckets.map((bucket) => ({
@@ -128,7 +128,7 @@ export async function render(host) {
     if (!session) return;
     openInspector({
       title: session.session_id || "Session",
-      subtitle: `${session.project || "—"} · ${ago(session.last_seen)}`,
+      subtitle: `${esc(session.project || "—")} · ${ago(session.last_seen)}`,
       body: kv([
         ["Project", session.project || "—"],
         ["Branch", session.branch || "—"],
@@ -170,7 +170,7 @@ export async function render(host) {
       const feed = host.querySelector("#event-feed");
       if (!feed) return;
       const rows = (next.recent || []).map((event) =>
-        `<div class="feed-row" data-id="${event.id}">${eventRow(event).join("")}</div>`).join("");
+        `<div class="feed-row" data-id="${attr(event.id)}">${eventRow(event).join("")}</div>`).join("");
       feed.querySelectorAll(".feed-row[data-id]").forEach((row) => row.remove());
       feed.insertAdjacentHTML("beforeend", rows);
       [...feed.querySelectorAll(".feed-row[data-id]")].slice(8).forEach((row) => row.remove());

@@ -25,15 +25,22 @@ def load_dotenv(path: pathlib.Path | None = None) -> None:
 
 
 class Provider:
+    key_locked: bool = False
+    key_error: bool = False
+
     def __init__(self, pid: str, cfg: dict):
         self.id = pid
         self.base_url = cfg["base_url"].rstrip("/")
         self.api_key_env = cfg.get("api_key_env")
         self.api_key = os.environ.get(self.api_key_env) if self.api_key_env else None
+        self.key_source = "env" if self.api_key and self.api_key_env else "none"
         # explicit enabled:false wins (e.g. a key that is valid only inside the
-        # vendor's own client); otherwise env unset => provider disabled
-        if "enabled" in cfg:
-            self.enabled = bool(cfg["enabled"])
+        # vendor's own client); otherwise env unset => provider disabled.
+        # The explicit flag is kept so an encrypted secret can enable a provider
+        # that was disabled only because its env var was absent.
+        self.explicit_enabled = cfg.get("enabled") if "enabled" in cfg else None
+        if self.explicit_enabled is not None:
+            self.enabled = bool(self.explicit_enabled)
         else:
             self.enabled = bool(self.api_key) if self.api_key_env else True
         self.balance = cfg.get("balance") or {"type": "none"}
@@ -45,6 +52,21 @@ class Provider:
         # optional: discovery URL when the OpenAI-compatible base differs from the
         # models-list endpoint (e.g. opencode.ai: /inference/openai/v1 vs /inference/v1)
         self.models_url = cfg.get("models_url")
+        # Tie-breaker for canonical same-model routing: higher wins among equal costs.
+        self.priority = int(cfg.get("priority", 0) or 0)
+        # models.dev key used for costs/limits/canonical ids (defaults to the
+        # provider id when a snapshot has that key).
+        self.mdev_provider = str(cfg.get("mdev_provider") or "").strip() or None
+        # Local Ollama/vLLM gateways are allowed only with this explicit opt-in.
+        self.allow_private = bool(cfg.get("allow_private", False))
+
+    def set_secret_key(self, key: str, source: str = "secret") -> None:
+        self.api_key = key
+        self.key_source = source
+        self.key_locked = False
+        self.key_error = False
+        if self.explicit_enabled is None:
+            self.enabled = True
 
     def auth_headers(self) -> dict:
         h = dict(self.headers)
@@ -69,6 +91,11 @@ class Model:
         self.oc_id = None
         self.image = False
         self.output = 8192
+        # canonical groups the same upstream model across providers; alias_only
+        # keeps a model reachable by provider alias but out of canonical routing.
+        self.canonical = None
+        self.alias_only = False
+        self.source = "curated"
         for k, v in cfg.items():
             setattr(self, k, v)
         self.enabled = cfg.get("enabled", True)
@@ -79,12 +106,16 @@ class Model:
         self.seed_rank = float(cfg.get("seed_rank", 0))
         self.context = int(cfg.get("context", 32768))
         self.tools = bool(cfg.get("tools", True))
+        if self.canonical is not None:
+            self.canonical = str(self.canonical).strip() or None
+        self.alias_only = bool(self.alias_only)
 
 
 class Catalog:
     def __init__(self, raw: dict):
         self.policy = raw.get("policy") or {}
         self.blocklist = set(raw.get("blocklist") or [])
+        self.model_overrides = raw.get("model_overrides") or {}
         self.providers = {pid: Provider(pid, p) for pid, p in (raw.get("providers") or {}).items()}
         self.presets = raw.get("presets") or {}
         self.models = {}
@@ -100,3 +131,88 @@ class Catalog:
 
     def disabled_providers(self) -> list[str]:
         return [p.id for p in self.providers.values() if not p.enabled]
+
+    def apply_overrides(self, models: dict) -> dict:
+        """Apply tracker-managed per-model overrides to a merged model map.
+
+        Overrides are keyed by the exposed model id and deliberately limited to
+        routing/display fields: they must never change the upstream model a
+        provider serves. Unknown fields are ignored so an old UI cannot corrupt
+        the runtime catalog.
+        """
+        numeric = {
+            "cost_in": float, "cost_out": float, "seed_rank": float,
+            "context": int, "output": int, "priority": int,
+        }
+        boolean = {"enabled", "tools", "image", "alias_only"}
+        for model_id, override in self.model_overrides.items():
+            model = models.get(model_id)
+            if model is None or not isinstance(override, dict):
+                continue
+            for key, value in override.items():
+                if key in numeric:
+                    if value is None or value == "":
+                        continue
+                    try:
+                        setattr(model, key, numeric[key](value))
+                    except (TypeError, ValueError):
+                        continue
+                elif key in boolean:
+                    setattr(model, key, bool(value))
+                elif key in {"canonical", "rank_override", "cost_override"}:
+                    if value in (None, ""):
+                        setattr(model, key, None)
+                    elif key == "canonical":
+                        setattr(model, key, str(value).strip() or None)
+                    else:
+                        try:
+                            setattr(model, key, float(value))
+                        except (TypeError, ValueError):
+                            continue
+        return models
+
+
+def apply_provider_secrets(catalog: Catalog, store, *,
+                           master_key_path: str | os.PathLike[str] | None = None) -> dict:
+    """Decrypt write-only provider keys into the in-memory catalog.
+
+    Environment keys keep precedence. A provider whose envelope cannot be opened
+    is disabled rather than silently calling the upstream without its key.
+    """
+    from worktracker.secrets import SecretBox, SecretDecryptError, load_master_key
+
+    status: dict[str, dict] = {}
+    loaded = load_master_key(master_key_path)
+    box = None if loaded is None else SecretBox(loaded[0])
+    for provider in catalog.providers.values():
+        provider.key_locked = False
+        provider.key_error = False
+    for pid, provider in catalog.providers.items():
+        envelope = store.get(pid) if store is not None else None
+        if envelope is None:
+            status[pid] = {"configured": bool(provider.api_key),
+                           "source": provider.key_source,
+                           "locked": False}
+            continue
+        if provider.api_key and provider.key_source == "env":
+            status[pid] = {"configured": True, "source": "env", "locked": False}
+            continue
+        if box is None:
+            provider.key_locked = True
+            provider.key_source = "locked"
+            if provider.explicit_enabled is None:
+                provider.enabled = False
+            status[pid] = {"configured": False, "source": "locked", "locked": True}
+            continue
+        try:
+            provider.set_secret_key(
+                box.decrypt(envelope, provider_id=pid, base_url=provider.base_url)
+            )
+            status[pid] = {"configured": True, "source": "secret", "locked": False}
+        except SecretDecryptError:
+            provider.key_error = True
+            provider.key_source = "invalid"
+            if provider.explicit_enabled is None:
+                provider.enabled = False
+            status[pid] = {"configured": False, "source": "invalid", "locked": False}
+    return status

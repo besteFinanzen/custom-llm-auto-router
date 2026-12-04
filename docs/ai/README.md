@@ -9,6 +9,9 @@ detailed map.
 | Change | Files |
 | --- | --- |
 | Routing / model selection | `selector.py`, `catalog.py`, `catalog.yaml`, `matching.py` |
+| Canonical models & aliases | `model_index.py`, `gateway.py` |
+| Provider onboarding & write-only keys | `worktracker/router_routes.py`, `worktracker/catalog_admin.py`, `worktracker/modelsdev.py`, `worktracker/secrets.py` |
+| Outbound URL safety | `worktracker/netguard.py`, `worktracker/provider_probe.py` |
 | Gateway endpoints, tracker mount | `gateway.py`, `sse.py` |
 | Usage recording / live state | `tracker.py`, `state.py` |
 | Tracker API routes | `worktracker/api.py`, `worktracker/app.py` |
@@ -19,6 +22,7 @@ detailed map.
 | Benchmarks & refresh | `worktracker/benchmarks.py`, `worktracker/refresh_scheduler.py`, `refresh.py` |
 | Tracker UI | `worktracker/ui/` |
 | OpenCode identity headers | `integrations/opencode/plugins/router-tags/` |
+| Onboarding an existing project | `.opencode/skills/worktracker-setup/` |
 | Git hook | `integrations/git/` |
 | Deploy | `deploy/`, `Dockerfile`, `.env.example` |
 | Live end-to-end verification | `scripts/e2e_worktracker.py` |
@@ -68,6 +72,8 @@ Defined in `.opencode/skills/`:
 - `worktracker-verify` — quality gates, coverage, Docker smoke, live E2E.
 - `worktracker-attribution` — the header/attribution/budget contract to follow
   when touching identity headers, commit linkage or budget enforcement.
+- `worktracker-setup` — idempotent onboarding for an existing project:
+  dynamic OpenCode router provider/plugin, git hook, and zero-cost presence.
 
 ## Validation pipeline
 

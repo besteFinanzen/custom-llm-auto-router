@@ -1,6 +1,8 @@
 import { api } from "./api.js";
 import { startRouter, onRoute, navigate, currentLocation } from "./router.js";
-import { parseQuery, readRange, shortKey, qs, usd, pct, projectPath } from "./lib.js";
+import {
+  parseQuery, readRange, shortKey, qs, usd, pct, projectPath, esc, html as htmlTag,
+} from "./lib.js";
 import { empty, errorBox, pageHead, toast } from "./ui.js";
 import * as home from "./views/home.js";
 import * as live from "./views/live.js";
@@ -104,8 +106,10 @@ function renderCrumbs(route, params) {
   if (route.key === "live") title = "Live";
   if (route.key === "spend") title = params.day ? "Spend · day" : "Spend";
   if (route.key === "projects") title = "Projects";
-  if (route.key === "project") title = `Projects <span class="sep">/</span> <strong>${shortKey(params.key || "")}</strong>`;
-  if (route.key === "models") title = params.model ? `Models <span class="sep">/</span> <strong>${params.model}</strong>` : "Models";
+  if (route.key === "project") title = `Projects <span class="sep">/</span> <strong>${esc(shortKey(params.key || ""))}</strong>`;
+  if (route.key === "models") title = params.model
+    ? `Models <span class="sep">/</span> <strong>${esc(params.model)}</strong>`
+    : "Models";
   if (route.key === "settings") title = "Settings";
   crumbs.innerHTML = route.key === "home" ? `<strong>Home</strong>` : `${path}${title}`;
 }
@@ -141,8 +145,8 @@ function renderAccount(me) {
     import("./ui.js").then(({ modal }) => {
       modal({
         title: "Signed in",
-        subtitle: `${authState && authState.app_mode ? authState.app_mode : "all"} mode · ${me ? me.scope : "read"}`,
-        body: `<div class="stack" style="gap:10px">
+        subtitle: `${esc(authState && authState.app_mode ? authState.app_mode : "all")} mode · ${esc(me ? me.scope : "read")}`,
+        body: htmlTag`<div class="stack" style="gap:10px">
           <div class="muted" style="font-size:12px">${me && me.source === "open"
             ? "This deployment has no password and no tokens configured, so anyone who can reach it can read it."
             : "Authenticated with the owner session cookie."}</div>
@@ -233,7 +237,7 @@ function showAuth(mode, message = "") {
             <input id="auth-confirm" type="password" autocomplete="new-password" required minlength="10"></div>` : ""}
           ${setup ? "" : `<label class="auth-toggle"><input type="checkbox" id="auth-remember" checked>
             Keep me signed in for 30 days</label>`}
-          <div class="auth-error" id="auth-error">${message}</div>
+          <div class="auth-error" id="auth-error">${esc(message)}</div>
           <button class="btn primary" type="submit" style="height:38px">${setup ? "Create owner account" : "Sign in"}</button>
         </form>
         ${setup ? "" : `<div class="auth-methods">
@@ -323,7 +327,9 @@ async function renderRoute() {
   } catch (error) {
     if (error && error.status === 401) { showAuth("login", "Your session expired."); return; }
     host.innerHTML = pageHead({ title: "Something went wrong" }) + errorBox(error,
-      `<button class="btn" onclick="window.location.reload()">Reload</button>`);
+      `<button class="btn" id="reload-page">Reload</button>`);
+    const retry = host.querySelector("#reload-page");
+    if (retry) retry.addEventListener("click", () => window.location.reload());
   }
   window.scrollTo({ top: 0, behavior: "instant" in document.documentElement.style ? "instant" : "auto" });
 }

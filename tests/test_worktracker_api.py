@@ -4,8 +4,11 @@ from __future__ import annotations
 import base64
 import dataclasses
 import datetime as dt
+import json
 
+import httpx
 import pytest
+import yaml
 from fastapi import FastAPI
 
 from worktracker.api import (
@@ -59,13 +62,18 @@ def test_tokens_authentication_and_health(app, api, store, tmp_path):
     assert api.get("/worktracker/api/whoami", headers=read).json()["scope"] == "read"
     assert api.get("/worktracker/api/whoami", headers=basic).json()["scope"] == "admin"
     assert api.get("/worktracker/api/whoami", headers={"authorization": "Basic garbage"}).status_code == 401
-    assert api.get("/worktracker/api/whoami", params={"api_key": "read"}).status_code == 200
-    assert api.get("/worktracker/api/whoami", params={"token": "read"}).status_code == 200
+    # Query credentials are only accepted by the WakaTime-compatible prefix.
+    assert api.get("/worktracker/api/whoami", params={"api_key": "read"}).status_code == 401
+    assert api.get("/worktracker/api/whoami", params={"token": "read"}).status_code == 401
     assert api.get("/worktracker/api/whoami", headers={"x-api-key": "read"}).status_code == 200
     assert api.get("/worktracker/api/whoami", headers={"x-api-key": "wrong"}).status_code == 401
     assert api.get("/worktracker/api/whoami").status_code == 401
+    for scope in ("read", "editor", "hook", "admin"):
+        assert api.get("/worktracker/api/whoami",
+                       headers={"authorization": f"Bearer {scope}"}).status_code == 200
     assert api.post("/worktracker/api/heartbeats", headers=read, json={}).status_code == 403
-    assert api.get("/worktracker/api/projects", headers=hook).status_code == 200
+    # A hook token may write hook endpoints but never read tracker data.
+    assert api.get("/worktracker/api/projects", headers=hook).status_code == 403
     assert api.get("/worktracker/api/jobs", headers=editor).status_code == 200
     assert api.put("/worktracker/api/jobs/review", headers=editor, json={}).status_code == 403
     assert api.post("/worktracker/api/usage", headers=read, json={}).status_code == 403
@@ -368,3 +376,173 @@ def test_api_keys_open_mode_rejected(store, tmp_path):
     assert client.post("/worktracker/api/keys",
                        json={"name": "x", "scope": "read"}).status_code == 409
     assert client.delete("/worktracker/api/keys/00000000-0000-0000-0000-000000000000").status_code == 409
+
+
+def test_query_tokens_only_accepted_on_wakatime_prefix(api):
+    assert api.get("/worktracker/api/overview",
+                   params={"api_key": "read"}).status_code == 401
+    assert api.get("/worktracker/api/overview",
+                   params={"token": "read"}).status_code == 401
+    # The WakaTime-compatible prefix keeps query auth for existing editors.
+    waka = api.get("/api/v1/users/current", params={"api_key": "read"})
+    assert waka.status_code == 200
+    assert api.get("/api/v1/users/current",
+                   params={"api_key": "wrong"}).status_code == 401
+
+
+def test_cookie_mutations_require_same_origin(api):
+    assert api.post("/worktracker/api/auth/setup",
+                    json={"password": "correct horse battery"}).status_code == 200
+    body = {"project_key": "path:/repo/demo", "name": "CSRF"}
+    # No Origin and no Fetch Metadata: a cross-site form post is refused.
+    assert api.post("/worktracker/api/features", json=body).status_code == 403
+    assert api.post("/worktracker/api/features", json=body,
+                    headers={"sec-fetch-site": "cross-site"}).status_code == 403
+    assert api.post("/worktracker/api/features", json=body,
+                    headers={"sec-fetch-site": "same-origin"}).status_code == 200
+    assert api.post("/worktracker/api/features", json=body,
+                    headers={"origin": "http://tracker"}).status_code == 200
+    assert api.post("/worktracker/api/features", json=body,
+                    headers={"origin": "https://evil.example"}).status_code == 403
+    # Header-token clients do not need CSRF metadata.
+    assert api.post("/worktracker/api/features", json=body,
+                    headers={"authorization": "Bearer admin"}).status_code == 200
+
+
+def test_remote_setup_requires_one_time_token(store, tmp_path):
+    from tests.conftest import run
+    from tests.test_worktracker_postgres import Client
+
+    settings = dataclasses.replace(store.settings)
+    app = create_tracker_app(settings, store, config_dir=tmp_path, state_dir=tmp_path)
+    remote = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("203.0.113.9", 5000)),
+        base_url="http://tracker")
+    loopback = Client(app)
+    token_path = tmp_path / "setup_token"
+    body = {"password": "correct horse battery"}
+    try:
+        # A remote peer cannot claim an unconfigured deployment.
+        assert run(remote.post("/worktracker/api/auth/setup",
+                               json=body)).status_code == 403
+        # Forwarding headers downgrade an otherwise-loopback peer to remote.
+        assert loopback.post("/worktracker/api/auth/setup", json=body,
+                             headers={"x-forwarded-for": "203.0.113.9"}).status_code == 403
+        status = loopback.get("/worktracker/api/auth/status",
+                              headers={"x-forwarded-for": "203.0.113.9"}).json()
+        assert status["setup_token_required"] is True
+
+        token_path.write_text("one-time-token", encoding="utf-8")
+        token_path.chmod(0o600)
+        assert run(remote.post("/worktracker/api/auth/setup", json=body,
+                               headers={"x-setup-token": "wrong"})).status_code == 403
+        created = run(remote.post("/worktracker/api/auth/setup", json=body,
+                                  headers={"x-setup-token": "one-time-token"}))
+        assert created.status_code == 200
+        assert created.json()["authenticated"] is True
+        assert not token_path.exists()
+        assert run(remote.post("/worktracker/api/auth/setup",
+                               json=body)).status_code == 409
+
+        # A token file readable by group/other is treated as compromised.
+        store.clear()
+        token_path.write_text("one-time-token", encoding="utf-8")
+        token_path.chmod(0o644)
+        assert run(remote.post("/worktracker/api/auth/setup", json=body,
+                               headers={"x-setup-token": "one-time-token"})).status_code == 403
+    finally:
+        run(remote.aclose())
+
+
+def test_catalog_projection_hides_secrets_and_requires_configured_admin(store, tmp_path):
+    from tests.test_worktracker_postgres import Client
+
+    (tmp_path / "catalog.yaml").write_text(yaml.safe_dump({
+        "providers": {
+            "alpha": {
+                "base_url": "https://api.alpha.example/v1",
+                "api_key": "sk-literal-secret",
+                "api_key_env": "ALPHA_KEY",
+                "headers": {"Authorization": "Bearer secret"},
+                "balance": {"type": "none"},
+                "priority": 2,
+            },
+        },
+        "models": [],
+        "presets": {},
+    }), encoding="utf-8")
+    app = create_tracker_app(store.settings, store, config_dir=tmp_path, state_dir=tmp_path)
+    app.state.wt_app_mode = "all"
+    client = Client(app)
+    read = {"authorization": "Bearer read"}
+    admin = {"authorization": "Bearer admin"}
+
+    response = client.get("/worktracker/api/settings/catalog", headers=read)
+    assert response.status_code == 200
+    assert "sk-literal-secret" not in response.text
+    assert "Bearer secret" not in response.text
+    provider = response.json()["providers"][0]
+    assert set(provider) == {
+        "id", "name", "base_url", "api_key_env", "has_key", "key_source",
+        "enabled", "balance", "discovery", "models_url", "priority",
+    }
+    assert provider["id"] == "alpha" and provider["key_source"] == "inline"
+    assert provider["has_key"] is True
+
+    body = {"models": [{"id": "x", "provider": "p", "cost_in": 1, "cost_out": 2}],
+            "presets": {"low": {"max_cost": 0}}}
+    assert client.put("/worktracker/api/settings/catalog", headers=read,
+                      json=body).status_code == 403
+    assert client.put("/worktracker/api/settings/catalog", headers=admin,
+                      json=body).status_code == 200
+
+    # Open mode still refuses administrative mutations until configured.
+    open_app = no_token_api(store, tmp_path)
+    open_app.state.wt_app_mode = "all"
+    open_client = Client(open_app)
+    assert open_client.put("/worktracker/api/settings/catalog", json=body).status_code == 409
+
+
+def test_share_payload_is_a_strict_allowlist(api, store):
+    from tests.test_worktracker_postgres import _usage
+
+    store.resolve_project(
+        "path:/repo/demo", root="/repo/demo",
+        remote="https://user:pass@github.com/acme/demo.git?token=leak")
+    store.record_usage_event(_usage("eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee",
+                                    project_id="path:/repo/demo",
+                                    project_root="/repo/demo",
+                                    session_directory="/tmp/session",
+                                    worktree="/repo/wt",
+                                    repo_remote="https://user:pass@github.com/acme/demo.git",
+                                    cost=3.0))
+    admin = {"authorization": "Bearer admin"}
+    share = api.post("/worktracker/api/settings/shares", headers=admin,
+                     json={"project_key": "path:/repo/demo", "label": "demo"}).json()["share"]
+    # No trusted public URL -> a relative link, never a Host-header-derived one.
+    assert share["absolute_url"] == share["url"]
+
+    public = api.get(f"/worktracker/api/share/{share['token']}")
+    assert public.status_code == 200
+    payload = public.json()
+    rendered = json.dumps(payload)
+    for forbidden in ("/repo/demo", "/tmp/session", "/repo/wt", "user:pass",
+                      "token=leak", "repo_remote", "root_path", "aliases",
+                      "project_key"):
+        assert forbidden not in rendered, forbidden
+    assert payload["project"]["project"]["key"] == "shared"
+    assert payload["project"]["totals"]["cost"] == pytest.approx(3.0)
+    assert payload["link"]["label"] == "demo"
+
+
+def test_configured_public_url_makes_share_links_absolute(store, tmp_path):
+    from tests.test_worktracker_postgres import Client
+
+    settings = dataclasses.replace(store.settings, public_url="https://tracker.example")
+    store.resolve_project("path:/repo/demo")
+    app = create_tracker_app(settings, store, config_dir=tmp_path, state_dir=tmp_path)
+    client = Client(app)
+    share = client.post("/worktracker/api/settings/shares",
+                        headers={"authorization": "Bearer admin"},
+                        json={"project_key": "path:/repo/demo"}).json()["share"]
+    assert share["absolute_url"] == "https://tracker.example" + share["url"]
