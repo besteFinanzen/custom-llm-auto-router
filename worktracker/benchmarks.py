@@ -19,6 +19,8 @@ from typing import Any
 
 import yaml
 
+_NORMALIZED_INDEX_CACHE: dict[tuple[int, int, int], tuple[Mapping, dict[str, Mapping]]] = {}
+
 SOURCES: dict[str, dict[str, str]] = {
     "aider_polyglot": {
         "url": "https://raw.githubusercontent.com/Aider-AI/aider/main/aider/website/_data/polyglot_leaderboard.yml",
@@ -203,6 +205,26 @@ def refresh(config_dir: str | pathlib.Path, state_dir: str | pathlib.Path,
     return data
 
 
+def _normalized_index(data: Mapping) -> dict[str, Mapping]:
+    """Normalized model names for ``data``, memoized by identity.
+
+    Building the index once avoids re-normalizing every benchmark name on every
+    lookup; model listings resolve thousands of ids in a single request.
+    """
+    models = data.get("models") or {}
+    key = (id(data), id(models), len(models))
+    cached = _NORMALIZED_INDEX_CACHE.get(key)
+    if cached is not None and cached[0] is data:
+        return cached[1]
+    index: dict[str, Mapping] = {}
+    for name, values in models.items():
+        norm = normalize(name)
+        if norm:
+            index.setdefault(norm, values)
+    _NORMALIZED_INDEX_CACHE[key] = (data, index)
+    return index
+
+
 def components(model_id: str, data: Mapping) -> dict[str, float]:
     """Best benchmark components for a model id (exact, then suffix match)."""
     models = data.get("models") or {}
@@ -211,11 +233,10 @@ def components(model_id: str, data: Mapping) -> dict[str, float]:
     want = normalize(model_id)
     if not want:
         return {}
-    for name, values in models.items():
-        if normalize(name) == want:
-            return dict(values)
-    for name, values in models.items():
-        norm = normalize(name)
+    index = _normalized_index(data)
+    if want in index:
+        return dict(index[want])
+    for norm, values in index.items():
         if norm and (norm.endswith(want) or want.endswith(norm)):
             return dict(values)
     return {}
