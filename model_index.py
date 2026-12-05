@@ -87,6 +87,7 @@ class ModelIndex:
         self.canonical_groups: dict[str, list[Model]] = {}
         self.canonical_by_model: dict[str, str] = {}
         self.aliases: dict[str, Model] = {}
+        self.encoded_aliases: dict[str, Model] = {}
         self._build()
 
     # ---- construction ----------------------------------------------------
@@ -146,6 +147,15 @@ class ModelIndex:
             if model_id in self.presets or model_id in self.canonical_groups:
                 continue
             self.aliases[model_id] = self.models[model_id]
+        # OpenCode model ids cannot contain ``/`` (it splits on the first one),
+        # so the plugin encodes aliases as ``provider--upstream``. Accept that
+        # spelling too, unless it would shadow a preset or canonical slug.
+        for alias, model in sorted(self.aliases.items()):
+            encoded = alias.replace("/", "--")
+            if (encoded in self.presets or encoded in self.canonical_groups
+                    or encoded in self.aliases):
+                continue
+            self.encoded_aliases[encoded] = model
 
     def _choose_slug(self, family: _Family, taken: set[str]) -> str | None:
         base = family.base
@@ -215,6 +225,11 @@ class ModelIndex:
             return {"kind": "alias", "requested": requested, "alias": requested,
                     "model": self.aliases[requested],
                     "canonical": self.canonical_by_model.get(requested)}
+        encoded = self.encoded_aliases.get(requested)
+        if encoded is not None:
+            return {"kind": "alias", "requested": requested, "alias": encoded.id,
+                    "model": encoded,
+                    "canonical": self.canonical_by_model.get(encoded.id)}
         return None
 
     # ---- eligibility -----------------------------------------------------

@@ -79,6 +79,17 @@ def test_alias_only_model_is_not_canonical(tmp_path):
     assert index.resolve("openrouter/free")["kind"] == "alias"
 
 
+def test_alias_accepts_opencode_safe_id(tmp_path):
+    model = _model("openrouter/deepseek-v4", "openrouter", "deepseek/deepseek-v4")
+
+    index = _index(tmp_path, [model])
+    resolved = index.resolve("openrouter--deepseek-v4")
+
+    assert resolved["kind"] == "alias"
+    assert resolved["alias"] == "openrouter/deepseek-v4"
+    assert resolved["model"] is model
+
+
 def test_candidates_order_cost_then_priority_then_seed(tmp_path):
     cheap = _model("p/cheap", "p", "vendor/flash", cost_in=1, cost_out=1, seed_rank=1)
     priority = _model("q/priority", "q", "other/flash", cost_in=1, cost_out=1, seed_rank=1)
