@@ -177,6 +177,18 @@ def test_list_models_orders_and_exposes_router_metadata(tmp_path):
     assert alias["provider"] == "openrouter"
 
 
+def test_resolve_tilde_prefixed_latest_alias(tmp_path):
+    model = _model("openrouter/~Latest", "openrouter", "~vendor/Latest")
+
+    index = _index(tmp_path, [model])
+
+    for requested in ("~Latest", "openrouter--~Latest"):
+        resolved = index.resolve(requested)
+        assert resolved["kind"] == "alias"
+        assert resolved["alias"] == "openrouter/~Latest"
+        assert resolved["model"] is model
+
+
 def test_resolve_precedence_and_unknown(tmp_path):
     model = _model("pa/low", "pa", "low")
     index = _index(tmp_path, [model], presets={"low": PRESETS["low"]})

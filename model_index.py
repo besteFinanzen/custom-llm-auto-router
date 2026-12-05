@@ -230,6 +230,18 @@ class ModelIndex:
             return {"kind": "alias", "requested": requested, "alias": encoded.id,
                     "model": encoded,
                     "canonical": self.canonical_by_model.get(encoded.id)}
+        # Handle ~ prefix for OpenRouter "Latest" models (e.g. ~Latest)
+        if requested.startswith("~"):
+            # The alias's last segment is exactly this ~-prefixed name (e.g. ~Latest)
+            for alias, model in self.aliases.items():
+                if alias.split("/")[-1] == requested:
+                    return {"kind": "alias", "requested": requested, "alias": alias,
+                            "model": model,
+                            "canonical": self.canonical_by_model.get(alias)}
+            # Also check for canonical groups with this short name (without ~)
+            plain_name = requested[1:]
+            if plain_name in self.canonical_groups:
+                return {"kind": "canonical", "requested": requested, "canonical": plain_name}
         return None
 
     # ---- eligibility -----------------------------------------------------
