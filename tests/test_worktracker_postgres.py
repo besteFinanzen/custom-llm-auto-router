@@ -187,6 +187,10 @@ def test_budget_periods_warn_block_and_branch_scope(store):
     all_branches = store.budget_check(PROJECT, include_branches=True)
     assert {item["branch"] for item in all_branches["budgets"]} == {"main", "dev"}
     assert any(item["used"] == pytest.approx(60.0) for item in all_branches["budgets"])
+    store.add_alias(PROJECT, "key", "legacy-budget-key")
+    via_alias = store.budget_check("legacy-budget-key", "main")
+    assert via_alias["project_key"] == PROJECT
+    assert via_alias["warnings"][0]["id"] == main_budget["id"]
 
     with pytest.raises(ValueError, match="period"):
         store.upsert_budget({"project_key": PROJECT, "period": "hourly", "limit": 1})

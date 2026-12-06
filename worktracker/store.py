@@ -1560,6 +1560,12 @@ class TrackerStore:
                      now: dt.datetime | None = None,
                      include_branches: bool = False) -> dict:
         now = now or utcnow()
+        # Attribution can arrive with an old key, root path or remote while the
+        # budget and UI use the project's canonical key. Resolve read-only so a
+        # late client cannot bypass or duplicate a budget.
+        project = self.lookup_project(project_key)
+        if project:
+            project_key = project["key"]
         budgets = self._fetchall(
             "SELECT * FROM tracker_budgets WHERE project_key = %s AND enabled = true",
             (project_key,))

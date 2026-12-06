@@ -10,15 +10,20 @@ from .store import TrackerStore, utcnow
 
 
 def payload(result: dict) -> dict:
+    project = result.get("project_key")
+    message = ("AI budget exhausted for this project/branch: "
+               + ", ".join(
+                   f"{b['metric']} {b['used']:g}/{b['limit']:g} "
+                   f"({b['period']}, {b.get('branch') or 'project-wide'})"
+                   for b in result.get("blocked_by") or []))
+    if project:
+        message += f" · project {project}"
     return {
         "error": {
-            "message": "AI budget exhausted for this project/branch: "
-                       + ", ".join(
-                           f"{b['metric']} {b['used']:g}/{b['limit']:g} "
-                           f"({b['period']}, {b.get('branch') or 'project-wide'})"
-                           for b in result.get("blocked_by") or []),
+            "message": message,
             "type": "budget_exceeded",
             "code": "budget_exceeded",
+            "project_key": project,
             "budgets": result.get("blocked_by") or [],
             "warnings": result.get("warnings") or [],
             "fix": "Raise or remove the cap in Worktracker > Budgets, or switch branch/project.",
