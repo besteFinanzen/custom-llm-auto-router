@@ -1305,11 +1305,16 @@ async def delete_budget(budget_id: str, request: Request):
 
 
 @router.get("/budget/check", dependencies=[Depends(Auth("read"))])
-async def budget_check(request: Request, project_key: str, branch: str | None = None):
+async def budget_check(request: Request, project_key: str, branch: str | None = None,
+                       include_branches: bool = False):
     gate = getattr(request.app.state, "wt_budget_gate", None)
     try:
-        result = await _run(gate.check if gate else _store(request).budget_check,
-                            project_key, branch)
+        if include_branches:
+            result = await _run(_store(request).budget_check, project_key, branch,
+                                None, True)
+        else:
+            result = await _run(gate.check if gate else _store(request).budget_check,
+                                project_key, branch)
     except Exception as exc:
         raise _bad(exc) from exc
     return result
@@ -1833,6 +1838,11 @@ async def refresh_now(request: Request):
 @router.get("/rejected", dependencies=[Depends(Auth("read"))])
 async def rejected(request: Request, limit: int = 100):
     return {"rejected": await _run(_store(request).rejected, _int(limit, 100, 1, 1000))}
+
+
+@router.delete("/rejected", dependencies=[Depends(Auth("admin", require_configured=True))])
+async def clear_rejected(request: Request):
+    return {"deleted": await _run(_store(request).clear_rejected)}
 
 
 # ------------------------------------------------- WakaTime backup/import

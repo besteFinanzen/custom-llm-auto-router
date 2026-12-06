@@ -1557,15 +1557,17 @@ class TrackerStore:
         return start.astimezone(dt.timezone.utc), end.astimezone(dt.timezone.utc)
 
     def budget_check(self, project_key: str, branch: str | None = None,
-                     now: dt.datetime | None = None) -> dict:
+                     now: dt.datetime | None = None,
+                     include_branches: bool = False) -> dict:
         now = now or utcnow()
         budgets = self._fetchall(
             "SELECT * FROM tracker_budgets WHERE project_key = %s AND enabled = true",
             (project_key,))
-        if branch:
-            budgets = [b for b in budgets if b["branch"] in (None, branch)]
-        else:
-            budgets = [b for b in budgets if b["branch"] is None]
+        if not include_branches:
+            if branch:
+                budgets = [b for b in budgets if b["branch"] in (None, branch)]
+            else:
+                budgets = [b for b in budgets if b["branch"] is None]
         warnings: list[dict] = []
         blocked: list[dict] = []
         evaluated: list[dict] = []
@@ -1793,6 +1795,13 @@ class TrackerStore:
         for row in rows:
             row["ts"] = _iso(row["ts"])
         return rows
+
+    def clear_rejected(self) -> int:
+        """Clear the operational missing-attribution log, not usage history."""
+        row = require(self._fetchone(
+            "WITH deleted AS (DELETE FROM tracker_rejected_requests RETURNING 1) "
+            "SELECT count(*) AS n FROM deleted"))
+        return int(row["n"])
 
     def start_refresh(self, source: str) -> int:
         return int(require(self._fetchone(

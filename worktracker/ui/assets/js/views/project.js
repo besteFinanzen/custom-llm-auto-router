@@ -496,7 +496,7 @@ export async function render(host, ctx) {
   const [featuresData, suggestionsData, check, sessionsData] = await Promise.all([
     api.get(`/features?project_key=${encodeURIComponent(key)}&days=${days}`).catch(() => ({ features: [] })),
     api.get(`/features/suggest?project_key=${encodeURIComponent(key)}`).catch(() => ({ suggestions: [] })),
-    api.get(`/budget/check?project_key=${encodeURIComponent(key)}`).catch(() => ({ budgets: [] })),
+    api.get(`/budget/check?project_key=${encodeURIComponent(key)}&include_branches=true`).catch(() => ({ budgets: [] })),
     api.get(`/sessions?days=${days}&project_key=${encodeURIComponent(key)}`).catch(() => ({ sessions: [] })),
   ]);
   const features = featuresData.features || [];

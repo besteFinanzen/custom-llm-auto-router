@@ -33,7 +33,7 @@ def test_payload_describes_the_blocked_budgets():
                     "warnings": [{"metric": "cost_usd"}]})
     error = body["error"]
     assert error["type"] == "budget_exceeded" and error["code"] == "budget_exceeded"
-    assert "cost_usd 12.5/10 (monthly)" in error["message"]
+    assert "cost_usd 12.5/10 (monthly, project-wide)" in error["message"]
     assert error["budgets"][0]["period"] == "monthly"
     assert error["warnings"][0]["metric"] == "cost_usd"
     assert "Worktracker" in error["fix"]

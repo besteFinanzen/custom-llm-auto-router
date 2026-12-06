@@ -184,6 +184,9 @@ def test_budget_periods_warn_block_and_branch_scope(store):
     assert dev["blocked_by"][0]["metric"] == "cost"
     assert dev["blocked_by"][0]["used"] == pytest.approx(50.0)
     assert store.budget_check(PROJECT, None)["budgets"] == []
+    all_branches = store.budget_check(PROJECT, include_branches=True)
+    assert {item["branch"] for item in all_branches["budgets"]} == {"main", "dev"}
+    assert any(item["used"] == pytest.approx(60.0) for item in all_branches["budgets"])
 
     with pytest.raises(ValueError, match="period"):
         store.upsert_budget({"project_key": PROJECT, "period": "hourly", "limit": 1})
@@ -253,6 +256,8 @@ def test_heartbeats_presence_jobs_and_time_breakdown(store):
     store.record_rejected({"session": "sess-1", "project_key": PROJECT,
                            "missing": ["device"], "path": "/v1/chat/completions"})
     assert store.rejected()[0]["missing"] == ["device"]
+    assert store.clear_rejected() >= 1
+    assert store.rejected() == []
 
 
 def test_project_registry_exposes_canonical_metadata_and_aliases(store):

@@ -342,7 +342,11 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   rename, commits, commit detail, recompute
 - Ingestion: `heartbeats`, `snapshots`, `tool-events`, `commits`, `presence`,
   `usage` (batch; rejects invalid rows individually)
-- Budgets: list, create, delete, `budget/check`
+- Budgets: list, create, delete, `budget/check` (add `include_branches=true`
+  for the project view; the router checks only the request's project-wide and
+  matching branch budgets)
+- Rejected requests: `GET /worktracker/api/rejected`, `DELETE` to clear the
+  operational missing-attribution list (admin only; usage history is untouched)
 - Jobs: list, put, delete, preview, export, import
 - Refresh: status (`GET`) and run (`POST`)
 - API keys (admin only): `GET /worktracker/api/keys` (list),

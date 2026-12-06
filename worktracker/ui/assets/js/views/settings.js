@@ -651,7 +651,7 @@ async function renderJobs(host) {
   });
 }
 
-async function renderAttribution(host) {
+async function renderAttribution(host, ctx) {
   const [config, rejected] = await Promise.all([
     api.get("/config"),
     api.get("/rejected?limit=50").catch(() => ({ rejected: [] })),
@@ -690,7 +690,23 @@ async function renderAttribution(host) {
       ${installStep("VS Code", `Install the official WakaTime extension, point its API URL at <span class="mono">${esc(config.public_url || location.origin)}</span>, and use an editor key.`)}
     </div>` })}
   </div>
-  <div style="margin-top:16px">${card({ title: "Missing attribution", body: rejectedTable.html, flush: true })}</div>`;
+  <div style="margin-top:16px">${card({ title: "Missing attribution",
+    actions: (rejected.rejected || []).length
+      ? `<button class="btn sm danger" id="clear-rejected">Clear list</button>` : "",
+    body: rejectedTable.html, flush: true })}</div>`;
+  host.querySelector("#clear-rejected")?.addEventListener("click", async () => {
+    const confirmed = await confirmDialog({
+      title: "Clear missing-attribution records?",
+      body: "This clears the operational warning list only. Usage and spend history are not changed.",
+      confirmLabel: "Clear list", danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      const result = await api.del("/rejected");
+      toast(`Cleared ${integer(result.deleted)} missing-attribution record${result.deleted === 1 ? "" : "s"}`);
+      if (ctx?.reload) ctx.reload(); else await renderAttribution(host, ctx);
+    } catch (error) { toast(error.message, "err"); }
+  });
 }
 
 function installStep(title, body) {
@@ -752,6 +768,6 @@ export async function render(host, ctx) {
   if (tab === "backup") await renderBackup(body);
   if (tab === "keys") await renderKeys(body);
   if (tab === "jobs") await renderJobs(body);
-  if (tab === "attribution") await renderAttribution(body);
+  if (tab === "attribution") await renderAttribution(body, ctx);
   if (tab === "runtime") await renderRuntime(body);
 }

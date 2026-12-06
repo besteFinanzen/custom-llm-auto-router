@@ -181,6 +181,11 @@ def test_budget_jobs_refresh_and_management_endpoints(api, store, monkeypatch):
     identifier = response.json()["budget"]["id"]
     assert api.get("/worktracker/api/budgets?project_key=path:/repo/demo", headers=h).status_code == 200
     assert api.get("/worktracker/api/budget/check?project_key=path:/repo/demo", headers=h).status_code == 200
+    all_branches = api.get(
+        "/worktracker/api/budget/check?project_key=path:/repo/demo&include_branches=true",
+        headers=h)
+    assert all_branches.status_code == 200
+    assert any(item["branch"] == "main" for item in all_branches.json()["budgets"])
     assert api.delete("/worktracker/api/budgets/not-a-uuid", headers=h).status_code in (400, 404, 500)
     assert api.delete(f"/worktracker/api/budgets/{identifier}", headers=h).status_code == 200
     assert api.delete(f"/worktracker/api/budgets/{identifier}", headers=h).status_code == 404
@@ -204,6 +209,12 @@ def test_budget_jobs_refresh_and_management_endpoints(api, store, monkeypatch):
     status = api.get("/worktracker/api/refresh", headers=h).json()
     assert isinstance(status["runs"], list) and "benchmarks" in status
     assert api.get("/worktracker/api/rejected?limit=99999", headers=h).status_code == 200
+    store.record_rejected({"session": "sess-clear", "project_key": "path:/repo/demo",
+                           "missing": ["device"]})
+    assert api.get("/worktracker/api/rejected", headers=h).json()["rejected"]
+    cleared = api.delete("/worktracker/api/rejected", headers=h)
+    assert cleared.status_code == 200 and cleared.json()["deleted"] >= 1
+    assert api.get("/worktracker/api/rejected", headers=h).json()["rejected"] == []
     bad = dict(budget, metric="bogus")
     assert api.post("/worktracker/api/budgets", headers=h, json=bad).status_code == 400
     assert api.put("/worktracker/api/jobs/invalid", headers=h,

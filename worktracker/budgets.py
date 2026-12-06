@@ -14,7 +14,8 @@ def payload(result: dict) -> dict:
         "error": {
             "message": "AI budget exhausted for this project/branch: "
                        + ", ".join(
-                           f"{b['metric']} {b['used']:g}/{b['limit']:g} ({b['period']})"
+                           f"{b['metric']} {b['used']:g}/{b['limit']:g} "
+                           f"({b['period']}, {b.get('branch') or 'project-wide'})"
                            for b in result.get("blocked_by") or []),
             "type": "budget_exceeded",
             "code": "budget_exceeded",
