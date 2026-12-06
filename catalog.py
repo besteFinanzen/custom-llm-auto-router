@@ -8,6 +8,19 @@ import yaml
 
 ROOT = pathlib.Path(__file__).resolve().parent
 
+DATA_POLICY_VALUES = ("no", "yes", "unknown")
+
+
+def normalize_data_policy(value: object) -> str:
+    """Normalize a provider's ``trains_on_data`` declaration.
+
+    Only an explicit ``no`` counts as safe for the "no training data" routing
+    switch; anything missing or unrecognized is treated as ``unknown`` so a
+    typo can never silently opt a provider into the safe set.
+    """
+    text = str(value or "").strip().lower()
+    return text if text in DATA_POLICY_VALUES else "unknown"
+
 
 def load_dotenv(path: pathlib.Path | None = None) -> None:
     """Populate os.environ from a KEY=VALUE file (no override of existing env)."""
@@ -54,6 +67,9 @@ class Provider:
         self.models_url = cfg.get("models_url")
         # Tie-breaker for canonical same-model routing: higher wins among equal costs.
         self.priority = int(cfg.get("priority", 0) or 0)
+        # Operator declaration: does this provider train on submitted prompts?
+        # ``no`` is the only value that passes the no-training-data switch.
+        self.trains_on_data = normalize_data_policy(cfg.get("trains_on_data"))
         # models.dev key used for costs/limits/canonical ids (defaults to the
         # provider id when a snapshot has that key).
         self.mdev_provider = str(cfg.get("mdev_provider") or "").strip() or None

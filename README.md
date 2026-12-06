@@ -119,6 +119,18 @@ minimum (and escalate to a bigger preset when nothing fits). Set `context_tiers:
 to make every preset enforce its static `min_context`. Every preset uses the same
 tier table; only the fallback `min_context` differs.
 
+### Data policy
+
+Each provider declares `trains_on_data: no | yes | unknown` (default `unknown`).
+Set it in **Settings → Providers** or directly in `catalog.yaml`. Turning on
+`policy.only_no_train` (dashboard **Presets & policy → only_no_train**) restricts
+every preset, canonical model, alias and `direct/` request to providers that
+declare `no`; `yes` and `unknown` are rejected with `error.type:
+no_training_data_policy`. Unknown is excluded on purpose, so a provider has to
+make an explicit no-training claim to pass. `/v1/models` exposes the flag as
+`router.trains_on_data`, and the OpenCode plugin can sort, label and hide the
+picker from it (see `integrations/opencode/README.md`).
+
 ## Selection algorithm
 
 1. Resolve `model` in this order: `direct/<provider>/<upstream>` debug bypass;

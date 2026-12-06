@@ -83,10 +83,27 @@ def test_upsert_preserves_other_providers_and_rejects_inline_secret(admin):
     {"base_url": "https://user:pass@example.com"},
     {"base_url": "https://api.example.com", "api_key_env": "not-upper"},
     {"base_url": "https://api.example.com", "priority": "high"},
+    {"base_url": "https://api.example.com", "trains_on_data": "maybe"},
 ])
 def test_invalid_provider_payloads_are_rejected(payload):
     with pytest.raises(CatalogAdminError):
         validate_provider("new", payload)
+
+
+def test_trains_on_data_is_normalized_and_visible(admin, monkeypatch):
+    cfg = validate_provider("new", {
+        "base_url": "https://api.example.com", "trains_on_data": " NO ",
+    })
+    assert cfg["trains_on_data"] == "no"
+    admin.upsert("beta", {"base_url": "https://api.beta.example/v1",
+                          "trains_on_data": "no"})
+    beta = next(item for item in admin.providers() if item["id"] == "beta")
+    assert beta["trains_on_data"] == "no"
+    monkeypatch.setattr("worktracker.catalog_admin.modelsdev.load_snapshot",
+                        lambda _path: {"new": {
+                            "name": "New", "npm": "@ai-sdk/openai-compatible",
+                            "api": "https://api.new.example/v1"}})
+    assert admin.prefill("new")["trains_on_data"] == "unknown"
 
 
 def test_write_only_key_round_trip_and_origin_change(admin):

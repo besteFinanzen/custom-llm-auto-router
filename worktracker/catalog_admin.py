@@ -29,6 +29,7 @@ from worktracker.secrets import (
 PROVIDER_ID = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,127}$")
 SECRET_FIELDS = {"api_key", "key", "token", "secret", "password"}
+DATA_POLICY_VALUES = ("no", "yes", "unknown")
 REDACTED = "[redacted]"
 
 
@@ -121,6 +122,12 @@ def validate_provider(provider_id: str, payload: dict[str, Any],
             raise CatalogAdminError("priority must be an integer") from exc
     if "allow_private" in out:
         out["allow_private"] = _bool(out["allow_private"])
+    if "trains_on_data" in out:
+        declared = str(out["trains_on_data"] or "").strip().lower()
+        if declared not in DATA_POLICY_VALUES:
+            raise CatalogAdminError(
+                "trains_on_data must be one of: no, yes, unknown")
+        out["trains_on_data"] = declared
     if "headers" in out and out["headers"] is not None:
         headers = out["headers"]
         if not isinstance(headers, dict):
@@ -187,6 +194,11 @@ class CatalogAdmin:
             "priority": int(cfg.get("priority", 0) or 0),
             "mdev_provider": str(cfg.get("mdev_provider") or ""),
             "allow_private": _bool(cfg.get("allow_private"), False),
+            "trains_on_data": (
+                str(cfg.get("trains_on_data") or "").strip().lower()
+                if str(cfg.get("trains_on_data") or "").strip().lower()
+                in DATA_POLICY_VALUES else "unknown"
+            ),
             "balance": cfg.get("balance") if isinstance(cfg.get("balance"), dict) else {"type": "none"},
             "discovery": cfg.get("discovery") if isinstance(cfg.get("discovery"), dict) else {},
             "headers": sorted(str(k) for k in (cfg.get("headers") or {}) if str(k)),
@@ -328,6 +340,7 @@ class CatalogAdmin:
             "mdev_provider": provider_id,
             "enabled": True,
             "priority": 0,
+            "trains_on_data": "unknown",
             "discovery": {"enabled": True},
             "models": modelsdev.provider_models(data, provider_id),
         }

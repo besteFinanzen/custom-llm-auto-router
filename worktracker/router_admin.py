@@ -71,6 +71,8 @@ def validate_policy(value: Any) -> dict[str, Any]:
     for field in ("canonical_fallback_preset", "aux_preset"):
         if field in out and out[field] not in (None, ""):
             out[field] = str(out[field]).strip()
+    if "only_no_train" in out:
+        out["only_no_train"] = bool(out["only_no_train"])
     discovery = out.get("discovery")
     if discovery is not None and not isinstance(discovery, dict):
         raise CatalogAdminError("policy.discovery must be an object")

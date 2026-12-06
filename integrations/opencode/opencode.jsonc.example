@@ -43,7 +43,20 @@
         "refreshSeconds": 300,
 
         // Timeout for each inventory fetch, in milliseconds.
-        "timeoutMs": 5000
+        "timeoutMs": 5000,
+
+        // Picker ordering: recommended | cost | name | context.
+        "sort": "recommended",
+
+        // Model ids pinned to the top of the picker, in this order.
+        "order": [],
+
+        // Append cost / context / data-policy facts to each model name.
+        "labels": { "cost": true, "context": true, "dataPolicy": true },
+
+        // Hide every non-preset model whose provider is not explicitly
+        // `trains_on_data: no`. Pair with policy `only_no_train` on the gateway.
+        "hideTraining": false
       }
     }
   ]

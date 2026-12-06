@@ -35,7 +35,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import balance as balance_mod
-from catalog import ROOT, Catalog, Model, apply_provider_secrets, load_dotenv
+from catalog import ROOT, Catalog, Model, apply_provider_secrets, load_dotenv, normalize_data_policy
 from discovery import load_discovered
 from model_index import ModelIndex
 from selector import (
@@ -680,6 +680,33 @@ def _filter_free_only(rt: Runtime, candidates: list[Model]) -> tuple[list[Model]
     return kept, rejected
 
 
+def _filter_no_train(rt: Runtime, candidates: list[Model]) -> tuple[list[Model], list[dict]]:
+    """Keep only models whose provider declares it never trains on prompts.
+
+    ``trains_on_data`` is an operator declaration (``catalog.yaml`` provider
+    field). Anything other than an explicit ``no`` is excluded: an unknown
+    provider must not be treated as safe by accident.
+    """
+    kept: list[Model] = []
+    rejected: list[dict] = []
+    for model in candidates:
+        target = model
+        if str(model.id).startswith("direct/"):
+            known = _known_model(rt, model.provider, model.upstream)
+            if known is not None:
+                target = known
+        provider = rt.catalog.providers.get(target.provider)
+        declared = normalize_data_policy(getattr(provider, "trains_on_data", "unknown"))
+        if declared == "no":
+            kept.append(model)
+        else:
+            rejected.append({
+                "id": model.id,
+                "reason": f"no-training-data policy: provider {target.provider} is {declared}",
+            })
+    return kept, rejected
+
+
 def _merge_candidates(primary: list[Model], secondary: list[Model]) -> list[Model]:
     """Concatenate candidates, keeping the first occurrence of each model id.
 
@@ -1187,6 +1214,21 @@ def create_app(config_dir: pathlib.Path | None = None,
         if free_only:
             candidates, free_rejections = _filter_free_only(rt, candidates)
             rec["rejected"].extend(free_rejections)
+
+        no_train_only = bool(rt.policy.get("only_no_train"))
+        if no_train_only and candidates:
+            candidates, no_train_rejections = _filter_no_train(rt, candidates)
+            rec["rejected"].extend(no_train_rejections)
+            rec["no_train_only"] = True
+            if not candidates:
+                rec["error"] = "no-training-data policy"
+                rt.log_decision(rec)
+                return err(
+                    503,
+                    "no eligible model: only_no_train is on and every candidate "
+                    "provider is 'yes' or 'unknown' for trains_on_data; declare "
+                    "trains_on_data: no on a provider or turn the policy off",
+                    "no_training_data_policy")
 
         if not candidates:
             rec["error"] = "free-only budget" if free_only else "no candidates"

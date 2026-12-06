@@ -87,6 +87,10 @@ describe("parseRouterOptions", () => {
       includeAliases: false,
       refreshSeconds: DEFAULT_REFRESH_SECONDS,
       timeoutMs: DEFAULT_TIMEOUT_MS,
+      sort: "recommended",
+      order: [],
+      labels: { cost: true, context: true, dataPolicy: true },
+      hideTraining: false,
     })
     expect(parseRouterOptions({ providerID: "bad id", baseURL: "ftp://x", timeoutMs: 1 })).toMatchObject({
       providerID: "router",
@@ -114,8 +118,27 @@ describe("parseRouterOptions", () => {
       includeAliases: true,
       refreshSeconds: 0,
       timeoutMs: 60_000,
+      sort: "recommended",
+      order: [],
+      labels: { cost: true, context: true, dataPolicy: true },
+      hideTraining: false,
     })
     expect(parseRouterOptions({ includeAliases: "true" }).includeAliases).toBe(false)
+  })
+
+  it("parses sorting, pinning, labels and the no-training switch", () => {
+    const options = parseRouterOptions({
+      sort: "cost",
+      order: ["high", " ", "low"],
+      labels: { cost: false, context: true, dataPolicy: "yes" },
+      hideTraining: true,
+    })
+    expect(options.sort).toBe("cost")
+    expect(options.order).toEqual(["high", "low"])
+    expect(options.labels).toEqual({ cost: false, context: true, dataPolicy: true })
+    expect(options.hideTraining).toBe(true)
+    expect(parseRouterOptions({ sort: "sideways" }).sort).toBe("recommended")
+    expect(parseRouterOptions({ hideTraining: "true" }).hideTraining).toBe(false)
   })
 })
 
@@ -177,7 +200,7 @@ describe("toModelInfo", () => {
     expect(model.id).toBe("coder")
     expect(model.modelID).toBe("coder")
     expect(model.providerID).toBe(PROVIDER)
-    expect(model.name).toBe("Router Coder (<=$2/1M)")
+    expect(model.name).toBe("Router Coder (<=$2/1M) · 131k")
     expect(model.type).toBe("chat")
     expect(model.capabilities.tools).toBe(true)
     expect(model.capabilities.input).toEqual(["text"])
@@ -193,7 +216,7 @@ describe("toModelInfo", () => {
     const model = toModelInfo(alias("openrouter/deepseek-v4"), PROVIDER, used)
     expect(model.id).toBe("openrouter--deepseek-v4")
     expect(model.modelID).toBe("openrouter/deepseek-v4")
-    expect(model.name).toBe("openrouter/deepseek-v4")
+    expect(model.name).toBe("openrouter/deepseek-v4 · 200k")
     expect(model.family).toBe("deepseek-v4")
   })
 
@@ -219,6 +242,58 @@ describe("toModelInfo", () => {
     const model = toModelInfo(canonical("old-model", { disabled: true, status: "deprecated" }), PROVIDER)
     expect(model.enabled).toBe(false)
     expect(model.status).toBe("deprecated")
+  })
+
+  it("appends cost, context and data-policy labels and can hide them", () => {
+    const labelled = toModelInfo(
+      canonical("deepseek-v4", { cost_in: 0, cost_out: 0, trains_on_data: "no" }),
+      PROVIDER,
+    )
+    expect(labelled.name).toBe("deepseek-v4 · free · 200k · no-train")
+    const train = toModelInfo(canonical("other", { trains_on_data: "yes" }), PROVIDER)
+    expect(train.name).toContain("trains")
+    const plain = toModelInfo(
+      canonical("deepseek-v4", { trains_on_data: "no" }),
+      PROVIDER,
+      new Set<string>(),
+      { cost: false, context: false, dataPolicy: false },
+    )
+    expect(plain.name).toBe("deepseek-v4")
+  })
+})
+
+describe("buildModels options", () => {
+  it("sorts by name, cost and context while keeping pinned ids first", () => {
+    const entries = [
+      canonical("zeta", { cost_in: 9, cost_out: 9, context: 8_000 }),
+      canonical("alpha", { cost_in: 0, cost_out: 0, context: 32_000 }),
+      canonical("mid", { cost_in: 1, cost_out: 1, context: 128_000 }),
+    ]
+    const names = buildModels(entries, PROVIDER, false, { sort: "name" }).map((m) => String(m.id))
+    expect(names.indexOf("alpha")).toBeLessThan(names.indexOf("mid"))
+    expect(names.indexOf("mid")).toBeLessThan(names.indexOf("zeta"))
+    const costs = buildModels(entries, PROVIDER, false, { sort: "cost" }).map((m) => String(m.id))
+    expect(costs.indexOf("alpha")).toBeLessThan(costs.indexOf("mid"))
+    expect(costs.indexOf("mid")).toBeLessThan(costs.indexOf("zeta"))
+    const contexts = buildModels(entries, PROVIDER, false, { sort: "context" }).map((m) => String(m.id))
+    expect(contexts.indexOf("mid")).toBeLessThan(contexts.indexOf("alpha"))
+    expect(contexts.indexOf("alpha")).toBeLessThan(contexts.indexOf("zeta"))
+    const pinned = buildModels(entries, PROVIDER, false, { order: ["zeta"] }).map((m) => String(m.id))
+    expect(pinned[0]).toBe("zeta")
+  })
+
+  it("hides models whose provider is not explicitly no-training", () => {
+    const entries = [
+      preset("low"),
+      canonical("safe", { trains_on_data: "no" }),
+      canonical("maybe", { trains_on_data: "unknown" }),
+      canonical("trainer", { trains_on_data: "yes" }),
+    ]
+    const ids = buildModels(entries, PROVIDER, false, { hideTraining: true }).map((m) => String(m.id))
+    expect(ids).toContain("safe")
+    expect(ids).not.toContain("maybe")
+    expect(ids).not.toContain("trainer")
+    expect(ids.slice(0, PRESET_ORDER.length)).toEqual([...PRESET_ORDER])
   })
 })
 

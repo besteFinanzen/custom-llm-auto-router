@@ -511,6 +511,13 @@ function providerForm(provider, prefill) {
   const checkbox = (key, label) => fieldNode(label, el("input", {
     type: "checkbox", checked: Boolean(base[key]), "data-provider-check": key,
   }));
+  const dataPolicy = el("select", { "data-provider-field": "trains_on_data" },
+    [["no", "No — never trains on prompts"],
+     ["yes", "Yes — may train on prompts"],
+     ["unknown", "Unknown — excluded by the no-training switch"]]
+      .map(([value, label]) => el("option", {
+        value, text: label, selected: (base.trains_on_data || "unknown") === value,
+      })));
   const body = el("div", {},
     fieldNode("Provider id", el("input", {
       value: id, "data-provider-field": "id", disabled: Boolean(provider),
@@ -521,6 +528,7 @@ function providerForm(provider, prefill) {
     fieldNode("Models URL", input("models_url"), "optional; defaults to base URL + /models"),
     fieldNode("API key env", input("api_key_env"), "optional; you can store the key encrypted below"),
     fieldNode("models.dev provider", input("mdev_provider"), "used for model prices/canonical names"),
+    fieldNode("Trains on prompts", dataPolicy, "only 'no' passes the no-training policy"),
     fieldNode("Priority", input("priority", { type: "number" }), "higher wins cost ties"),
     checkbox("enabled", "Enabled"),
     checkbox("allow_private", "Allow private network (SSRF risk)"),
@@ -776,6 +784,9 @@ async function renderRouterPresets(host, ctx) {
           <div class="field-row">
             ${field("Discovery", `<input data-policy-discovery type="checkbox" ${(policy.discovery || {}).enabled !== false ? "checked" : ""}>`)}
             ${field("Discovery cache", `<input data-policy-field="balance_cache_seconds" type="number" value="${attr(policy.balance_cache_seconds ?? 3600)}">`)}
+          </div>
+          <div class="field-row">
+            ${field("No-training policy", `<input data-policy-flag="only_no_train" type="checkbox" ${policy.only_no_train ? "checked" : ""}>`, "route only to providers that declare trains_on_data: no")}
           </div>`,
       })}
       ${card({
@@ -829,6 +840,9 @@ async function renderRouterPresets(host, ctx) {
     }
     host.querySelectorAll("[data-policy-field]").forEach((input) => {
       if (input.value !== "") policy[input.dataset.policyField] = Number(input.value);
+    });
+    host.querySelectorAll("[data-policy-flag]").forEach((input) => {
+      policy[input.dataset.policyFlag] = input.checked;
     });
     policy.discovery = { ...(policy.discovery || {}), enabled: host.querySelector("[data-policy-discovery]").checked };
     const blocklist = host.querySelector("#blocklist-text").value.split("\n").map((line) => line.trim()).filter(Boolean);

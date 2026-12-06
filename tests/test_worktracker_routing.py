@@ -323,6 +323,32 @@ def test_budget_reservation_uses_the_selected_model_not_a_global_max(client, stu
     assert stub.httpd.state["received"][-1]["model"] == "cheap"
 
 
+def test_only_no_train_blocks_providers_that_train_or_are_unknown(client):
+    rt = client._transport.app.state.wt_runtime
+    rt.catalog.providers["fake"].trains_on_data = "yes"
+    rt.catalog.providers["fake2"].trains_on_data = "unknown"
+    rt.policy["only_no_train"] = True
+    response = run(client.post("/v1/chat/completions", json={
+        "model": "low",
+        "messages": [{"role": "user", "content": "hello"}],
+    }, headers=complete_headers()))
+    assert response.status_code == 503
+    assert response.json()["error"]["type"] == "no_training_data_policy"
+    assert "trains_on_data" in response.json()["error"]["message"]
+
+
+def test_only_no_train_routes_when_a_provider_declares_no(client):
+    rt = client._transport.app.state.wt_runtime
+    rt.catalog.providers["fake"].trains_on_data = "yes"
+    rt.catalog.providers["fake2"].trains_on_data = "no"
+    rt.policy["only_no_train"] = True
+    response = run(client.post("/v1/chat/completions", json={
+        "model": "low",
+        "messages": [{"role": "user", "content": "hello"}],
+    }, headers=complete_headers()))
+    assert response.status_code == 200
+
+
 def test_free_only_payload_explains_the_zero_budget():
     error = free_only_payload({"budgets": [
         {"id": "free", "metric": "cost", "limit": 0, "free_only": True}],

@@ -66,6 +66,50 @@ Make sure the gateway is running first (`python gateway.py`, listening on
 `http://[IP_ADDRESS]:4141` by default) and adjust `baseURL` if you bound it
 elsewhere.
 
+### Model list options
+
+The plugin can reshape the OpenCode model picker from its own options, so no
+gateway restart is needed:
+
+```jsonc
+"options": {
+  "sort": "cost",                 // recommended | cost | name | context
+  "order": ["low", "high"],       // pinned first, in this order
+  "hideTraining": true,           // show only models whose provider is `no`
+  "labels": { "cost": true, "context": true, "dataPolicy": true }
+}
+```
+
+- `sort` — `recommended` keeps presets first, then canonical models, then
+  aliases. `cost` sorts by blended `$/1M` (unknown prices last), `name` is
+  alphabetical, `context` is largest window first.
+- `order` — model ids (gateway ids, e.g. `low` or `openrouter/deepseek-v4`)
+  pinned to the top of the list.
+- `labels` — append compact facts to the model name in the picker, e.g.
+  `Router High (<=$5/1M) · $0.40/1M · 200k · no-train`. `dataPolicy` prints
+  `no-train` or `trains` from the provider's `trains_on_data` flag.
+- `hideTraining` — hides every non-preset model whose provider is not
+  explicitly `trains_on_data: no`. Presets are hidden server-side by the
+  gateway policy instead (see below), so the picker labels them `no-train`
+  when `only_no_train` is on.
+
+The matching server-side switch lives in the dashboard under
+**Presets & policy → only_no_train**, or in `catalog.yaml`:
+
+```yaml
+policy:
+  only_no_train: true
+providers:
+  openrouter:
+    trains_on_data: no      # no | yes | unknown (default unknown)
+```
+
+With `only_no_train: true` the gateway refuses any request that would route to
+a provider marked `yes` or `unknown` and returns
+`503 no_training_data_policy`. Set the flag per provider in
+**Settings → Providers**. Treating `unknown` as disallowed is deliberate: only
+an explicit claim that prompts are not used for training passes.
+
 The gateway requires a bearer key on `/v1/*`. The provider block can use a
 mode-0600 file reference such as `{file:~/.config/opencode/router-token}`. The
 plugin reads its key from the environment name in `apiKeyEnv`

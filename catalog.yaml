@@ -25,6 +25,10 @@ policy:
   # bigger-context preset instead of failing.
   context_headroom: 1.10        # safety margin on the estimated prompt size
   output_reserve_tokens: 4096   # reserve when the request has no max_tokens
+  # Privacy switch: only route to providers whose trains_on_data is explicitly
+  # `no`. Presets, canonical groups, aliases and direct/ requests all pass the
+  # same filter; unknown providers are excluded.
+  only_no_train: false
   # Dynamic context floors: small prompts may take small-context models while large
   # prompts keep the preset's minimum. Each tier maps an upper bound on the estimated
   # prompt size to the smallest context window that request may use; a prompt larger
@@ -57,10 +61,15 @@ policy:
 
 blocklist: []                   # model ids never routed (curated or discovered)
 
+# providers:
+#   trains_on_data: no | yes | unknown   (default unknown)
+#     Operator declaration used by policy.only_no_train. Only an explicit `no`
+#     is routed when that switch is on; `unknown` is excluded on purpose.
 providers:
   e_infra:
     base_url: https://llm.ai.e-infra.cz/v1
     api_key_env: E_INFRA_API_KEY
+    trains_on_data: unknown
     discovery: {default_cost_in: 0, default_cost_out: 0, default_context: 131072}
     balance:
       type: budget               # no known balance API -> budget accounting

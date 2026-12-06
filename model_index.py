@@ -35,6 +35,7 @@ class _ProviderFallback:
     api_key_env: str | None = None
     api_key: str | None = None
     priority: int = 0
+    trains_on_data: str = "unknown"
 
 
 @dataclass
@@ -351,6 +352,9 @@ class ModelIndex:
             router = {**self._base_router("preset"), **estimate}
             router["kind"] = "preset"
             router["source"] = "preset"
+            if self.policy.get("only_no_train"):
+                # every candidate has passed the provider-level policy filter
+                router["trains_on_data"] = "no"
             if estimate:
                 router["preset_estimate"] = estimate
                 router["available"] = bool(estimate.get("candidates"))
@@ -400,6 +404,7 @@ class ModelIndex:
             "output": None,
             "tools": None,
             "image": None,
+            "trains_on_data": None,
             "source": kind,
             "available": True,
         }
@@ -427,6 +432,8 @@ class ModelIndex:
             "output": int(getattr(model, "output", 8192) or 0),
             "tools": tools,
             "image": bool(getattr(model, "image", False)),
+            "trains_on_data": str(getattr(
+                self.providers.get(model.provider), "trains_on_data", "unknown")),
             "source": str(getattr(model, "source", "curated") or "curated"),
             "available": bool(available),
         })

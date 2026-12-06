@@ -34,6 +34,25 @@ export const PRESET_DEFAULTS: Readonly<Record<string, PresetDefault>> = {
 
 export const PRESET_ORDER = ["low", "medium", "high", "orchestrator", "coder"] as const
 
+/** How the plugin orders models in OpenCode's model picker. */
+export type ModelSort = "recommended" | "cost" | "name" | "context"
+
+/** Extra facts appended to the model name shown in OpenCode. */
+export interface RouterLabels {
+  /** blended $/1M, or "free" */
+  cost: boolean
+  /** context window, e.g. "128k" */
+  context: boolean
+  /** "no-train" / "trains" from the provider declaration */
+  dataPolicy: boolean
+}
+
+export const DEFAULT_LABELS: Readonly<RouterLabels> = {
+  cost: true,
+  context: true,
+  dataPolicy: true,
+}
+
 export interface RouterOptions {
   providerID: string
   baseURL: string
@@ -42,6 +61,12 @@ export interface RouterOptions {
   includeAliases: boolean
   refreshSeconds: number
   timeoutMs: number
+  sort: ModelSort
+  /** Gateway model ids pinned to the top, in order. */
+  order: string[]
+  labels: RouterLabels
+  /** Hide models whose provider does not declare `trains_on_data: no`. */
+  hideTraining: boolean
 }
 
 export interface GatewayEndpoints {
@@ -179,6 +204,24 @@ export function parseRouterOptions(input: unknown): RouterOptions {
 
   const refresh = asNumber(record.refreshSeconds)
   const timeout = asNumber(record.timeoutMs)
+  const sortValue = asString(record.sort)
+  const sort: ModelSort =
+    sortValue === "cost" || sortValue === "name" || sortValue === "context"
+      ? sortValue
+      : "recommended"
+  const order = Array.isArray(record.order)
+    ? record.order.map((item) => String(item ?? "").trim()).filter(Boolean)
+    : []
+  const labelsInput = asRecord(record.labels) ?? {}
+  const labels: RouterLabels = {
+    cost: labelsInput.cost === undefined ? DEFAULT_LABELS.cost : labelsInput.cost !== false,
+    context:
+      labelsInput.context === undefined ? DEFAULT_LABELS.context : labelsInput.context !== false,
+    dataPolicy:
+      labelsInput.dataPolicy === undefined
+        ? DEFAULT_LABELS.dataPolicy
+        : labelsInput.dataPolicy !== false,
+  }
   return {
     providerID,
     baseURL,
@@ -188,6 +231,10 @@ export function parseRouterOptions(input: unknown): RouterOptions {
     refreshSeconds:
       refresh === undefined ? DEFAULT_REFRESH_SECONDS : Math.min(86_400, Math.max(0, refresh)),
     timeoutMs: timeout === undefined ? DEFAULT_TIMEOUT_MS : Math.min(60_000, Math.max(500, timeout)),
+    sort,
+    order,
+    labels,
+    hideTraining: record.hideTraining === true,
   }
 }
 
@@ -282,11 +329,46 @@ function statusOf(meta: Record<string, unknown> | undefined): Model.Info["status
   return "active"
 }
 
+function compactUsdPerMillion(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return "unknown"
+  if (value === 0) return "free"
+  if (value < 0.01) return "<$0.01/1M"
+  return `$${Math.round(value * 100) / 100}/1M`
+}
+
+function compactContext(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "?"
+  if (tokens >= 1_000_000) return `${Math.round(tokens / 100_000) / 10}M`
+  return `${Math.round(tokens / 1_000)}k`
+}
+
+function displayName(
+  base: string,
+  kind: ModelKind,
+  meta: Record<string, unknown> | undefined,
+  values: { costIn?: number; costOut?: number; context: number },
+  labels: RouterLabels,
+): string {
+  const parts: string[] = []
+  if (labels.cost && kind !== "preset" && (values.costIn !== undefined || values.costOut !== undefined)) {
+    const blended = 0.75 * (values.costIn ?? 0) + 0.25 * (values.costOut ?? 0)
+    parts.push(compactUsdPerMillion(blended))
+  }
+  if (labels.context) parts.push(compactContext(values.context))
+  if (labels.dataPolicy) {
+    const policy = pickString(meta, "trains_on_data")?.toLowerCase()
+    if (policy === "no") parts.push("no-train")
+    else if (policy === "yes") parts.push("trains")
+  }
+  return parts.length ? `${base} · ${parts.join(" · ")}` : base
+}
+
 /** Convert one gateway entry into an OpenCode `Model.Info`. */
 export function toModelInfo(
   entry: RouterModelEntry,
   providerID: string,
   used: Set<string> = new Set(),
+  labels: RouterLabels = DEFAULT_LABELS,
 ): Model.Info {
   const kind = modelKind(entry)
   const meta = asRecord(entry.router)
@@ -340,6 +422,8 @@ export function toModelInfo(
         ]
 
   const names = modelNames(entry, kind, meta)
+  const name = displayName(names.name, kind, meta,
+    { costIn, costOut, context }, labels)
   const base = Model.Info.default(
     Provider.ID.make(providerID),
     Model.ID.make(safeID),
@@ -350,7 +434,7 @@ export function toModelInfo(
     providerID: Provider.ID.make(providerID),
     type: imageOutput ? "image" : "chat",
     family: Model.Family.make(names.family),
-    name: names.name,
+    name,
     capabilities: {
       tools,
       input: imageInput ? ["text", "image"] : ["text"],
@@ -364,7 +448,12 @@ export function toModelInfo(
   }
 }
 
-function fallbackPresetModel(name: string, providerID: string, used: Set<string>): Model.Info {
+function fallbackPresetModel(
+  name: string,
+  providerID: string,
+  used: Set<string>,
+  labels: RouterLabels = DEFAULT_LABELS,
+): Model.Info {
   const fallback = PRESET_DEFAULTS[name] ?? { name: `Router ${name}`, context: 200_000, output: 32_000 }
   return toModelInfo(
     {
@@ -380,13 +469,70 @@ function fallbackPresetModel(name: string, providerID: string, used: Set<string>
     },
     providerID,
     used,
+    labels,
   )
 }
 
 /** Static preset inventory used before the first successful refresh. */
-export function fallbackPresetModels(providerID: string): Model.Info[] {
+export function fallbackPresetModels(
+  providerID: string,
+  labels: RouterLabels = DEFAULT_LABELS,
+): Model.Info[] {
   const used = new Set<string>()
-  return PRESET_ORDER.map((name) => fallbackPresetModel(name, providerID, used))
+  return PRESET_ORDER.map((name) => fallbackPresetModel(name, providerID, used, labels))
+}
+
+export interface ModelListOptions {
+  labels?: RouterLabels
+  sort?: ModelSort
+  /** Gateway model ids pinned to the top, in order. */
+  order?: readonly string[]
+  /** Drop non-preset models whose provider does not declare `trains_on_data: no`. */
+  hideTraining?: boolean
+}
+
+function blended(model: Model.Info): number {
+  const cost = model.cost[0]
+  if (!cost) return Number.POSITIVE_INFINITY
+  return Number(cost.input) * 0.75 + Number(cost.output) * 0.25
+}
+
+function sortModels(models: Model.Info[], options: ModelListOptions): Model.Info[] {
+  const pinned = new Map<string, number>()
+  for (const [index, id] of (options.order ?? []).entries()) {
+    if (!pinned.has(id)) pinned.set(id, index)
+  }
+  const rank = (model: Model.Info) => pinned.get(String(model.modelID))
+  const sort = options.sort ?? "recommended"
+  const compare = (a: Model.Info, b: Model.Info): number => {
+    if (sort === "name") return String(a.name).localeCompare(String(b.name))
+    if (sort === "cost") {
+      const left = blended(a)
+      const right = blended(b)
+      if (left !== right) return left < right ? -1 : 1
+      return String(a.name).localeCompare(String(b.name))
+    }
+    if (sort === "context") {
+      const delta = Number(b.limit.context) - Number(a.limit.context)
+      if (delta !== 0) return delta
+      return String(a.name).localeCompare(String(b.name))
+    }
+    return 0
+  }
+  return models
+    .map((model, index) => ({ model, index }))
+    .sort((a, b) => {
+      const left = rank(a.model)
+      const right = rank(b.model)
+      if (left !== undefined || right !== undefined) {
+        if (left === undefined) return 1
+        if (right === undefined) return -1
+        if (left !== right) return left - right
+      }
+      const ordered = compare(a.model, b.model)
+      return ordered !== 0 ? ordered : a.index - b.index
+    })
+    .map((item) => item.model)
 }
 
 /**
@@ -400,12 +546,20 @@ export function buildModels(
   entries: readonly RouterModelEntry[],
   providerID: string,
   includeAliases = false,
+  options: ModelListOptions = {},
 ): Model.Info[] {
+  const labels = options.labels ?? DEFAULT_LABELS
   const presets: RouterModelEntry[] = []
   const canonicals: RouterModelEntry[] = []
   const aliases: RouterModelEntry[] = []
   for (const entry of entries) {
     const kind = modelKind(entry)
+    if (kind !== "preset" && options.hideTraining) {
+      const policy = pickString(asRecord(entry.router), "trains_on_data")?.toLowerCase()
+      // Presets are server-enforced under policy.only_no_train; individual
+      // models are only kept when the provider explicitly declares `no`.
+      if (policy !== "no") continue
+    }
     if (kind === "preset") presets.push(entry)
     else if (kind === "canonical") canonicals.push(entry)
     else if (includeAliases) aliases.push(entry)
@@ -417,16 +571,16 @@ export function buildModels(
   for (const name of PRESET_ORDER) {
     const entry = byID.get(name)
     if (entry) {
-      models.push(toModelInfo(entry, providerID, used))
+      models.push(toModelInfo(entry, providerID, used, labels))
       byID.delete(name)
     } else {
-      models.push(fallbackPresetModel(name, providerID, used))
+      models.push(fallbackPresetModel(name, providerID, used, labels))
     }
   }
-  for (const entry of byID.values()) models.push(toModelInfo(entry, providerID, used))
-  for (const entry of canonicals) models.push(toModelInfo(entry, providerID, used))
-  for (const entry of aliases) models.push(toModelInfo(entry, providerID, used))
-  return models
+  for (const entry of byID.values()) models.push(toModelInfo(entry, providerID, used, labels))
+  for (const entry of canonicals) models.push(toModelInfo(entry, providerID, used, labels))
+  for (const entry of aliases) models.push(toModelInfo(entry, providerID, used, labels))
+  return sortModels(models, options)
 }
 
 /** Stable comparison key so refreshes that changed nothing do not reload OpenCode. */
@@ -524,7 +678,7 @@ export class RouterDiscovery {
     private readonly fetcher: InventoryFetcher = (input) => fetchRouterInventory(input),
   ) {
     this.endpoints = gatewayEndpoints(options.baseURL)
-    this.models = fallbackPresetModels(options.providerID)
+    this.models = fallbackPresetModels(options.providerID, options.labels)
     this.signature = inventorySignature(this.models)
   }
 
@@ -552,7 +706,12 @@ export class RouterDiscovery {
       // Keep the last good inventory (or the static fallback on first failure).
       return false
     }
-    const models = buildModels(entries, this.options.providerID, this.options.includeAliases)
+    const models = buildModels(entries, this.options.providerID, this.options.includeAliases, {
+      labels: this.options.labels,
+      sort: this.options.sort,
+      order: this.options.order,
+      hideTraining: this.options.hideTraining,
+    })
     if (!models.length) return false
     const signature = inventorySignature(models)
     if (signature === this.signature) return false

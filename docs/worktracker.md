@@ -311,6 +311,15 @@ key mounted outside `/data`, and API responses expose only `has_key` /
 Native-only providers are marked unsupported; the gateway keeps its
 OpenAI-compatible proxy path.
 
+Each provider also carries `trains_on_data: no | yes | unknown` (default
+`unknown`), editable in the provider form. With `policy.only_no_train: true`,
+every preset, canonical model, alias and `direct/` request is restricted to
+providers that explicitly declare `no`; the rest are filtered with reason
+`no-training-data policy: provider <id> is yes|unknown`, and an empty candidate
+list returns `503` with `error.type: no_training_data_policy`. `/v1/models`
+reports the flag as `router.trains_on_data` so clients such as the OpenCode
+plugin can label and filter the picker locally.
+
 ## API surface
 
 Tracker management routes are under `/worktracker/api` (scopes: `admin` >

@@ -25,12 +25,14 @@ def _model(model_id: str, provider: str, upstream: str, **kw) -> Model:
 
 def _index(tmp_path: pathlib.Path, models: list[Model], *,
            presets: dict | None = None,
-           providers: dict | None = None) -> ModelIndex:
+           providers: dict | None = None,
+           policy: dict | None = None) -> ModelIndex:
     return ModelIndex(
         {model.id: model for model in models},
         presets if presets is not None else PRESETS,
         Ranks(tmp_path / "ranks"),
         providers=providers,
+        policy=policy,
     )
 
 
@@ -175,6 +177,30 @@ def test_list_models_orders_and_exposes_router_metadata(tmp_path):
     assert alias["kind"] == "alias"
     assert alias["canonical"] is None
     assert alias["provider"] == "openrouter"
+
+
+def test_model_entries_expose_the_provider_data_policy(tmp_path):
+    model = _model("pa/flash", "pa", "vendor/flash", alias_only=True)
+    providers = {"pa": Provider("pa", {"base_url": "https://pa.example",
+                                       "trains_on_data": "no"})}
+    index = _index(tmp_path, [model], providers=providers)
+    by_id = {e["id"]: e for e in index.list_models(State(tmp_path / "state"))}
+    assert by_id["pa/flash"]["router"]["trains_on_data"] == "no"
+
+    undeclared = _index(tmp_path / "b", [model],
+                        providers={"pa": Provider("pa", {"base_url": "https://pa.example"})})
+    entry = {e["id"]: e for e in undeclared.list_models(State(tmp_path / "b" / "state"))}
+    assert entry["pa/flash"]["router"]["trains_on_data"] == "unknown"
+
+
+def test_presets_are_marked_no_train_when_the_policy_is_on(tmp_path):
+    index = _index(tmp_path, [], policy={"only_no_train": True})
+    by_id = {e["id"]: e for e in index.list_models(State(tmp_path / "state"))}
+    assert by_id["low"]["router"]["trains_on_data"] == "no"
+
+    off = _index(tmp_path / "b", [], policy={"only_no_train": False})
+    entry = {e["id"]: e for e in off.list_models(State(tmp_path / "b" / "state"))}
+    assert entry["low"]["router"]["trains_on_data"] is None
 
 
 def test_resolve_tilde_prefixed_latest_alias(tmp_path):
