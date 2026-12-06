@@ -93,6 +93,34 @@ gateway restart is needed:
   gateway policy instead (see below), so the picker labels them `no-train`
   when `only_no_train` is on.
 
+### Composer badge (TUI)
+
+The package also exports a `./tui` part. OpenCode loads it with the same
+plugin entry and, while a `router` model is selected, renders a one-line badge
+above the prompt composer:
+
+```
+$2.1/1M · 128k · no-train
+```
+
+The badge reads the same `/v1/models` inventory (and the same `apiKey` /
+`apiKeyEnv`) as the server part, refreshed every `refreshSeconds`. It shows
+the blended `$/1M`, the context window and the provider's data policy
+(`no-train`, `trains`, or `policy unknown` when the provider has not declared
+`trains_on_data`). If the gateway is unreachable it falls back to OpenCode's
+cached model entry for cost/context and keeps the last known policy.
+
+This is terminal-only. OpenCode Desktop has its own GUI plugin surface but no
+model-picker slot, so the badge does not appear there; the ordered, labelled
+model list still does.
+
+Installing the TUI part needs the OpenTUI peers, so run `npm ci` in the plugin
+directory after copying it:
+
+```bash
+cd ~/.config/opencode/plugins/router-tags && npm ci
+```
+
 The matching server-side switch lives in the dashboard under
 **Presets & policy → only_no_train**, or in `catalog.yaml`:
 

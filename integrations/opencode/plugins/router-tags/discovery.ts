@@ -363,6 +363,119 @@ function displayName(
   return parts.length ? `${base} · ${parts.join(" · ")}` : base
 }
 
+/** Provider declaration for whether the upstream trains on request data. */
+export type DataPolicy = "no" | "yes" | "unknown"
+
+export interface RouterModelMeta {
+  /** Gateway model id, e.g. `low` or `openrouter/deepseek-v4`. */
+  id: string
+  kind: string
+  provider?: string
+  trainsOnData: DataPolicy
+  costIn?: number
+  costOut?: number
+  /** Blended $/1M declared by the gateway (or preset estimate). */
+  blendedCost?: number
+  context?: number
+}
+
+/** Facts shown by the TUI composer badge for the selected router model. */
+export interface RouterBadgeFacts {
+  costIn?: number
+  costOut?: number
+  blendedCost?: number
+  context?: number
+}
+
+export interface RouterCatalog {
+  fetchedAt: number
+  /** Keyed by both the gateway id and the selectable OpenCode model id. */
+  models: Map<string, RouterModelMeta>
+}
+
+/** Normalise a `trains_on_data` declaration; anything unrecognised is `unknown`. */
+export function normalizeDataPolicy(value: unknown): DataPolicy {
+  const policy = typeof value === "string" ? value.trim().toLowerCase() : ""
+  return policy === "no" || policy === "yes" ? policy : "unknown"
+}
+
+function modelMeta(entry: RouterModelEntry): RouterModelMeta {
+  const meta = asRecord(entry.router)
+  return {
+    id: entry.id,
+    kind: pickString(meta, "kind") ?? "unknown",
+    provider: pickString(meta, "provider"),
+    trainsOnData: normalizeDataPolicy(meta?.trains_on_data),
+    costIn: pickNumber(meta, "cost_in", "approx_cost_in"),
+    costOut: pickNumber(meta, "cost_out", "approx_cost_out"),
+    blendedCost: pickNumber(meta, "blended_cost", "approx_cost_per_1m"),
+    context: pickNumber(meta, "context", "context_window"),
+  }
+}
+
+/**
+ * Index gateway metadata by both the gateway id and the id OpenCode selects.
+ *
+ * `buildModels` assigns collision-safe ids, so the selected `modelID` is not
+ * always the raw gateway id (aliases contain slashes). Build the same list to
+ * learn both spellings, then reuse the passthrough `router` block.
+ */
+export function buildRouterCatalog(
+  entries: readonly RouterModelEntry[],
+  options: Pick<
+    RouterOptions,
+    "providerID" | "includeAliases" | "labels" | "sort" | "order" | "hideTraining"
+  >,
+): RouterCatalog {
+  const byGateway = new Map<string, RouterModelMeta>()
+  for (const entry of entries) byGateway.set(entry.id, modelMeta(entry))
+  const models = buildModels(entries, options.providerID, options.includeAliases, {
+    labels: options.labels,
+    sort: options.sort,
+    order: options.order,
+    hideTraining: options.hideTraining,
+  })
+  const index = new Map<string, RouterModelMeta>()
+  for (const model of models) {
+    const meta = byGateway.get(String(model.modelID))
+    if (!meta) continue
+    index.set(String(model.id), meta)
+    index.set(String(model.modelID), meta)
+  }
+  return { fetchedAt: Date.now(), models: index }
+}
+
+function blendedOf(facts: RouterBadgeFacts | undefined): number | undefined {
+  if (!facts) return undefined
+  if (facts.blendedCost !== undefined) return facts.blendedCost
+  if (facts.costIn === undefined && facts.costOut === undefined) return undefined
+  return 0.75 * (facts.costIn ?? 0) + 0.25 * (facts.costOut ?? 0)
+}
+
+/**
+ * One-line summary for the composer badge, e.g. `$2.1/1M · 128k · no-train`.
+ * Catalog metadata wins; the OpenCode model entry fills gaps for presets.
+ */
+export function formatRouterBadge(
+  meta: RouterModelMeta | undefined,
+  fallback?: RouterBadgeFacts,
+): string | undefined {
+  const facts: RouterBadgeFacts = {
+    blendedCost: meta?.blendedCost ?? fallback?.blendedCost,
+    costIn: meta?.costIn ?? fallback?.costIn,
+    costOut: meta?.costOut ?? fallback?.costOut,
+    context: meta?.context ?? fallback?.context,
+  }
+  const cost = blendedOf(facts)
+  const context = facts.context
+  const policy = meta?.trainsOnData ?? "unknown"
+  const parts: string[] = []
+  if (cost !== undefined) parts.push(compactUsdPerMillion(cost))
+  if (context !== undefined && context > 0) parts.push(compactContext(context))
+  parts.push(policy === "no" ? "no-train" : policy === "yes" ? "trains" : "policy unknown")
+  return parts.join(" · ")
+}
+
 /** Convert one gateway entry into an OpenCode `Model.Info`. */
 export function toModelInfo(
   entry: RouterModelEntry,

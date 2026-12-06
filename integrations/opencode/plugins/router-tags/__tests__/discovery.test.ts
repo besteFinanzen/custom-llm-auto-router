@@ -7,7 +7,10 @@ import {
   PRESET_ORDER,
   RouterDiscovery,
   buildModels,
+  buildRouterCatalog,
   fetchRouterInventory,
+  formatRouterBadge,
+  normalizeDataPolicy,
   gatewayEndpoints,
   inventorySignature,
   modelKind,
@@ -416,5 +419,73 @@ describe("RouterDiscovery", () => {
       apiKey: "sk-x",
       timeoutMs: 1234,
     })
+  })
+})
+
+describe("normalizeDataPolicy", () => {
+  it("accepts only explicit yes/no declarations", () => {
+    expect(normalizeDataPolicy("no")).toBe("no")
+    expect(normalizeDataPolicy(" YES ")).toBe("yes")
+    expect(normalizeDataPolicy("maybe")).toBe("unknown")
+    expect(normalizeDataPolicy(undefined)).toBe("unknown")
+  })
+})
+
+describe("buildRouterCatalog", () => {
+  it("indexes gateway and selectable ids with policy and pricing", () => {
+    const entries = [
+      preset("low", { trains_on_data: "no", approx_cost_per_1m: 0 }),
+      canonical("deepseek-v4", { trains_on_data: "yes", blended_cost: 2.5, context: 200_000 }),
+      alias("openrouter/deepseek-v4", { trains_on_data: "no" }),
+    ]
+    const catalog = buildRouterCatalog(entries, {
+      ...parseRouterOptions({ includeAliases: true }),
+      providerID: PROVIDER,
+    })
+
+    expect(catalog.models.get("low")?.trainsOnData).toBe("no")
+    expect(catalog.models.get("low")?.blendedCost).toBe(0)
+    expect(catalog.models.get("deepseek-v4")?.trainsOnData).toBe("yes")
+    expect(catalog.models.get("deepseek-v4")?.context).toBe(200_000)
+
+    // Aliases contain slashes, so OpenCode selects the collision-safe id.
+    const safe = "openrouter--deepseek-v4"
+    expect(catalog.models.get("openrouter/deepseek-v4")?.trainsOnData).toBe("no")
+    expect(catalog.models.get(safe)).toBe(catalog.models.get("openrouter/deepseek-v4"))
+  })
+
+  it("reports unknown when the provider declaration is missing", () => {
+    const catalog = buildRouterCatalog([canonical("deepseek-v4")], parseRouterOptions({}))
+    expect(catalog.models.get("deepseek-v4")?.trainsOnData).toBe("unknown")
+  })
+})
+
+describe("formatRouterBadge", () => {
+  it("summarises cost, context and a declared policy", () => {
+    expect(
+      formatRouterBadge({
+        id: "deepseek-v4",
+        kind: "canonical",
+        trainsOnData: "no",
+        blendedCost: 2,
+        context: 128_000,
+      }),
+    ).toBe("$2/1M · 128k · no-train")
+  })
+
+  it("derives blended cost and fills gaps from the OpenCode model entry", () => {
+    expect(
+      formatRouterBadge(
+        { id: "x", kind: "canonical", trainsOnData: "yes", costIn: 1, costOut: 4 },
+        { context: 200_000 },
+      ),
+    ).toBe("$1.75/1M · 200k · trains")
+    expect(formatRouterBadge(undefined, { costIn: 0, costOut: 0, context: 200_000 })).toBe(
+      "free · 200k · policy unknown",
+    )
+  })
+
+  it("still reports the policy when pricing is unknown", () => {
+    expect(formatRouterBadge(undefined)).toBe("policy unknown")
   })
 })
