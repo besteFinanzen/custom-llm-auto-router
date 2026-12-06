@@ -6,7 +6,7 @@ import copy
 import httpx
 import pytest
 
-from catalog import Catalog
+from catalog import Catalog, Model
 from selector import Ranks, context_error, context_requirement, rank_for_request
 from state import State
 from tests.conftest import build_client, run, write_catalog
@@ -300,6 +300,27 @@ def test_gateway_free_only_budget_rejects_a_paid_direct_model(client):
     assert response.status_code == 429
     assert response.headers["x-worktracker-budget"] == "free-only"
     assert response.json()["error"]["code"] == "free_only"
+
+
+def test_budget_reservation_uses_the_selected_model_not_a_global_max(client, stub):
+    rt = client._transport.app.state.wt_runtime
+    # An unknown-priced model must not inflate the reservation for a free pick.
+    rt.models["fake/unknown-price"] = Model({
+        "id": "fake/unknown-price", "provider": "fake", "upstream": "unknown-price",
+        "cost_in": 9999, "cost_out": 9999, "context": 200000, "tools": True,
+    })
+    rt.budget = BudgetGate(FakeBudgetStore({
+        "blocked": False, "warnings": [], "blocked_by": [],
+        "budgets": [{"id": "project-budget", "metric": "cost", "used": 0,
+                     "limit": 30, "period": "monthly", "hard_block": True,
+                     "warn_pct": 80, "pct": 0}],
+    }), Settings(database_url="postgres://test", budget_cache_s=0))
+    response = run(client.post("/v1/chat/completions", json={
+        "model": "low",
+        "messages": [{"role": "user", "content": "x" * 20000}],
+    }, headers=complete_headers()))
+    assert response.status_code == 200
+    assert stub.httpd.state["received"][-1]["model"] == "cheap"
 
 
 def test_free_only_payload_explains_the_zero_budget():

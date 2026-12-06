@@ -624,20 +624,21 @@ def _extra_headers(rec: dict) -> dict[str, str]:
     return headers
 
 
-def _request_cost_estimate(rt: Runtime, body: dict) -> float:
-    """Worst-case dollars for this request against the priciest candidate.
+def _request_cost_estimate(rt: Runtime, body: dict,
+                           model: Model | None = None) -> float:
+    """Dollars for this request against the model it will actually try first.
 
-    Used as a budget reservation before routing, so concurrent requests cannot
-    all slip under a hard cap while the cache is warm.
+    Budget reservations must not use the globally most expensive model: an
+    unknown-priced model in the catalog would otherwise block every request
+    with a huge false estimate, even when the selected model is free.
     """
     ctx = context_requirement(rt.catalog.presets[_any_preset(rt)], rt.catalog.policy, body)
     tin = int(ctx.get("prompt_tokens") or 0)
     tout = int(ctx.get("output_reserve") or 0)
-    worst = 0.0
-    for model in rt.models.values():
-        cin, cout, _, _ = effective(model, rt.ranks)
-        worst = max(worst, tin / 1e6 * cin + tout / 1e6 * cout)
-    return round(worst, 6)
+    if model is None:
+        return 0.0
+    cin, cout, _, _ = effective(model, rt.ranks)
+    return round(tin / 1e6 * cin + tout / 1e6 * cout, 6)
 
 
 def _any_preset(rt: Runtime) -> str:
@@ -1032,13 +1033,13 @@ def create_app(config_dir: pathlib.Path | None = None,
         free_only = False
 
         if rt.budget and (project_id or rt.wt_settings.attribution_mode != "off"):
-            # Without a project there is nothing to cap, but the check still
-            # runs so account-wide/fail-closed behaviour is identical for
-            # un-attributed clients.
-            reserve = _request_cost_estimate(rt, body) if project_id else 0.0
+            # First pass uses no reservation: it catches budgets that are
+            # already exhausted without letting an unknown-priced model create
+            # a false reservation. A second pass after routing reserves the
+            # cost of the model this request will actually try first.
             budget = await asyncio.to_thread(
                 partial(rt.budget.check, project_id or "", meta.get("branch"),
-                        True, reserve))
+                        True, 0.0))
             rec["budget"] = budget
             if budget.get("warnings"):
                 rec["budget_warnings"] = budget["warnings"]
@@ -1163,6 +1164,25 @@ def create_app(config_dir: pathlib.Path | None = None,
                         rt.state, rt.models, body)
                     rec["rejected"].extend(fallback["rejected"])
                     candidates = _merge_candidates(candidates, fallback["candidates"])
+
+        if (rt.budget and candidates
+                and (project_id or rt.wt_settings.attribution_mode != "off")):
+            reserve = _request_cost_estimate(rt, body, candidates[0]) if project_id else 0.0
+            budget = await asyncio.to_thread(
+                partial(rt.budget.check, project_id or "", meta.get("branch"),
+                        True, reserve))
+            rec["budget"] = budget
+            if budget.get("warnings"):
+                rec["budget_warnings"] = budget["warnings"]
+            if budget.get("blocked"):
+                rec["error"] = "budget exceeded"
+                rt.log_decision(rec)
+                return JSONResponse(
+                    status_code=429, content=budget_payload(budget),
+                    headers={"retry-after": "60",
+                             "x-worktracker-budget": "exceeded"})
+            free_only = bool(budget.get("free_only"))
+            rec["free_only"] = free_only
 
         if free_only:
             candidates, free_rejections = _filter_free_only(rt, candidates)
