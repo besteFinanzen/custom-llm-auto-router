@@ -854,7 +854,7 @@ async function renderRouterPresets(host, ctx) {
   const presets = clone(router.presets || {});
   const policy = clone(router.policy || {});
   const writable = Boolean(router.writable);
-  const choices = (inventory.models || [])
+    const choices = (inventory.models || [])
     .filter((item) => routerMeta(item).kind === "alias")
     .map((item) => {
       const meta = routerMeta(item);
@@ -867,9 +867,10 @@ async function renderRouterPresets(host, ctx) {
         context: meta.context,
         available: meta.available !== false,
         blocked: Boolean(item.blocked),
+        score: meta.score || 0,
       };
     })
-    .sort((left, right) => left.id.localeCompare(right.id));
+    .sort((left, right) => right.score - left.score || left.id.localeCompare(right.id));
   const choiceLabel = (id) => {
     const found = choices.find((item) => item.id === id);
     return found ? found.label : "not in the current catalog";
@@ -916,14 +917,33 @@ async function renderRouterPresets(host, ctx) {
       type: "search",
       placeholder: "Filter by model, provider or canonical group…",
       "aria-label": "Filter models",
-      style: "min-width:260px",
+      style: "min-width:200px;flex:1",
     });
+    const maxCost = el("input", {
+      type: "number", min: "0", step: "0.01",
+      placeholder: "Max $/1M", "aria-label": "Maximum blended price per million tokens",
+      style: "width:120px",
+    });
+    const minContext = el("input", {
+      type: "text", inputmode: "numeric",
+      placeholder: "Min context", "aria-label": "Minimum context window in tokens, accepts k or m",
+      style: "width:130px",
+    });
+    const freeOnly = el("input", { type: "checkbox", "aria-label": "Only free models" });
     const selectAll = el("button", { type: "button", class: "btn sm", text: "Select all shown" });
     const status = el("span", { class: "muted" });
     const list = el("div", {
       style: "display:grid;gap:2px;max-height:52vh;overflow:auto;margin-top:10px;"
         + "border:1px solid var(--line);border-radius:8px;padding:4px",
     });
+    // Accepts plain token counts as well as the compact "200k" / "1m" spellings.
+    const parseCount = (value) => {
+      const text = String(value || "").trim().toLowerCase().replace(/[_,\s]/g, "");
+      const match = text.match(/^([0-9]*\.?[0-9]+)([km])?$/);
+      if (!match) return null;
+      const scale = match[2] === "m" ? 1e6 : match[2] === "k" ? 1e3 : 1;
+      return Number(match[1]) * scale;
+    };
     const rowNode = (item) => el("label", {
       class: "row",
       style: "gap:10px;padding:7px 8px;border-radius:6px;align-items:center;cursor:pointer",
@@ -944,12 +964,23 @@ async function renderRouterPresets(host, ctx) {
         : null);
     const draw = () => {
       const term = search.value.trim().toLowerCase();
-      const matches = choices.filter((item) => !chosen.has(item.id)
-        && (!term
-          || item.id.toLowerCase().includes(term)
-          || item.label.toLowerCase().includes(term)
-          || item.provider.toLowerCase().includes(term)
-          || item.canonical.toLowerCase().includes(term)));
+      const costCap = maxCost.value.trim() === "" ? null : Number(maxCost.value);
+      const contextFloor = parseCount(minContext.value);
+      const wantFree = freeOnly.checked;
+      const matches = choices.filter((item) => {
+        if (chosen.has(item.id)) return false;
+        if (term
+          && !item.id.toLowerCase().includes(term)
+          && !item.label.toLowerCase().includes(term)
+          && !item.provider.toLowerCase().includes(term)
+          && !item.canonical.toLowerCase().includes(term)) return false;
+        if (costCap != null && Number.isFinite(costCap)
+          && !(item.cost != null && item.cost <= costCap)) return false;
+        if (contextFloor != null
+          && !(item.context != null && item.context >= contextFloor)) return false;
+        if (wantFree && !(item.cost != null && item.cost <= 0)) return false;
+        return true;
+      });
       list.replaceChildren(...(matches.length
         ? matches.map(rowNode)
         : [el("p", {
@@ -957,15 +988,22 @@ async function renderRouterPresets(host, ctx) {
             style: "padding:8px",
             text: available.length === 0
               ? "Every catalog model is already in this router."
-              : "No models match this filter.",
+              : "No models match these filters.",
           })]));
       status.textContent = `${matches.length} of ${available.length} available`;
     };
     selectAll.addEventListener("click", () => {
       list.querySelectorAll("[data-pick]").forEach((box) => { box.checked = true; });
     });
-    search.addEventListener("input", draw);
-    body.append(el("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, search, selectAll),
+    [search, maxCost, minContext].forEach((node) => node.addEventListener("input", draw));
+    freeOnly.addEventListener("change", draw);
+    body.append(
+      el("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, search),
+      el("div", { class: "row", style: "gap:8px;flex-wrap:wrap;margin-top:8px" },
+        maxCost, minContext,
+        el("label", { class: "row", style: "gap:6px;align-items:center;cursor:pointer" },
+          freeOnly, el("span", { class: "muted", text: "Free only" })),
+        selectAll),
       status, list);
     draw();
     modal({
@@ -1087,14 +1125,19 @@ async function renderRouterPresets(host, ctx) {
 
   const captureFields = () => {
     host.querySelectorAll("[data-preset]").forEach((node) => {
-      const preset = { ...(presets[node.dataset.preset] || {}) };
+      const name = node.dataset.preset;
+      const preset = { ...(presets[name] || {}) };
       node.querySelectorAll("[data-preset-field]").forEach((input) => {
         if (input.dataset.presetField === "require_tools") preset.require_tools = input.checked;
         else if (input.dataset.presetField === "weights") {
-          preset.weights = JSON.parse(input.value || "{}");
+          try {
+            preset.weights = JSON.parse(input.value || "{}");
+          } catch {
+            throw new Error(`Invalid JSON in weights for ${name}`);
+          }
         } else if (input.value !== "") preset[input.dataset.presetField] = Number(input.value);
       });
-      presets[node.dataset.preset] = preset;
+      presets[name] = preset;
     });
   };
 
@@ -1194,10 +1237,14 @@ async function renderRouterPresets(host, ctx) {
   });
   host.querySelector("#save-router-settings")?.addEventListener("click", async () => {
     const output = {};
+    let captureError = null;
     try {
       captureFields();
-    } catch {
-      toast("Preset weights must be valid JSON", "err");
+    } catch (error) {
+      captureError = error;
+    }
+    if (captureError) {
+      toast(captureError.message, "err");
       return;
     }
     try {
@@ -1211,12 +1258,17 @@ async function renderRouterPresets(host, ctx) {
         else delete preset.on_no_match;
         output[name] = preset;
       });
-    } catch {
-      toast("Preset weights must be valid JSON", "err");
+    } catch (error) {
+      toast("An unexpected error occurred while saving presets", "err");
       return;
     }
     host.querySelectorAll("[data-policy-field]").forEach((input) => {
-      if (input.value !== "") policy[input.dataset.policyField] = Number(input.value);
+      if (input.value === "") return;
+      // Only numeric inputs are coerced; text fields such as the canonical
+      // fallback preset name must stay strings (Number("medium") would be NaN).
+      policy[input.dataset.policyField] = input.type === "number"
+        ? Number(input.value)
+        : input.value.trim();
     });
     host.querySelectorAll("[data-policy-flag]").forEach((input) => {
       policy[input.dataset.policyFlag] = input.checked;

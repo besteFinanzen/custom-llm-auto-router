@@ -160,6 +160,40 @@ def test_settings_and_model_overrides_round_trip(tmp_path):
     assert saved["presets"]["low"]["max_cost"] == 0.25
 
 
+def test_settings_reload_success_calls_runtime(tmp_path):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+    calls: list[bool] = []
+    app.state.wt_runtime = SimpleNamespace(reload=lambda: calls.append(True))
+    response = _run(app, "PUT", "/settings/router/settings", headers=auth, json={
+        "blocklist": ["fake/one"],
+    })
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert calls == [True]
+
+
+def test_settings_reload_failure_surfaces_and_rolls_back(tmp_path):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+    before = (tmp_path / "catalog.yaml").read_text(encoding="utf-8")
+
+    class Boom:
+        def reload(self):
+            raise RuntimeError("unknown provider: nope")
+
+    app.state.wt_runtime = Boom()
+    response = _run(app, "PUT", "/settings/router/settings", headers=auth, json={
+        "blocklist": ["fake/one"],
+    })
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert "reload failed" in detail
+    assert "unknown provider" in detail
+    # A catalog that will not load must not be left on disk.
+    assert (tmp_path / "catalog.yaml").read_text(encoding="utf-8") == before
+
+
 def test_modelsdev_catalog_and_prefill(tmp_path, monkeypatch):
     write_snapshot(tmp_path / "models_dev.json", {
         "acme": {

@@ -319,8 +319,10 @@ Aliases pin one provider and never fall back to another provider.
 list, a router uses live benchmark scoring. Adding `candidates` pins an ordered
 allow-list of concrete `provider/upstream` aliases; availability gates still
 apply, then routing walks the list in order. The editor opens a searchable
-catalog browser (the same model list as the Models tab), with drag-and-drop,
-up/down buttons and removal. **Load benchmark order** snapshots the current
+catalog browser (the same model list as the Models tab) that filters by text,
+maximum blended price (`$/1M`), minimum context window (accepts `200k`/`1m`)
+and a **Free only** toggle, with drag-and-drop, up/down buttons and removal.
+**Load benchmark order** snapshots the current
 eligible benchmark ranking into the list; **Automatic** clears it. Benchmark
 weights do not affect a pinned list; they only seed that snapshot and rank the
 fallback when the list is empty. By default an entirely unavailable list falls
@@ -385,7 +387,8 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `POST /settings/alerts/send`, `GET /benchmarks`
 - Router control plane (`APP_MODE=all`): `GET /settings/router` (overview),
   `GET /settings/router/models`, `PUT /settings/router/settings` (presets,
-  policy, blocklist, model overrides),
+  policy, blocklist, model overrides; if the saved catalog will not load, the
+  write is rolled back and the response is a 500 naming the loader error),
   `GET /settings/router/presets/{name}/candidates` (current benchmark order),
   `GET /settings/router/catalog[/{id}]`
   (models.dev picker/prefill), provider `POST/PUT/DELETE

@@ -95,8 +95,14 @@ def _runtime(request: Request):
 
 def _reload(request: Request) -> None:
     runtime = getattr(request.app.state, "wt_runtime", None)
-    if runtime is not None:
+    if runtime is None:
+        return
+    try:
         runtime.reload()
+    except Exception as exc:
+        # The catalog file is already on disk; surface the real reason instead of
+        # letting Starlette turn it into an opaque "Internal Server Error".
+        raise HTTPException(500, f"saved, but reload failed: {exc}") from exc
 
 
 def _require_all(request: Request) -> None:
@@ -246,11 +252,26 @@ async def preset_candidates(name: str, request: Request):
 async def router_settings(request: Request):
     _require_all(request)
     payload = await _body(request)
+    path = _path(request)
+    snapshot = path.read_bytes() if path.exists() else None
     try:
-        RouterAdmin(_path(request)).update(payload)
+        RouterAdmin(path).update(payload)
     except CatalogAdminError as exc:
         raise HTTPException(400, str(exc)) from exc
-    _reload(request)
+    try:
+        _reload(request)
+    except HTTPException:
+        # A rejected catalog must not be left on disk: restore the previous file
+        # so the running router and the next restart both keep working.
+        if snapshot is not None:
+            path.write_bytes(snapshot)
+            runtime = getattr(request.app.state, "wt_runtime", None)
+            if runtime is not None:
+                try:
+                    runtime.reload()
+                except Exception:
+                    pass
+        raise
     return {"ok": True}
 
 

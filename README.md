@@ -123,11 +123,13 @@ tier table; only the fallback `min_context` differs.
 
 In **Models → Presets & policy**, **Add router** creates a named preset. Each
 router can keep the live benchmark order, or build an ordered model list with a
-searchable model browser (the same catalog view as the Models tab) plus
-drag-and-drop and up/down controls. **Load benchmark order** snapshots the
-currently eligible models in score order; **Automatic** removes the list and
-resumes live scoring. Routing still applies the preset's context, cost, tool,
-provider-balance and health gates, then tries the first available candidate.
+searchable model browser (the same catalog view as the Models tab) that filters
+by text, maximum price per 1M tokens, minimum context window and a free-only
+toggle, plus drag-and-drop and up/down controls. **Load benchmark order**
+snapshots the currently eligible models in score order; **Automatic** removes
+the list and resumes live scoring. Routing still applies the preset's context,
+cost, tool, provider-balance and health gates, then tries the first available
+candidate.
 The optional fail-closed checkbox sets `on_no_match: error` instead of falling
 back to benchmark order.
 
