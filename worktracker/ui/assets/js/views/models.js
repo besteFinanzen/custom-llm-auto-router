@@ -911,6 +911,8 @@ async function renderRouterPresets(host, ctx) {
   // easier than scrolling a giant <select> when a deployment has hundreds of aliases.
   const openAddModels = (name) => {
     const chosen = new Set(candidateState[name] || []);
+    // Selection lives outside the DOM so it survives a filter redraw.
+    const picked = new Set();
     const available = choices.filter((item) => !chosen.has(item.id));
     const body = el("div");
     const search = el("input", {
@@ -944,24 +946,36 @@ async function renderRouterPresets(host, ctx) {
       const scale = match[2] === "m" ? 1e6 : match[2] === "k" ? 1e3 : 1;
       return Number(match[1]) * scale;
     };
-    const rowNode = (item) => el("label", {
-      class: "row",
-      style: "gap:10px;padding:7px 8px;border-radius:6px;align-items:center;cursor:pointer",
-    },
-      el("input", { type: "checkbox", "data-pick": item.id }),
-      el("div", { style: "flex:1;min-width:0" },
-        el("div", { class: "mono truncate", text: item.id }),
-        el("div", { class: "muted truncate", text: item.label })),
-      item.cost != null
-        ? el("span", { class: "num muted", text: `${usd(item.cost, { precise: true })}/1M` })
-        : null,
-      item.context ? el("span", { class: "num muted", text: compact(item.context) }) : null,
-      (!item.available || item.blocked)
-        ? el("span", {
-            class: `pill ${item.blocked ? "bad" : "warn"}`,
-            text: item.blocked ? "blocked" : "unavailable",
-          })
-        : null);
+    let shownCount = 0;
+    const statusText = () => `${shownCount} of ${available.length} available`
+      + (picked.size ? ` · ${picked.size} selected` : "");
+    const rowNode = (item) => {
+      const box = el("input", { type: "checkbox", "data-pick": item.id });
+      box.checked = picked.has(item.id);
+      box.addEventListener("change", () => {
+        if (box.checked) picked.add(item.id);
+        else picked.delete(item.id);
+        status.textContent = statusText();
+      });
+      return el("label", {
+        class: "row",
+        style: "gap:10px;padding:7px 8px;border-radius:6px;align-items:center;cursor:pointer",
+      },
+        box,
+        el("div", { style: "flex:1;min-width:0" },
+          el("div", { class: "mono truncate", text: item.id }),
+          el("div", { class: "muted truncate", text: item.label })),
+        item.cost != null
+          ? el("span", { class: "num muted", text: `${usd(item.cost, { precise: true })}/1M` })
+          : null,
+        item.context ? el("span", { class: "num muted", text: compact(item.context) }) : null,
+        (!item.available || item.blocked)
+          ? el("span", {
+              class: `pill ${item.blocked ? "bad" : "warn"}`,
+              text: item.blocked ? "blocked" : "unavailable",
+            })
+          : null);
+    };
     const draw = () => {
       const term = search.value.trim().toLowerCase();
       const costCap = maxCost.value.trim() === "" ? null : Number(maxCost.value);
@@ -990,10 +1004,15 @@ async function renderRouterPresets(host, ctx) {
               ? "Every catalog model is already in this router."
               : "No models match these filters.",
           })]));
-      status.textContent = `${matches.length} of ${available.length} available`;
+      shownCount = matches.length;
+      status.textContent = statusText();
     };
     selectAll.addEventListener("click", () => {
-      list.querySelectorAll("[data-pick]").forEach((box) => { box.checked = true; });
+      list.querySelectorAll("[data-pick]").forEach((box) => {
+        box.checked = true;
+        picked.add(box.dataset.pick);
+      });
+      status.textContent = statusText();
     });
     [search, maxCost, minContext].forEach((node) => node.addEventListener("input", draw));
     freeOnly.addEventListener("change", draw);
@@ -1011,16 +1030,15 @@ async function renderRouterPresets(host, ctx) {
       subtitle: "Pick any catalog aliases. They are appended in this order; reorder them afterwards by dragging.",
       body,
       actions: [{ label: "Cancel" }, {
-        label: "Add selected", class: "primary", onClick: (dialog) => {
-          const picked = [...dialog.querySelectorAll("[data-pick]:checked")]
-            .map((box) => box.dataset.pick);
-          if (!picked.length) {
+        label: "Add selected", class: "primary", onClick: () => {
+          const selected = [...picked];
+          if (!selected.length) {
             toast("Select at least one model", "err");
             return false;
           }
           const current = candidateState[name] || [];
           candidateState[name] = [...current,
-            ...picked.filter((id, index) => picked.indexOf(id) === index
+            ...selected.filter((id, index) => selected.indexOf(id) === index
               && !current.includes(id))];
           drawCandidates(name);
         },
