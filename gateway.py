@@ -335,9 +335,11 @@ class Runtime:
         """Load catalog.yaml, layering catalogue edits stored in the tracker.
 
         The image ships catalog.yaml read-only, so the admin UI persists its
-        presets, policy, blocklist and model overrides in PostgreSQL instead.
-        Stored edits only apply while the shipped file is unchanged; a new
-        release that ships different defaults supersedes them.
+        presets, policy, blocklist, model overrides and provider balance caps in
+        PostgreSQL instead. Stored edits only apply while the shipped file is
+        unchanged; a new release that ships different defaults supersedes them.
+        Providers are merged per id so a stored balance cap keeps the shipped
+        base_url, key env and discovery.
         """
         path = self.config_dir / "catalog.yaml"
         store = getattr(self, "worktracker", None)
@@ -346,7 +348,18 @@ class Runtime:
                 stored = store.router_overrides()
                 if stored and stored["base_digest"] == catalog_digest(path):
                     raw = load_yaml(path)
-                    raw.update(stored["sections"])
+                    sections = stored["sections"]
+                    raw.update({key: value for key, value in sections.items()
+                                if key != "providers"})
+                    patch = sections.get("providers")
+                    if isinstance(patch, dict) and patch:
+                        providers = dict(raw.get("providers") or {})
+                        for provider_id, record in patch.items():
+                            if isinstance(record, dict):
+                                merged = dict(providers.get(provider_id) or {})
+                                merged.update(record)
+                                providers[provider_id] = merged
+                        raw["providers"] = providers
                     return Catalog(raw)
             except Exception as exc:
                 self.worktracker_error = f"{type(exc).__name__}: {exc}"
@@ -754,6 +767,20 @@ def _merge_candidates(primary: list[Model], secondary: list[Model]) -> list[Mode
         seen.add(model.id)
         merged.append(model)
     return merged
+
+
+def _rejection_summary(rejected: list[dict], limit: int = 4) -> str:
+    """Short, human-readable sample of why candidates were rejected.
+
+    Naming the actual reasons turns the opaque "no eligible model" into something
+    actionable (e.g. which provider is over budget or cooling down).
+    """
+    parts = [f"{item.get('id')}: {item.get('reason')}" for item in rejected[:limit]]
+    extra = len(rejected) - limit
+    text = "; ".join(parts)
+    if extra > 0:
+        text += f"; (+{extra} more)"
+    return text
 
 
 def _unknown_model_message(rt: Runtime, requested: str) -> str:
@@ -1286,8 +1313,10 @@ def create_app(config_dir: pathlib.Path | None = None,
                 return err(422, f"no model satisfies job profile '{job_name}'; "
                                 f"rejections: {json.dumps(rec['rejected'][:5])}",
                            "job_no_match")
-            return err(503, "no eligible model (all disabled/cooling/over-budget); see "
-                            "/v1/status and state/decisions.jsonl", "no_candidates")
+            return err(503, "no eligible model ("
+                            + (_rejection_summary(rec.get("rejected") or [])
+                               or "all disabled/cooling/over-budget")
+                            + "); see /v1/status and state/decisions.jsonl", "no_candidates")
 
         failure_policy = rt.policy.get("failures") or {}
         max_failovers = int(rt.policy.get("max_failovers", 3))
@@ -1336,9 +1365,11 @@ def create_app(config_dir: pathlib.Path | None = None,
                 await rt.track_failure(m, rec, f.detail)
         rec.update(error="all candidates failed")
         rt.log_decision(rec)
-        if tried == 0:  # candidates existed but every one failed the balance check
-            return err(503, "no eligible model (all candidates over budget); see "
-                            "/v1/status and state/decisions.jsonl", "no_candidates")
+        if tried == 0:  # candidates existed but every one was skipped (balance/capacity)
+            return err(503, "no eligible model ("
+                            + (_rejection_summary(rec.get("rejected") or [])
+                               or "all candidates over budget")
+                            + "); see /v1/status and state/decisions.jsonl", "no_candidates")
         last = rec["tried"][-1] if rec["tried"] else {}
         return err(502, f"all candidates failed; last: {last.get('id')} -> {last.get('status')} "
                         f"{last.get('error', '')[:200]}", "upstream_error")

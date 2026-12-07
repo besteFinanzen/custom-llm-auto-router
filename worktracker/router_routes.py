@@ -20,7 +20,11 @@ from worktracker import modelsdev
 from worktracker.catalog_admin import CatalogAdmin, CatalogAdminError, catalog_digest
 from worktracker.netguard import OutboundURLError
 from worktracker.provider_probe import ProbeError, probe_models
-from worktracker.router_admin import RouterAdmin, RouterOverrides
+from worktracker.router_admin import (
+    RouterAdmin,
+    RouterOverrides,
+    validate_provider_balance,
+)
 from worktracker.secrets import MasterKeyMissing, SecretStore, load_master_key
 
 router = APIRouter()
@@ -134,6 +138,12 @@ def _router_admin(request: Request) -> RouterOverrides | RouterAdmin:
     return RouterOverrides(base, store)
 
 
+def _provider_present(request: Request, provider_id: str) -> bool:
+    data = _router_admin(request).applied()
+    providers = data.get("providers")
+    return isinstance(providers, dict) and provider_id in providers
+
+
 def _counts(runtime) -> dict[str, int]:
     counts: dict[str, int] = {}
     for model in runtime.models.values():
@@ -146,10 +156,11 @@ async def router_overview(request: Request):
     admin = _admin(request)
     runtime = getattr(request.app.state, "wt_runtime", None)
     counts = _counts(runtime) if runtime is not None else {}
-    settings = _router_admin(request).settings()
+    router_admin = _router_admin(request)
+    settings = router_admin.settings()
     data = {
         "writable": getattr(request.app.state, "wt_app_mode", "") == "all",
-        "providers": admin.providers(counts),
+        "providers": admin.providers(counts, data=router_admin.applied()),
         "encryption": _encryption(),
         **settings,
     }
@@ -377,6 +388,52 @@ async def router_provider_delete(request: Request, provider_id: str):
     _require_all(request)
     try:
         _admin(request).delete(provider_id)
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _reload(request)
+    return {"ok": True}
+
+
+@router.put("/settings/router/providers/{provider_id}/balance",
+            dependencies=[Depends(_auth("admin"))])
+async def router_provider_balance(request: Request, provider_id: str):
+    """Set a provider's daily cap / balance source without rewriting catalog.yaml.
+
+    On a deployment the shipped catalog is read-only, so the cap is stored in the
+    durable override layer and reapplied on reload. A writable catalog (no store)
+    falls back to editing the file directly.
+    """
+    _require_all(request)
+    payload = await _body(request)
+    if not _provider_present(request, provider_id):
+        raise HTTPException(404, f"unknown provider: {provider_id}")
+    admin = _router_admin(request)
+    balance: Any
+    try:
+        if isinstance(admin, RouterOverrides):
+            balance = admin.set_provider_balance(provider_id, payload.get("balance"))
+        else:
+            result = _admin(request).upsert(
+                provider_id, {"balance": validate_provider_balance(payload.get("balance"))})
+            balance = result.get("balance")
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _reload(request)
+    return {"ok": True, "balance": balance}
+
+
+@router.delete("/settings/router/providers/{provider_id}/balance",
+               dependencies=[Depends(_auth("admin"))])
+async def router_provider_balance_clear(request: Request, provider_id: str):
+    _require_all(request)
+    if not _provider_present(request, provider_id):
+        raise HTTPException(404, f"unknown provider: {provider_id}")
+    admin = _router_admin(request)
+    try:
+        if isinstance(admin, RouterOverrides):
+            admin.clear_provider_balance(provider_id)
+        else:
+            _admin(request).upsert(provider_id, {"balance": {"type": "none"}})
     except CatalogAdminError as exc:
         raise HTTPException(400, str(exc)) from exc
     _reload(request)

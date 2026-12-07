@@ -181,9 +181,15 @@ class CatalogAdmin:
         )
 
     # ---- provider views -------------------------------------------------
-    def providers(self, model_counts: dict[str, int] | None = None) -> list[dict[str, Any]]:
-        data = load_yaml(self.path)
-        providers = data.get("providers") or {}
+    def providers(self, model_counts: dict[str, int] | None = None, *,
+                  data: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        """Redacted provider list.
+
+        ``data`` lets a caller pass an already-merged catalog (shipped file plus
+        any durable override layer) so the UI sees the effective configuration.
+        """
+        source = load_yaml(self.path) if data is None else data
+        providers = source.get("providers") or {}
         if not isinstance(providers, dict):
             return []
         return [

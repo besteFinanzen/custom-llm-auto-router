@@ -652,6 +652,108 @@ function providerForm(provider, prefill) {
   };
 }
 
+function balanceLabel(balance) {
+  const b = balance && typeof balance === "object" ? balance : { type: "none" };
+  const type = b.type || "none";
+  const million = (value) => `${(Number(value) / 1e6).toLocaleString(undefined, { maximumFractionDigits: 1 })}M`;
+  if (type === "budget") {
+    const parts = [];
+    if (b.daily_tokens !== undefined && b.daily_tokens !== null) parts.push(`${million(b.daily_tokens)} tok/day`);
+    if (b.daily_cost_usd !== undefined && b.daily_cost_usd !== null) parts.push(`$${b.daily_cost_usd}/day`);
+    return parts.length ? parts.join(" · ") : "budget (no cap)";
+  }
+  if (type === "rate_only") {
+    return b.daily_requests !== undefined && b.daily_requests !== null
+      ? `${integer(b.daily_requests)} req/day` : "rate only (no cap)";
+  }
+  if (type === "deepseek") {
+    return b.min_balance !== undefined && b.min_balance !== null
+      ? `min $${b.min_balance}` : "deepseek balance";
+  }
+  if (type === "openrouter") return "openrouter credits";
+  return "no cap";
+}
+
+function openBudgetForm(ctx, provider) {
+  const current = provider.balance && typeof provider.balance === "object" ? provider.balance : { type: "none" };
+  const numberInput = (key, value, step = "1") => el("input", {
+    type: "number", min: "0", step, value: value ?? "", "data-budget-field": key,
+  });
+  const tokenInput = numberInput("daily_tokens", current.daily_tokens);
+  const costInput = numberInput("daily_cost_usd", current.daily_cost_usd, "0.01");
+  const requestInput = numberInput("daily_requests", current.daily_requests);
+  const minBalanceInput = numberInput("min_balance", current.min_balance, "0.01");
+  const tokenField = fieldNode("Daily token cap", tokenInput,
+    "input + output tokens per UTC day across this provider (e.g. 50000000)");
+  const costField = fieldNode("Daily cost cap (USD)", costInput, "optional; leave blank for none");
+  const requestField = fieldNode("Daily request cap", requestInput,
+    "requests per UTC day (input + output tokens are not counted)");
+  const minBalanceField = fieldNode("Minimum balance (USD)", minBalanceInput,
+    "route only while the provider's reported balance is at least this");
+  const setVisible = (node, show) => { node.style.display = show ? "" : "none"; };
+  const applyType = (type) => {
+    setVisible(tokenField, type === "budget");
+    setVisible(costField, type === "budget");
+    setVisible(requestField, type === "rate_only");
+    setVisible(minBalanceField, type === "deepseek");
+  };
+  const typeSelect = el("select", { "data-budget-type": "" },
+    [["budget", "Budget — count tokens/cost against a daily cap"],
+     ["rate_only", "Rate only — count requests against a daily cap"],
+     ["deepseek", "DeepSeek balance — query the provider's credit balance"],
+     ["openrouter", "OpenRouter credits — query the provider's credit balance"],
+     ["none", "No cap"]]
+      .map(([value, label]) => el("option", { value, text: label, selected: (current.type || "none") === value })));
+  typeSelect.addEventListener("change", () => applyType(typeSelect.value));
+  const body = el("div", {},
+    el("p", { class: "muted", text: `This is the gateway's own cap for ${provider.id}, enforced from its usage accounting where the provider exposes no balance API. It resets at 00:00 UTC.` }),
+    fieldNode("Balance source", typeSelect, "how availability is decided for this provider"),
+    tokenField, costField, requestField, minBalanceField,
+  );
+  applyType(current.type || "none");
+  const collect = () => {
+    const type = typeSelect.value;
+    const pick = (node, key, whole) => {
+      const raw = node.querySelector(`[data-budget-field="${key}"]`).value.trim();
+      if (raw === "") return undefined;
+      return whole ? Math.trunc(Number(raw)) : Number(raw);
+    };
+    const balance = { type };
+    if (type === "budget") {
+      balance.daily_tokens = pick(tokenField, "daily_tokens", true);
+      balance.daily_cost_usd = pick(costField, "daily_cost_usd", false);
+    } else if (type === "rate_only") {
+      balance.daily_requests = pick(requestField, "daily_requests", true);
+    } else if (type === "deepseek") {
+      balance.min_balance = pick(minBalanceField, "min_balance", false);
+    }
+    Object.keys(balance).forEach((key) => balance[key] === undefined && delete balance[key]);
+    return balance;
+  };
+  modal({
+    title: `Budget cap for ${provider.id}`,
+    subtitle: balanceLabel(current),
+    body,
+    actions: [
+      { label: "Cancel" },
+      {
+        label: "Save cap",
+        class: "primary",
+        onClick: async () => {
+          try {
+            await api.put(`/settings/router/providers/${encodeURIComponent(provider.id)}/balance`, { balance: collect() });
+            toast("Budget cap saved", "good");
+            ctx.reload();
+          } catch (error) {
+            toast(error.message, "err");
+            return false;
+          }
+        },
+      },
+    ],
+  });
+}
+
 function pickModelsDev(onPick) {
   const search = el("input", { placeholder: "Search models.dev providers" });
   const results = el("div", { class: "stack", style: "margin-top:10px" });
@@ -768,8 +870,10 @@ async function renderProviders(host, ctx) {
       `<span class="num">${integer(provider.models || 0)}</span>`,
       `<span class="pill ${provider.enabled ? "good" : "warn"}">${provider.enabled ? "enabled" : "disabled"}</span>
        ${runtime.enabled === false ? `<div class="muted">runtime off</div>` : ""}`,
+      `<span>${esc(balanceLabel(provider.balance))}</span>`,
       `<div class="row" style="gap:4px;justify-content:flex-end">
         <button class="btn sm" data-test="${attr(provider.id)}" ${writable ? "" : "disabled"}>Test</button>
+        <button class="btn sm" data-budget="${attr(provider.id)}" ${writable ? "" : "disabled"}>Budget</button>
         <button class="btn sm" data-key="${attr(provider.id)}" ${writable ? "" : "disabled"}>Key</button>
         <button class="btn sm" data-edit-provider="${attr(provider.id)}" ${writable ? "" : "disabled"}>Edit</button>
         <button class="btn sm danger" data-delete-provider="${attr(provider.id)}" ${writable ? "" : "disabled"}>Delete</button>
@@ -795,7 +899,7 @@ async function renderProviders(host, ctx) {
         <button class="btn sm primary" id="add-provider" ${router.writable ? "" : "disabled"}>Add provider</button>`,
       body: table({
         columns: [{ label: "Provider" }, { label: "Endpoint" }, { label: "Key" }, { label: "Models", num: true },
-          { label: "Status" }, { label: "" }],
+          { label: "Status" }, { label: "Budget" }, { label: "" }],
         rows, compact: true, empty: empty({ title: "No providers", sub: "Add an OpenAI-compatible provider." }),
       }).html,
       flush: true,
@@ -825,6 +929,8 @@ async function renderProviders(host, ctx) {
     }
     const key = event.target.closest("[data-key]");
     if (key) { openKeyForm(ctx, byId[key.dataset.key]); return; }
+    const budget = event.target.closest("[data-budget]");
+    if (budget) { openBudgetForm(ctx, byId[budget.dataset.budget]); return; }
     const edit = event.target.closest("[data-edit-provider]");
     if (edit) { openProviderForm(ctx, byId[edit.dataset.editProvider]); return; }
     const del = event.target.closest("[data-delete-provider]");

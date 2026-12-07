@@ -2,7 +2,8 @@
 
 Provider CRUD and write-only secrets live in :mod:`worktracker.catalog_admin`.
 This module owns the remaining editable catalog sections (presets, policy,
-blocklist and per-model overrides) plus the inventory shape the UI renders.
+blocklist, per-model overrides and per-provider balance caps) plus the inventory
+shape the UI renders.
 """
 
 from __future__ import annotations
@@ -25,6 +26,8 @@ __all__ = [
     "validate_overrides",
     "validate_policy",
     "validate_presets",
+    "validate_provider_balance",
+    "validate_provider_overrides",
 ]
 
 _OVERRIDE_NUMERIC = {"cost_in", "cost_out", "context", "output", "seed_rank"}
@@ -36,6 +39,18 @@ _OVERRIDE_OPTIONAL = {"canonical", "rank_override", "cost_override"}
 # dashboard already restricts new routers to.
 _PRESET_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _ON_NO_MATCH = ("fallback", "error")
+
+# Balance types and the numeric caps each one understands. The UI renders one
+# field per entry, and anything outside the map is dropped on save.
+_BALANCE_TYPES = ("none", "budget", "rate_only", "openrouter", "deepseek")
+_BALANCE_FIELDS: dict[str, tuple[str, ...]] = {
+    "none": (),
+    "budget": ("daily_tokens", "daily_cost_usd"),
+    "rate_only": ("daily_requests",),
+    "openrouter": (),
+    "deepseek": ("min_balance",),
+}
+_BALANCE_INT = {"daily_tokens", "daily_requests"}
 
 
 def _number(value: Any, field: str, *, minimum: float | None = None) -> float:
@@ -156,6 +171,57 @@ def validate_overrides(value: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+def validate_provider_balance(value: Any) -> dict[str, Any]:
+    """Validate one provider's ``balance`` block (its daily cap / balance source).
+
+    An empty value clears the cap (``{"type": "none"}``). Only the fields the
+    chosen type understands are kept, so the stored override stays small and a
+    provider edit cannot smuggle arbitrary keys into the catalog.
+    """
+    if value in (None, ""):
+        return {"type": "none"}
+    if not isinstance(value, dict):
+        raise CatalogAdminError("balance must be an object")
+    kind = str(value.get("type") or "none").strip().lower()
+    if kind not in _BALANCE_TYPES:
+        raise CatalogAdminError("balance.type must be one of " + ", ".join(_BALANCE_TYPES))
+    out: dict[str, Any] = {"type": kind}
+    for field in _BALANCE_FIELDS[kind]:
+        raw = value.get(field)
+        if raw in (None, ""):
+            continue
+        number = _number(raw, f"balance.{field}", minimum=0)
+        out[field] = int(number) if field in _BALANCE_INT else number
+    return out
+
+
+def validate_provider_overrides(value: Any) -> dict[str, dict[str, Any]]:
+    """Validate the stored per-provider override map (``{provider_id: {"balance": …}}``).
+
+    Only ``balance`` may be overridden: base_url, keys and discovery stay in the
+    shipped catalog so a stale stored patch can never redirect traffic.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise CatalogAdminError("providers must be an object")
+    out: dict[str, dict[str, Any]] = {}
+    for raw_id, raw in value.items():
+        provider_id = str(raw_id or "").strip()
+        if not provider_id or not isinstance(raw, dict):
+            raise CatalogAdminError(
+                "each provider override must be an object keyed by provider id")
+        record: dict[str, Any] = {}
+        for field, item in raw.items():
+            if field == "balance":
+                record["balance"] = validate_provider_balance(item)
+            else:
+                raise CatalogAdminError(f"{provider_id}.{field} cannot be overridden")
+        if record:
+            out[provider_id] = record
+    return out
+
+
 class RouterOverrides:
     """Durable layer of catalog sections edited through the UI.
 
@@ -167,7 +233,7 @@ class RouterOverrides:
     sections instead of merging with them and stale values never linger.
     """
 
-    _SECTIONS = ("presets", "policy", "blocklist", "model_overrides")
+    _SECTIONS = ("presets", "policy", "blocklist", "model_overrides", "providers")
 
     def __init__(self, base: RouterAdmin, store: Any) -> None:
         self.base = base
@@ -191,8 +257,26 @@ class RouterOverrides:
             return self.base.settings()
         stored = self._stored()
         if stored and stored["base_digest"] == digest:
-            data.update(stored["sections"])
+            sections = stored["sections"]
+            # The other sections replace the shipped ones wholesale. Providers are
+            # deep-merged per id so a balance override keeps the shipped base_url,
+            # key env and discovery intact.
+            data.update({key: value for key, value in sections.items()
+                         if key != "providers"})
+            patch = sections.get("providers")
+            if isinstance(patch, dict) and patch:
+                providers = dict(data.get("providers") or {})
+                for provider_id, record in patch.items():
+                    if isinstance(record, dict):
+                        merged = dict(providers.get(provider_id) or {})
+                        merged.update(record)
+                        providers[provider_id] = merged
+                data["providers"] = providers
         return data
+
+    def applied(self) -> dict[str, Any]:
+        """The shipped catalog with any stored edits layered on top."""
+        return self._applied()
 
     def settings(self) -> dict[str, Any]:
         data = self._applied()
@@ -209,12 +293,17 @@ class RouterOverrides:
         except Exception as exc:
             raise CatalogAdminError(f"could not store catalog edits: {exc}") from exc
 
-    def update(self, payload: dict[str, Any]) -> dict[str, Any]:
-        stored = self._stored()
+    def _store_sections(self, overrides: dict[str, Any]) -> None:
         try:
             base_digest = catalog_digest(self.base.path)
         except OSError as exc:
             raise CatalogAdminError(f"could not read catalog.yaml: {exc}") from exc
+        overrides = {key: value for key, value in overrides.items()
+                     if key in self._SECTIONS}
+        self._save(overrides, base_digest)
+
+    def update(self, payload: dict[str, Any]) -> dict[str, Any]:
+        stored = self._stored()
         overrides = dict(stored["sections"]) if stored else {}
         if "presets" in payload:
             overrides["presets"] = validate_presets(payload["presets"])
@@ -224,24 +313,54 @@ class RouterOverrides:
             overrides["blocklist"] = validate_blocklist(payload["blocklist"])
         if "model_overrides" in payload:
             overrides["model_overrides"] = validate_overrides(payload["model_overrides"])
-        overrides = {key: value for key, value in overrides.items()
-                     if key in self._SECTIONS}
-        self._save(overrides, base_digest)
+        if "providers" in payload:
+            merged = dict(overrides.get("providers") or {})
+            for provider_id, record in validate_provider_overrides(
+                    payload["providers"]).items():
+                merged[provider_id] = {**merged.get(provider_id, {}), **record}
+            overrides["providers"] = merged
+        self._store_sections(overrides)
         return self.settings()
+
+    def set_provider_balance(self, provider_id: str, balance: Any) -> dict[str, Any]:
+        """Store a provider's balance cap, merging into any existing patch."""
+        validated = validate_provider_balance(balance)
+        stored = self._stored()
+        overrides = dict(stored["sections"]) if stored else {}
+        providers = dict(overrides.get("providers") or {})
+        providers[provider_id] = {"balance": validated}
+        overrides["providers"] = providers
+        self._store_sections(overrides)
+        return validated
+
+    def clear_provider_balance(self, provider_id: str) -> None:
+        """Drop a provider's stored balance cap, restoring the shipped one."""
+        stored = self._stored()
+        overrides = dict(stored["sections"]) if stored else {}
+        providers = dict(overrides.get("providers") or {})
+        providers.pop(provider_id, None)
+        if providers:
+            overrides["providers"] = providers
+        else:
+            overrides.pop("providers", None)
+        self._store_sections(overrides)
 
     def discard(self) -> dict[str, Any]:
         """Drop every stored edit and fall back to the shipped catalog."""
-        try:
-            digest = catalog_digest(self.base.path)
-        except OSError as exc:
-            raise CatalogAdminError(f"could not read catalog.yaml: {exc}") from exc
-        self._save({}, digest)
+        self._store_sections({})
         return self.settings()
 
 
 class RouterAdmin:
     def __init__(self, catalog_path: pathlib.Path | str) -> None:
         self.path = pathlib.Path(catalog_path)
+
+    def applied(self) -> dict[str, Any]:
+        """The catalog as stored on disk (no durable override layer)."""
+        try:
+            return load_yaml(self.path)
+        except OSError:
+            return {}
 
     def settings(self) -> dict[str, Any]:
         data = load_yaml(self.path)

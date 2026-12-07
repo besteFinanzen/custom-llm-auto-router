@@ -128,6 +128,31 @@ def test_balance_exhausted_excluded(cat, st, rk):
     assert any("balance exhausted" in r["reason"] for r in rej)
 
 
+def test_budget_cap_excludes_provider(cat, st, rk):
+    """A provider over its local daily token cap is ineligible, so the model list
+    and the routing loop agree instead of only the loop enforcing the cap."""
+    cat.providers["p1"].balance = {"type": "budget", "daily_tokens": 100}
+    st.data["usage"][st._today()] = {"p1": {"in": 60, "out": 60, "reqs": 2, "cost": 0.0}}
+    cands, rej = rank_candidates(cat, "low", rk, st)
+    assert "p1/free" not in [m.id for m in cands]
+    assert any(r["id"] == "p1/free" and "daily token budget" in r["reason"] for r in rej)
+
+
+def test_budget_cap_under_limit_is_eligible(cat, st, rk):
+    cat.providers["p1"].balance = {"type": "budget", "daily_tokens": 100}
+    st.data["usage"][st._today()] = {"p1": {"in": 10, "out": 10, "reqs": 1, "cost": 0.0}}
+    cands, _ = rank_candidates(cat, "low", rk, st)
+    assert "p1/free" in [m.id for m in cands]
+
+
+def test_rate_only_cap_excludes_provider(cat, st, rk):
+    cat.providers["p1"].balance = {"type": "rate_only", "daily_requests": 1}
+    st.data["usage"][st._today()] = {"p1": {"in": 0, "out": 0, "reqs": 1, "cost": 0.0}}
+    cands, rej = rank_candidates(cat, "low", rk, st)
+    assert "p1/free" not in [m.id for m in cands]
+    assert any(r["id"] == "p1/free" and "daily request cap" in r["reason"] for r in rej)
+
+
 def test_rank_sorting_and_override(cat, st, rk):
     cands, _ = rank_candidates(cat, "high", rk, st)
     assert [m.id for m in cands][:3] == ["p1/paid", "p2/small", "p1/free"]  # seed 92 > 70 > 40
@@ -234,6 +259,16 @@ def test_ordered_preset_falls_back_to_scoring_when_nothing_is_eligible(cat, st, 
     cands, rej = rank_candidates(cat, "low", rk, st)
     assert [m.id for m in cands] == ["p2/small", "p1/free"]
     assert any(r["id"] == "p1/paid" and "cost ceiling" in r["reason"] for r in rej)
+
+
+def test_ordered_preset_falls_back_when_pins_are_runtime_unavailable(cat, st, rk):
+    """Over-budget pins are unavailable at routing time, not merely ineligible, yet
+    the non-fail-closed router still falls back to benchmark order."""
+    cat.presets["low"]["candidates"] = ["p1/free"]
+    cat.providers["p1"].balance = {"type": "budget", "daily_tokens": 1}
+    st.data["usage"][st._today()] = {"p1": {"in": 1, "out": 1, "reqs": 1, "cost": 0.0}}
+    cands, _ = rank_candidates(cat, "low", rk, st)
+    assert [m.id for m in cands] == ["p2/small"]
 
 
 def test_ordered_preset_error_policy_returns_nothing(cat, st, rk):

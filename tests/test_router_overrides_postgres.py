@@ -115,3 +115,24 @@ def test_new_shipped_catalog_supersedes_stored_edits(tmp_path, store):
         assert runtime.catalog.presets["low"]["max_cost"] == 2.5
     finally:
         run(runtime.client.aclose())
+
+
+def test_provider_balance_cap_is_applied_to_the_runtime(tmp_path, store):
+    """Raising the daily cap through the UI must reach the router's Provider."""
+    path = _catalog(tmp_path)
+    before = path.read_bytes()
+
+    RouterOverrides(RouterAdmin(path), store).set_provider_balance(
+        "fake", {"type": "budget", "daily_tokens": 200000000})
+    assert path.read_bytes() == before
+
+    runtime = Runtime(tmp_path, tmp_path / "state", mode="all")
+    try:
+        runtime.worktracker = store
+        runtime.reload()
+        provider = runtime.catalog.providers["fake"]
+        assert provider.balance == {"type": "budget", "daily_tokens": 200000000}
+        # The base_url came from the shipped file, not the stored patch.
+        assert provider.base_url == "https://api.example.com/v1"
+    finally:
+        run(runtime.client.aclose())

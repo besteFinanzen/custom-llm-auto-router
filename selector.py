@@ -23,6 +23,7 @@ import pathlib
 from collections.abc import Mapping
 from typing import Any
 
+from balance import capacity_reason
 from catalog import Catalog, Model, Provider
 from state import State
 
@@ -177,8 +178,9 @@ def eligibility_reason(
     """First routing-policy reason this model is ineligible, or None.
 
     Shared by preset ranking and canonical/alias routing so every route applies
-    the same disabled/blocklist/context/tools/cooldown/failure/balance checks.
-    Preset-specific limits (max_cost, job floors) are optional and off by default.
+    the same disabled/blocklist/context/tools/cooldown/failure/balance-capacity
+    checks.  Preset-specific limits (max_cost, job floors) are optional and off by
+    default.
     """
     prov = providers[model.provider]
     cost_in, cost_out, context, tools = effective(model, ranks)
@@ -225,8 +227,11 @@ def eligibility_reason(
         return "model excluded after consecutive failures"
     if failures.get("enabled", True) and state.is_provider_failed(model.provider, failures):
         return f"provider {model.provider} excluded after consecutive failures"
-    if not (state.balance_any(model.provider) or {}).get("ok", True):
-        return "balance exhausted"
+    # Local caps (budget/rate_only) are enforced here too so the model list and the
+    # router agree on availability; remote balances use the last fetched value.
+    balance_issue = capacity_reason(prov, state)
+    if balance_issue:
+        return balance_issue
     return None
 
 
@@ -381,6 +386,29 @@ def largest_context(catalog: Catalog, ranks: Ranks,
     return {"context": best[0], "model": best[1]}
 
 
+def _capacity_limited(catalog: Catalog, state: State, models: Mapping[str, Model] | None,
+                      rejected: list[dict]) -> bool:
+    """True when the preset lost candidates because a provider is out of capacity.
+
+    Escalating around an exhausted daily budget/rate cap would silently spend on a
+    costlier provider, so a capacity-limited preset fails closed instead.  A model
+    is capacity-blocked exactly when its rejection reason equals the reason
+    :func:`balance.capacity_reason` reports for its provider.
+    """
+    source = models if models is not None else catalog.models
+    for item in rejected:
+        mid = item.get("id")
+        if not isinstance(mid, str):
+            continue
+        model = source.get(mid)
+        if model is None:
+            continue
+        prov = catalog.providers.get(model.provider)
+        if prov is not None and capacity_reason(prov, state) == item.get("reason"):
+            return True
+    return False
+
+
 def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: State,
                      models: dict[str, Model] | None, body: Mapping | None, *,
                      job: Mapping | None = None,
@@ -410,6 +438,10 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
     requested = catalog.presets[preset_name]
     if (requested.get("candidates")
             and str(requested.get("on_no_match") or "fallback") == "error"):
+        return result
+    # An exhausted provider budget is a hard stop, not a reason to reach for a
+    # pricier preset: fail closed with the requested preset's rejections instead.
+    if _capacity_limited(catalog, state, models, rejected):
         return result
     # Escalation must never downgrade: only presets at least as expensive as
     # the requested one are considered, cheapest first.

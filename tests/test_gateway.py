@@ -123,6 +123,9 @@ def test_budget_exhausted_no_candidates(tmp_path, stub, monkeypatch):
         run(c.aclose())
     assert r.status_code == 503
     assert r.json()["error"]["type"] == "no_candidates"
+    # The message must name the real reason instead of a generic "over budget".
+    assert "daily token budget reached" in r.json()["error"]["message"]
+    assert "fake2/cheap" in r.json()["error"]["message"]
 
 
 def test_403_fails_over_and_cools_down(client, stub, tmp_path):

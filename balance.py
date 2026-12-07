@@ -67,3 +67,36 @@ async def balance_ok(prov: Provider, state: State, client: httpx.AsyncClient, ma
         return ok, {"type": t, "used": u["reqs"], "cap": cap}
     d = await refresh_balance(prov, state, client, max_age)
     return bool(d.get("ok", True)), d
+
+
+def capacity_reason(prov: Provider, state: State) -> str | None:
+    """Synchronous (no network) reason the provider is over its cap/balance, else None.
+
+    Shared by the routing loop and by selector eligibility so the model list and the
+    router agree on availability.  Local caps (`budget`, `rate_only`) are computed
+    straight from our own usage accounting; remote balances (`openrouter`,
+    `deepseek`) use the last fetched value and fail open when it is absent.
+    """
+    bal = getattr(prov, "balance", None) or {}
+    t = bal.get("type", "none")
+    if t == "budget":
+        u = state.usage_today(prov.id)
+        used = u["in"] + u["out"]
+        cap = bal.get("daily_tokens")
+        if cap is not None and used >= cap:
+            return f"daily token budget reached ({used}/{cap})"
+        cost_cap = bal.get("daily_cost_usd")
+        if cost_cap is not None and u.get("cost", 0.0) >= float(cost_cap):
+            return (f"daily cost budget reached "
+                    f"(${u.get('cost', 0.0):.4f}/${float(cost_cap):.2f})")
+        return None
+    if t == "rate_only":
+        u = state.usage_today(prov.id)
+        cap = bal.get("daily_requests")
+        if cap is not None and u["reqs"] >= cap:
+            return f"daily request cap reached ({u['reqs']}/{cap})"
+        return None
+    cached = state.balance_any(prov.id)
+    if cached is not None and cached.get("ok") is False:
+        return "balance exhausted"
+    return None

@@ -190,7 +190,7 @@ unreachable the budget check **fails open** by default; set
 `TRACKER_BUDGET_FAIL_CLOSED=true` to block requests instead.
 
 Catalog editing under **Settings → Models** (presets and routers, policy,
-blocklist, model overrides) is stored in **PostgreSQL**, not in
+blocklist, model overrides, provider budget caps) is stored in **PostgreSQL**, not in
 `catalog.yaml`. The image ships that file read-only for the unprivileged user,
 so the admin UI validates the sections, upserts them into
 `router_settings_overrides`, and reloads the router, which layers them over the

@@ -355,6 +355,23 @@ key mounted outside `/data`, and API responses expose only `has_key` /
 Native-only providers are marked unsupported; the gateway keeps its
 OpenAI-compatible proxy path.
 
+Each provider also carries a **Budget** cap (the **Budget** button on each
+provider row), which decides when the router treats it as unavailable:
+
+- `budget` — count input + output tokens per UTC day against `daily_tokens`,
+  and optionally cost against `daily_cost_usd`;
+- `rate_only` — count requests per UTC day against `daily_requests`;
+- `deepseek` / `openrouter` — query the provider's own balance/credits (optionally
+  with a `min_balance` floor for DeepSeek);
+- `none` — no cap.
+
+Local caps (`budget`, `rate_only`) are computed from the gateway's own usage
+accounting, for providers that expose no balance API; they reset at 00:00 UTC
+and are worked into the same availability check as cooldowns and failures, so a
+capped provider shows as unavailable in the model list. On a deployment the cap
+is stored in PostgreSQL (it is a provider field of `catalog.yaml`, which ships
+read-only) and cleared by setting the cap back to the shipped value.
+
 Each provider also carries `trains_on_data: no | yes | unknown` (default
 `unknown`), editable in the provider form. With `policy.only_no_train: true`,
 every preset, canonical model, alias and `direct/` request is restricted to
@@ -398,7 +415,9 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `GET /settings/router/catalog[/{id}]`
   (models.dev picker/prefill), provider `POST/PUT/DELETE
   /settings/router/providers`, write-only `PUT/DELETE .../{id}/key`, legacy
-  `POST .../{id}/migrate-key`, `POST .../{id}/test`, and
+  `POST .../{id}/migrate-key`, `POST .../{id}/test`, `PUT/DELETE
+  .../{id}/balance` (set/clear a provider's daily cap — stored in PostgreSQL
+  when a store is configured), and
   `POST /settings/router/discover`. All mutations require admin.
 - WakaTime backups (admin): `GET /settings/backups/wakatime` (`format=json|csv`,
   `days`, `project_key`), `POST /settings/backups/wakatime` (`dry_run`),
