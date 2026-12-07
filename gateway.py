@@ -58,6 +58,7 @@ from worktracker.api import router as worktracker_router
 from worktracker.api import waka as worktracker_waka
 from worktracker.budgets import BudgetGate, RemoteBudgetClient, free_only_payload
 from worktracker.budgets import payload as budget_payload
+from worktracker.catalog_admin import catalog_digest, load_yaml
 from worktracker.config import Settings as WorktrackerSettings
 from worktracker.refresh_scheduler import start_alerts, start_scheduler
 from worktracker.secrets import SecretStore
@@ -247,7 +248,7 @@ class Runtime:
         self.config_dir = config_dir
         self.mode = mode
         self.wt_settings = WorktrackerSettings.from_env()
-        self.catalog = Catalog.load(config_dir / "catalog.yaml")
+        self.catalog = self._load_catalog()
         self.provider_secrets = SecretStore(state_dir / "provider-secrets.json")
         self.provider_secret_status = apply_provider_secrets(
             self.catalog, self.provider_secrets)
@@ -330,8 +331,29 @@ class Runtime:
     def policy(self) -> dict:
         return self.catalog.policy
 
+    def _load_catalog(self) -> Catalog:
+        """Load catalog.yaml, layering catalogue edits stored in the tracker.
+
+        The image ships catalog.yaml read-only, so the admin UI persists its
+        presets, policy, blocklist and model overrides in PostgreSQL instead.
+        Stored edits only apply while the shipped file is unchanged; a new
+        release that ships different defaults supersedes them.
+        """
+        path = self.config_dir / "catalog.yaml"
+        store = getattr(self, "worktracker", None)
+        if store is not None:
+            try:
+                stored = store.router_overrides()
+                if stored and stored["base_digest"] == catalog_digest(path):
+                    raw = load_yaml(path)
+                    raw.update(stored["sections"])
+                    return Catalog(raw)
+            except Exception as exc:
+                self.worktracker_error = f"{type(exc).__name__}: {exc}"
+        return Catalog.load(path)
+
     def reload(self) -> None:
-        self.catalog = Catalog.load(self.config_dir / "catalog.yaml")
+        self.catalog = self._load_catalog()
         self.provider_secret_status = apply_provider_secrets(
             self.catalog, self.provider_secrets)
         self.ranks.load()

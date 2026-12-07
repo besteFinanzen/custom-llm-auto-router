@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from catalog import Catalog
 from selector import Ranks
 from state import State
+from worktracker.catalog_admin import catalog_digest
 from worktracker.config import Settings
 from worktracker.modelsdev import write_snapshot
 from worktracker.router_routes import router as router_admin
@@ -192,6 +193,58 @@ def test_settings_reload_failure_surfaces_and_rolls_back(tmp_path):
     assert "unknown provider" in detail
     # A catalog that will not load must not be left on disk.
     assert (tmp_path / "catalog.yaml").read_text(encoding="utf-8") == before
+
+
+class _OverridesStore:
+    """Minimal stand-in for the tracker's router-override persistence."""
+
+    def __init__(self):
+        self.row = None
+
+    def router_overrides(self):
+        return None if self.row is None else {"sections": dict(self.row[0]),
+                                              "base_digest": self.row[1]}
+
+    def save_router_overrides(self, sections, base_digest):
+        self.row = (dict(sections), base_digest)
+
+
+def test_settings_saved_as_overrides_without_writing_catalog(tmp_path):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+    app.state.wt_store = _OverridesStore()
+    before = (tmp_path / "catalog.yaml").read_bytes()
+
+    response = _run(app, "PUT", "/settings/router/settings", headers=auth, json={
+        "presets": {"low": {"max_cost": 0, "min_context": 0},
+                    "fast": {"max_cost": 1, "min_context": 0, "candidates": ["fake/one"]}},
+    })
+    assert response.status_code == 200
+    # The shipped catalog is untouched: container images mount it read-only.
+    assert (tmp_path / "catalog.yaml").read_bytes() == before
+    stored = app.state.wt_store.router_overrides()
+    assert "fast" in stored["sections"]["presets"]
+
+    overview = _run(app, "GET", "/settings/router",
+                    headers={"authorization": "Bearer read"}).json()
+    assert "fast" in overview["presets"]
+
+
+def test_discard_overrides_falls_back_to_shipped_catalog(tmp_path):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+    store = _OverridesStore()
+    app.state.wt_store = store
+    store.save_router_overrides(
+        {"presets": {"low": {"max_cost": 9}}},
+        catalog_digest(tmp_path / "catalog.yaml"))
+
+    dropped = _run(app, "DELETE", "/settings/router/overrides", headers=auth)
+    assert dropped.status_code == 200
+    assert store.router_overrides()["sections"] == {}
+    overview = _run(app, "GET", "/settings/router",
+                    headers={"authorization": "Bearer read"}).json()
+    assert overview["presets"]["low"]["max_cost"] == 0
 
 
 def test_settings_save_failure_surfaces_reason(tmp_path, monkeypatch):

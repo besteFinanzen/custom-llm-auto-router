@@ -189,12 +189,22 @@ via `<TRACKER_REMOTE_URL>/worktracker/api/budget/check`. If the tracker is
 unreachable the budget check **fails open** by default; set
 `TRACKER_BUDGET_FAIL_CLOSED=true` to block requests instead.
 
-Catalog editing under **Settings → Models** writes
-`ROUTER_CONFIG_DIR/catalog.yaml` (atomic replace) and reloads the router. The
-container's built-in config is not writable by the unprivileged user: mount a
-writable directory containing `catalog.yaml` (and `jobs.yaml`) and set
-`ROUTER_CONFIG_DIR` to it. Editing requires `APP_MODE=all`; the page is read-only
-in router/tracker-only deployments.
+Catalog editing under **Settings → Models** (presets and routers, policy,
+blocklist, model overrides) is stored in **PostgreSQL**, not in
+`catalog.yaml`. The image ships that file read-only for the unprivileged user,
+so the admin UI validates the sections, upserts them into
+`router_settings_overrides`, and reloads the router, which layers them over the
+shipped catalog. Edits therefore survive restarts and redeploys without a
+writable config volume.
+
+The stored edits record a content fingerprint of the `catalog.yaml` they were
+based on. When a release ships a different catalog, the fingerprint no longer
+matches and the edits stop applying, so new defaults are not masked by stale
+values; re-save anything worth keeping after such an upgrade. **Reset catalogue
+edits** (`DELETE /worktracker/api/settings/router/overrides`) drops every stored
+section and returns to the shipped defaults. Editing requires `APP_MODE=all`;
+without a tracker store the route falls back to writing `catalog.yaml` in place,
+which needs a writable `ROUTER_CONFIG_DIR`.
 
 ## 6. Schema migrations and backfill
 

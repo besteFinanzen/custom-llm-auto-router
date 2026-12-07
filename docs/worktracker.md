@@ -387,8 +387,13 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `POST /settings/alerts/send`, `GET /benchmarks`
 - Router control plane (`APP_MODE=all`): `GET /settings/router` (overview),
   `GET /settings/router/models`, `PUT /settings/router/settings` (presets,
-  policy, blocklist, model overrides; if the saved catalog will not load, the
-  write is rolled back and the response is a 500 naming the loader error),
+  policy, blocklist, model overrides; with a tracker store the sections are
+  persisted in PostgreSQL and layered over the read-only shipped
+  `catalog.yaml`, and if the resulting catalog will not load the previous
+  edits are restored and the response is a 500 naming the loader error;
+  without a store the file is rewritten atomically),
+  `DELETE /settings/router/overrides` (drop every stored edit and fall back to
+  the shipped defaults),
   `GET /settings/router/presets/{name}/candidates` (current benchmark order),
   `GET /settings/router/catalog[/{id}]`
   (models.dev picker/prefill), provider `POST/PUT/DELETE

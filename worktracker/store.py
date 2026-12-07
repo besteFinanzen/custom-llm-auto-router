@@ -493,6 +493,11 @@ class TrackerStore:
             """CREATE TABLE IF NOT EXISTS tracker_settings (
                    key text PRIMARY KEY,
                    value jsonb NOT NULL DEFAULT '{}'::jsonb)""",
+            """CREATE TABLE IF NOT EXISTS router_settings_overrides (
+                   id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+                   sections jsonb NOT NULL DEFAULT '{}'::jsonb,
+                   base_digest text NOT NULL DEFAULT '',
+                   updated_at timestamptz NOT NULL DEFAULT now())""",
             """CREATE TABLE IF NOT EXISTS router_model_stats (
                    id bigserial PRIMARY KEY,
                    ts timestamptz NOT NULL DEFAULT now(),
@@ -2768,6 +2773,29 @@ class TrackerStore:
 
     def delete_setting(self, key: str) -> None:
         self._execute("DELETE FROM tracker_settings WHERE key = %s", (key,))
+
+    # ------------------------------------------------- router settings overrides
+    def router_overrides(self) -> dict | None:
+        """The persisted catalog sections edited through the UI, or ``None``.
+
+        Returns ``{"sections": {...}, "base_digest": "..."}``; ``base_digest``
+        fingerprints the shipped ``catalog.yaml`` the edits were based on.
+        """
+        row = self._fetchone(
+            "SELECT sections, base_digest FROM router_settings_overrides WHERE id = 1")
+        if not row:
+            return None
+        return {"sections": row["sections"] or {}, "base_digest": row["base_digest"] or ""}
+
+    def save_router_overrides(self, sections: dict, base_digest: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO router_settings_overrides (id, sections, base_digest, updated_at)
+                   VALUES (1, %s, %s, now())
+                   ON CONFLICT (id) DO UPDATE
+                   SET sections = EXCLUDED.sections, base_digest = EXCLUDED.base_digest,
+                       updated_at = now()""",
+                (Jsonb(sections), base_digest))
 
     # ------------------------------------------------------------------ features
     def list_features(self, project_key: str | None = None) -> list[dict]:

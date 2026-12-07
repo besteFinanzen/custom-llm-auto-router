@@ -1179,7 +1179,8 @@ async function renderRouterPresets(host, ctx) {
     ${card({
       title: "Routers & presets",
       meta: `${Object.keys(presets).length} routing profiles`,
-      actions: `<button class="btn sm" id="add-preset" ${writable ? "" : "disabled"}>Add router</button>
+      actions: `<button class="btn sm" id="reset-router-settings" ${writable ? "" : "disabled"} title="Forget every saved edit and use the catalog shipped with this image">Reset edits</button>
+        <button class="btn sm" id="add-preset" ${writable ? "" : "disabled"}>Add router</button>
         <button class="btn sm primary" id="save-router-settings" ${writable ? "" : "disabled"}>Save &amp; reload</button>`,
       body: `<div class="grid" style="gap:12px" data-preset-cards>${cards()}</div>`,
       note: "A router is a preset with an optional ordered candidate list. Empty lists use the benchmark ranking; listed models are tried first available in order.",
@@ -1234,6 +1235,17 @@ async function renderRouterPresets(host, ctx) {
         },
       }],
     });
+  });
+  host.querySelector("#reset-router-settings")?.addEventListener("click", async () => {
+    if (!window.confirm("Discard every saved router, policy, blocklist and model edit and fall back to the catalog shipped with this image?")) return;
+    try {
+      await api.del("/settings/router/overrides");
+    } catch (error) {
+      toast(`Could not reset catalogue edits: ${error.message}`, "err");
+      return;
+    }
+    toast("Catalogue edits reset to the shipped defaults", "ok");
+    ctx.reload();
   });
   host.querySelector("#save-router-settings")?.addEventListener("click", async () => {
     const output = {};

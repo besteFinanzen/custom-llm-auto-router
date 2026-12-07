@@ -8,6 +8,7 @@ gateway.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import pathlib
 import re
@@ -48,6 +49,20 @@ def load_yaml(path: pathlib.Path | str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise CatalogAdminError("catalog.yaml must contain an object")
     return data
+
+
+def catalog_digest(path: pathlib.Path | str) -> str:
+    """Stable fingerprint of a catalog file so overrides can track its version.
+
+    Returns ``""`` when the file does not exist yet. Edits made through the
+    admin UI record the digest they were based on; when the image ships a new
+    ``catalog.yaml`` the fingerprints differ and the stored edits apply as a
+    layer on top of the new defaults instead of silently overriding them.
+    """
+    path = pathlib.Path(path)
+    if not path.exists():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def save_yaml(path: pathlib.Path | str, data: dict[str, Any]) -> None:

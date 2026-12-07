@@ -17,10 +17,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from selector import effective, rank_candidates, score
 from worktracker import modelsdev
-from worktracker.catalog_admin import CatalogAdmin, CatalogAdminError
+from worktracker.catalog_admin import CatalogAdmin, CatalogAdminError, catalog_digest
 from worktracker.netguard import OutboundURLError
 from worktracker.provider_probe import ProbeError, probe_models
-from worktracker.router_admin import RouterAdmin
+from worktracker.router_admin import RouterAdmin, RouterOverrides
 from worktracker.secrets import MasterKeyMissing, SecretStore, load_master_key
 
 router = APIRouter()
@@ -125,6 +125,15 @@ def _encryption() -> dict[str, Any]:
     return {"configured": loaded is not None}
 
 
+def _router_admin(request: Request) -> RouterOverrides | RouterAdmin:
+    """Editable catalog sections, honouring edits stored in the tracker."""
+    store = getattr(request.app.state, "wt_store", None)
+    base = RouterAdmin(_path(request))
+    if store is None:
+        return base
+    return RouterOverrides(base, store)
+
+
 def _counts(runtime) -> dict[str, int]:
     counts: dict[str, int] = {}
     for model in runtime.models.values():
@@ -137,7 +146,7 @@ async def router_overview(request: Request):
     admin = _admin(request)
     runtime = getattr(request.app.state, "wt_runtime", None)
     counts = _counts(runtime) if runtime is not None else {}
-    settings = RouterAdmin(_path(request)).settings()
+    settings = _router_admin(request).settings()
     data = {
         "writable": getattr(request.app.state, "wt_app_mode", "") == "all",
         "providers": admin.providers(counts),
@@ -253,29 +262,66 @@ async def router_settings(request: Request):
     _require_all(request)
     payload = await _body(request)
     path = _path(request)
-    snapshot = path.read_bytes() if path.exists() else None
+    store = getattr(request.app.state, "wt_store", None)
+    admin = _router_admin(request)
+    if store is None:
+        # No tracker store: edit the catalog file in place as before.
+        snapshot = path.read_bytes() if path.exists() else None
+        try:
+            admin.update(payload)
+        except CatalogAdminError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except Exception as exc:
+            # Disk or serialization failures (e.g. a read-only catalog.yaml)
+            # must name the cause rather than surface as a bare 500.
+            raise HTTPException(500, f"could not save catalog: {exc}") from exc
+        try:
+            _reload(request)
+        except HTTPException:
+            if snapshot is not None:
+                path.write_bytes(snapshot)
+                _reload_quietly(request)
+            raise
+        return {"ok": True}
+    # The tracker keeps the edits durable; the catalog itself may be read-only.
+    previous = store.router_overrides()
+    stored = dict(previous["sections"]) if previous else {}
     try:
-        RouterAdmin(path).update(payload)
+        admin.update(payload)
     except CatalogAdminError as exc:
         raise HTTPException(400, str(exc)) from exc
-    except Exception as exc:
-        # Disk or serialization failures (e.g. a read-only catalog.yaml) must
-        # name the cause rather than surface as a bare 500.
-        raise HTTPException(500, f"could not save catalog: {exc}") from exc
     try:
         _reload(request)
     except HTTPException:
-        # A rejected catalog must not be left on disk: restore the previous file
-        # so the running router and the next restart both keep working.
-        if snapshot is not None:
-            path.write_bytes(snapshot)
-            runtime = getattr(request.app.state, "wt_runtime", None)
-            if runtime is not None:
-                try:
-                    runtime.reload()
-                except Exception:
-                    pass
+        # A rejected catalog must not linger: put the previous edits back.
+        store.save_router_overrides(stored, catalog_digest(path))
+        _reload_quietly(request)
         raise
+    return {"ok": True}
+
+
+def _reload_quietly(request: Request) -> None:
+    runtime = getattr(request.app.state, "wt_runtime", None)
+    if runtime is not None:
+        try:
+            runtime.reload()
+        except Exception:
+            pass
+
+
+@router.delete("/settings/router/overrides",
+               dependencies=[Depends(_auth("admin"))])
+async def router_discard_overrides(request: Request):
+    """Forget every catalog edit and fall back to the shipped defaults."""
+    _require_all(request)
+    store = getattr(request.app.state, "wt_store", None)
+    if store is None:
+        raise HTTPException(409, "no tracker store to reset; edit catalog.yaml instead")
+    try:
+        RouterOverrides(RouterAdmin(_path(request)), store).discard()
+    except CatalogAdminError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    _reload(request)
     return {"ok": True}
 
 

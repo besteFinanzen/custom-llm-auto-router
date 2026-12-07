@@ -1,0 +1,117 @@
+"""Router catalog edits persisted in PostgreSQL instead of catalog.yaml.
+
+Container images mount ``/app`` read-only, so the admin UI stores presets,
+policy, blocklist and model overrides in the tracker store. These tests check
+that the gateway reapplies them on reload and that a new shipped catalog
+supersedes them instead of inheriting stale values.
+"""
+from __future__ import annotations
+
+import os
+import pathlib
+
+import pytest
+import yaml
+
+from gateway import Runtime
+from tests.conftest import run
+from worktracker.catalog_admin import catalog_digest
+from worktracker.config import Settings
+from worktracker.router_admin import RouterAdmin, RouterOverrides
+from worktracker.store import TrackerStore
+
+
+@pytest.fixture
+def postgres_url():
+    url = os.environ.get("TEST_ROUTER_DATABASE_URL")
+    if not url:
+        pytest.skip("set TEST_ROUTER_DATABASE_URL to a disposable PostgreSQL database")
+    yield url
+
+
+@pytest.fixture
+def store(postgres_url):
+    db = TrackerStore(postgres_url, Settings(
+        database_url=postgres_url, timezone="Europe/Berlin", admin_token="admin",
+        editor_key="editor", hook_token="hook", read_token="read",
+        redact_paths=False, presence_ttl_s=300))
+    db.clear()
+    db.save_router_overrides({}, "")
+    yield db
+    db.clear()
+    db.close()
+
+
+def _catalog(root: pathlib.Path, *, max_cost: float = 0.0) -> pathlib.Path:
+    path = root / "catalog.yaml"
+    path.write_text(yaml.safe_dump({
+        "providers": {"fake": {"base_url": "https://api.example.com/v1"}},
+        "presets": {"low": {"max_cost": max_cost, "min_context": 0}},
+        "policy": {"max_failovers": 3},
+        "models": [{"id": "fake/one", "provider": "fake", "upstream": "one",
+                    "cost_in": 0.1, "cost_out": 0.2}],
+    }), encoding="utf-8")
+    return path
+
+
+def test_saved_overrides_survive_a_process_restart(tmp_path, store):
+    path = _catalog(tmp_path)
+    before = path.read_bytes()
+
+    RouterOverrides(RouterAdmin(path), store).update({
+        "presets": {"low": {"max_cost": 0, "min_context": 0},
+                    "fast": {"max_cost": 1, "min_context": 0,
+                             "candidates": ["fake/one"]}},
+    })
+    # The read-only catalog on disk is never rewritten.
+    assert path.read_bytes() == before
+    assert store.router_overrides()["base_digest"] == catalog_digest(path)
+
+    # A fresh Runtime (as after a container restart) picks the edits up.
+    runtime = Runtime(tmp_path, tmp_path / "state", mode="all")
+    try:
+        runtime.worktracker = store
+        runtime.reload()
+        assert "fast" in runtime.catalog.presets
+        assert runtime.models["fake/one"].provider == "fake"
+    finally:
+        run(runtime.client.aclose())
+
+
+def test_stored_edits_skipped_when_the_tracker_is_unreachable(tmp_path):
+    _catalog(tmp_path)
+
+    class Down:
+        def router_overrides(self):
+            raise RuntimeError("database is down")
+
+    runtime = Runtime(tmp_path, tmp_path / "state", mode="all")
+    try:
+        runtime.worktracker = Down()
+        runtime.reload()
+        # Router keeps serving with the shipped catalog; the error is recorded.
+        assert list(runtime.catalog.presets) == ["low"]
+        assert runtime.worktracker_error and "database is down" in runtime.worktracker_error
+    finally:
+        run(runtime.client.aclose())
+
+
+def test_new_shipped_catalog_supersedes_stored_edits(tmp_path, store):
+    path = _catalog(tmp_path)
+    RouterOverrides(RouterAdmin(path), store).update({
+        "presets": {"low": {"max_cost": 0, "min_context": 0},
+                    "fast": {"max_cost": 1, "min_context": 0}},
+    })
+
+    # A later release ships different defaults: the stored edits describe an
+    # older catalog and must not keep overriding it.
+    _catalog(tmp_path, max_cost=2.5)
+    assert store.router_overrides()["base_digest"] != catalog_digest(path)
+    runtime = Runtime(tmp_path, tmp_path / "state", mode="all")
+    try:
+        runtime.worktracker = store
+        runtime.reload()
+        assert "fast" not in runtime.catalog.presets
+        assert runtime.catalog.presets["low"]["max_cost"] == 2.5
+    finally:
+        run(runtime.client.aclose())

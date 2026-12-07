@@ -11,10 +11,16 @@ import pathlib
 import re
 from typing import Any
 
-from worktracker.catalog_admin import CatalogAdminError, load_yaml, save_yaml
+from worktracker.catalog_admin import (
+    CatalogAdminError,
+    catalog_digest,
+    load_yaml,
+    save_yaml,
+)
 
 __all__ = [
     "RouterAdmin",
+    "RouterOverrides",
     "validate_blocklist",
     "validate_overrides",
     "validate_policy",
@@ -148,6 +154,76 @@ def validate_overrides(value: Any) -> dict[str, dict[str, Any]]:
                 raise CatalogAdminError(f"{model_id}.{field} cannot be overridden")
         out[model_id] = record
     return out
+
+
+class RouterOverrides:
+    """Durable layer of catalog sections edited through the UI.
+
+    A container image ships ``catalog.yaml`` read-only, so the admin UI cannot
+    rewrite it. Instead the validated sections are stored in PostgreSQL and the
+    runtime reload reapplies them over whatever catalog the image provides:
+    when the shipped file changes (a deploy ships new defaults) the stored
+    ``base_digest`` no longer matches, so the overrides replace the shipped
+    sections instead of merging with them and stale values never linger.
+    """
+
+    _SECTIONS = ("presets", "policy", "blocklist", "model_overrides")
+
+    def __init__(self, base: RouterAdmin, store: Any) -> None:
+        self.base = base
+        self.store = store
+
+    def _stored(self) -> dict[str, Any] | None:
+        try:
+            return self.store.router_overrides()
+        except Exception:
+            # A tracker outage must not take the router control plane down; the
+            # UI simply shows the shipped catalog in that case.
+            return None
+
+    def _applied(self) -> dict[str, Any]:
+        data = load_yaml(self.base.path)
+        stored = self._stored()
+        if stored and stored["base_digest"] == catalog_digest(self.base.path):
+            data.update(stored["sections"])
+        return data
+
+    def settings(self) -> dict[str, Any]:
+        data = self._applied()
+        return {
+            "presets": data.get("presets") or {},
+            "policy": data.get("policy") or {},
+            "blocklist": list(data.get("blocklist") or []),
+            "model_overrides": data.get("model_overrides") or {},
+        }
+
+    def _save(self, overrides: dict[str, Any], base_digest: str) -> None:
+        try:
+            self.store.save_router_overrides(overrides, base_digest)
+        except Exception as exc:
+            raise CatalogAdminError(f"could not store catalog edits: {exc}") from exc
+
+    def update(self, payload: dict[str, Any]) -> dict[str, Any]:
+        stored = self._stored()
+        base_digest = catalog_digest(self.base.path)
+        overrides = dict(stored["sections"]) if stored else {}
+        if "presets" in payload:
+            overrides["presets"] = validate_presets(payload["presets"])
+        if "policy" in payload:
+            overrides["policy"] = validate_policy(payload["policy"])
+        if "blocklist" in payload:
+            overrides["blocklist"] = validate_blocklist(payload["blocklist"])
+        if "model_overrides" in payload:
+            overrides["model_overrides"] = validate_overrides(payload["model_overrides"])
+        overrides = {key: value for key, value in overrides.items()
+                     if key in self._SECTIONS}
+        self._save(overrides, base_digest)
+        return self.settings()
+
+    def discard(self) -> dict[str, Any]:
+        """Drop every stored edit and fall back to the shipped catalog."""
+        self._save({}, catalog_digest(self.base.path))
+        return self.settings()
 
 
 class RouterAdmin:
