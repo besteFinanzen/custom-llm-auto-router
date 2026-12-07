@@ -875,6 +875,8 @@ async function renderRouterPresets(host, ctx) {
     const found = choices.find((item) => item.id === id);
     return found ? found.label : "not in the current catalog";
   };
+  const scoreById = new Map(choices.map((item) => [item.id, item.score]));
+  const scoreText = (id) => (scoreById.has(id) ? Number(scoreById.get(id)).toFixed(1) : "—");
   const defaultWeights = clone(presets.medium?.weights || presets.high?.weights
     || presets.coder?.weights
     || { aa_intelligence: 0.35, aa_coding: 0.35, aa_agentic: 0.15, oc_retention: 0.15 });
@@ -901,6 +903,7 @@ async function renderRouterPresets(host, ctx) {
           <div class="mono truncate">${esc(id)}</div>
           <div class="muted truncate">${esc(choiceLabel(id))}</div>
         </div>
+        <span class="num muted" style="min-width:44px;text-align:right" title="Benchmark score" aria-label="Benchmark score">${scoreText(id)}</span>
         <button class="btn sm" data-move="-1" data-move-index="${index}" ${index === 0 ? "disabled" : ""} aria-label="Move up">↑</button>
         <button class="btn sm" data-move="1" data-move-index="${index}" ${index === ids.length - 1 ? "disabled" : ""} aria-label="Move down">↓</button>
         <button class="btn sm danger" data-remove-candidate="${index}" aria-label="Remove">✕</button>
@@ -965,6 +968,7 @@ async function renderRouterPresets(host, ctx) {
         el("div", { style: "flex:1;min-width:0" },
           el("div", { class: "mono truncate", text: item.id }),
           el("div", { class: "muted truncate", text: item.label })),
+        el("span", { class: "num muted", title: "Benchmark score", text: scoreText(item.id) }),
         item.cost != null
           ? el("span", { class: "num muted", text: `${usd(item.cost, { precise: true })}/1M` })
           : null,
@@ -1027,7 +1031,7 @@ async function renderRouterPresets(host, ctx) {
     draw();
     modal({
       title: `Add models to ${name}`,
-      subtitle: "Pick any catalog aliases. They are appended in this order; reorder them afterwards by dragging.",
+      subtitle: "Pick any catalog aliases — shown best-first by benchmark score. They are appended in this order; reorder them afterwards by dragging.",
       body,
       actions: [{ label: "Cancel" }, {
         label: "Add selected", class: "primary", onClick: () => {
