@@ -61,6 +61,30 @@ def _iso(value: Any) -> Any:
     return value
 
 
+#: Columns the per-request Usage/Requests tables render.  Kept in one place so
+#: the assigned and unassigned lists return the exact same shape.
+_USAGE_EVENT_COLUMNS = (
+    "id, ts, session_id, project_id, branch, provider, model, kind, "
+    "tokens_in, tokens_out, cost_usd, latency_ms, ttft_ms, outcome, device, tool, job")
+
+
+def _usage_event_row(row: Mapping) -> dict:
+    """Shape one raw usage row for the dashboard (id/timestamp/JSON types)."""
+    tokens_in = int(row.get("tokens_in") or 0)
+    tokens_out = int(row.get("tokens_out") or 0)
+    cost = float(row.get("cost_usd") or 0)
+    return {
+        **row,
+        "id": str(row.get("id")),
+        "ts": _iso(row.get("ts")),
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "tokens": tokens_in + tokens_out,
+        "cost_usd": cost,
+        "cost": cost,
+    }
+
+
 def _clean_metadata(value: Any, depth: int = 0) -> Any:
     if depth > 3:
         return None
@@ -2429,6 +2453,65 @@ class TrackerStore:
                              "totals": totals,
                              "buckets": [buckets[k] for k in sorted(buckets)],
                              "recent": recent})
+
+    # ------------------------------------------------------------------ usage rows
+    def usage_events(self, project_key: str, days: int = 30, limit: int = 200,
+                     offset: int = 0) -> list[dict]:
+        """Raw per-request usage rows for one project, newest first.
+
+        Read-only: aliases resolve to their canonical project but an unknown key
+        simply returns no rows instead of creating a project.  Only the
+        operational metadata needed by the Requests table is selected.
+        """
+        key = (project_key or "").strip()
+        if not key:
+            raise ValueError("project_key is required")
+        project = self.lookup_project(key)
+        clause, params = self._scope(days, project["key"] if project else key)
+        rows = self._fetchall(
+            f"SELECT {_USAGE_EVENT_COLUMNS} FROM usage_events" + clause +
+            " ORDER BY ts DESC LIMIT %s OFFSET %s",
+            params + [min(max(int(limit), 1), 500), max(int(offset), 0)])
+        return self._redact([_usage_event_row(row) for row in rows])
+
+    def unassigned_usage(self, days: int = 30, limit: int = 200) -> list[dict]:
+        """Usage rows with no project attribution, newest first."""
+        clause, params = self._scope(days)
+        clause = (clause + " AND " if clause else " WHERE ") + "project_id IS NULL"
+        rows = self._fetchall(
+            f"SELECT {_USAGE_EVENT_COLUMNS} FROM usage_events" + clause +
+            " ORDER BY ts DESC LIMIT %s",
+            params + [min(max(int(limit), 1), 500)])
+        return self._redact([_usage_event_row(row) for row in rows])
+
+    def assign_usage_project(self, event_id: str, project_key: str) -> dict:
+        """Attach one stored usage event to a project.
+
+        Only ``project_id`` changes; tokens, cost, latency and every other
+        measured field stay immutable.  ``resolve_project`` follows the same
+        precedent as ``merge_projects`` for attribution edits, and an unknown
+        event raises ``KeyError`` so the API can answer 404.
+        """
+        key = (project_key or "").strip()
+        if not key:
+            raise ValueError("project_key is required")
+        try:
+            eid = uuid.UUID(str(event_id))
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise KeyError(str(event_id)) from exc
+        project = self.resolve_project(key)
+        row = self._fetchone(
+            """UPDATE usage_events SET project_id = %s
+               WHERE id = %s RETURNING id, project_id""",
+            (project["key"], eid))
+        if not row:
+            raise KeyError(str(event_id))
+        return {
+            "ok": True,
+            "event": {"id": str(row["id"]), "project_id": row["project_id"]},
+            "project": {"key": project["key"],
+                        "display_name": project.get("display_name")},
+        }
 
     def project_model_matrix(self, days: int = 30) -> list[dict]:
         clause, params = self._scope(days)

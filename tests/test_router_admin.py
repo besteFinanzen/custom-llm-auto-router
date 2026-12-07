@@ -47,3 +47,26 @@ def test_settings_reject_invalid_values(tmp_path, payload):
     path = _write(tmp_path, {"presets": {"low": {"max_cost": 0}}})
     with pytest.raises(CatalogAdminError):
         RouterAdmin(path).update(payload)
+
+
+def test_presets_accept_ordered_candidates_and_normalize_them(tmp_path):
+    path = _write(tmp_path, {"presets": {"low": {"max_cost": 0}}})
+    result = RouterAdmin(path).update({"presets": {
+        "team-router": {"max_cost": "2", "candidates": ["a/one", " b/two ", "a/one", ""],
+                        "on_no_match": "ERROR"},
+    }})
+    preset = result["presets"]["team-router"]
+    assert preset["candidates"] == ["a/one", "b/two"]
+    assert preset["on_no_match"] == "error"
+    assert preset["max_cost"] == 2
+
+
+@pytest.mark.parametrize("payload", [
+    {"presets": {"Bad.Name": {"max_cost": 0}}},
+    {"presets": {"low": {"max_cost": 0, "candidates": "a/one"}}},
+    {"presets": {"low": {"max_cost": 0, "on_no_match": "sometimes"}}},
+])
+def test_presets_reject_invalid_router_definitions(tmp_path, payload):
+    path = _write(tmp_path, {"presets": {"low": {"max_cost": 0}}})
+    with pytest.raises(CatalogAdminError):
+        RouterAdmin(path).update(payload)

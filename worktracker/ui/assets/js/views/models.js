@@ -250,6 +250,32 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value ?? null));
 }
 
+function freeState(item) {
+  const meta = routerMeta(item);
+  const override = item.override || {};
+  const freeOverride = override.cost_override !== undefined
+    && override.cost_override !== null && Number(override.cost_override) === 0;
+  const nativeFree = Number(meta.cost_in ?? 0) <= 0 && Number(meta.cost_out ?? 0) <= 0;
+  return { freeOverride, nativeFree, free: freeOverride || nativeFree };
+}
+
+async function toggleFree(item, ctx) {
+  const overrides = { ...(ctx.routerOverrides || {}) };
+  const output = { ...(item.override || overrides[item.id] || {}) };
+  const makingFree = Number(output.cost_override) !== 0;
+  if (makingFree) output.cost_override = 0;
+  else delete output.cost_override;
+  if (Object.keys(output).length) overrides[item.id] = output;
+  else delete overrides[item.id];
+  try {
+    await api.put("/settings/router/settings", { model_overrides: overrides });
+    toast(makingFree ? "Model marked free for routing" : "Catalog pricing restored", "good");
+    ctx.reload();
+  } catch (error) {
+    toast(error.message, "err");
+  }
+}
+
 function providerLabel(item) {
   const meta = routerMeta(item);
   return meta.provider ? `${meta.provider}${meta.upstream ? ` / ${meta.upstream}` : ""}` : "—";
@@ -357,14 +383,25 @@ async function renderRouterModels(host, ctx) {
     const rows = entries.map(({ item, meta, provider: providerName }) => {
       const blocked = item.blocked;
       const tone = blocked ? "bad" : (meta.available ? "good" : "warn");
-      const actions = meta.kind === "alias"
-        ? `<button class="btn sm" data-edit="${attr(item.id)}" ${writable ? "" : "disabled"}>Edit</button>
-           <button class="btn sm ${blocked ? "" : "danger"}" data-block="${attr(item.id)}" ${writable ? "" : "disabled"}>${blocked ? "Unblock" : "Block"}</button>`
-        : `<span class="muted">${meta.kind === "canonical" ? "group" : "preset"}</span>`;
+      const free = freeState(item);
+      let actions = "";
+      if (meta.kind === "alias") {
+        const freeButton = free.freeOverride
+          ? `<button class="btn sm" data-free="${attr(item.id)}" ${writable ? "" : "disabled"}>Use catalog price</button>`
+          : (free.nativeFree ? "" : `<button class="btn sm" data-free="${attr(item.id)}" ${writable ? "" : "disabled"}>Mark free</button>`);
+        actions = `<button class="btn sm" data-edit="${attr(item.id)}" ${writable ? "" : "disabled"}>Edit</button>
+           ${freeButton}
+           <button class="btn sm ${blocked ? "" : "danger"}" data-block="${attr(item.id)}" ${writable ? "" : "disabled"}>${blocked ? "Unblock" : "Block"}</button>`;
+      } else if (meta.kind === "canonical") {
+        actions = `<button class="btn sm" data-edit-group="${attr(item.id)}" ${writable ? "" : "disabled"}>Models</button>`;
+      } else {
+        actions = `<span class="muted">preset</span>`;
+      }
       return [
         `<span class="mono">${esc(item.id)}</span>
          <div class="row" style="gap:6px;margin-top:4px">
            ${pill(meta.kind || "model", meta.kind === "canonical" ? "good" : "")}
+           ${free.free ? pill("free", "good") : ""}
            <span class="muted">${esc(item.override && Object.keys(item.override).length ? "override" : "")}</span>
          </div>`,
         esc(providerName),
@@ -435,6 +472,18 @@ async function renderRouterModels(host, ctx) {
       }
       return;
     }
+    const free = event.target.closest("[data-free]");
+    if (free) {
+      const item = all.find((row) => row.id === free.dataset.free);
+      if (item) await toggleFree(item, ctx);
+      return;
+    }
+    const group = event.target.closest("[data-edit-group]");
+    if (group) {
+      const item = all.find((row) => row.id === group.dataset.editGroup);
+      if (item) editCanonical(item, all, ctx);
+      return;
+    }
     const edit = event.target.closest("[data-edit]");
     if (!edit) return;
     const item = all.find((row) => row.id === edit.dataset.edit);
@@ -442,6 +491,45 @@ async function renderRouterModels(host, ctx) {
     editOverride(item, ctx);
   });
   draw();
+}
+
+function editCanonical(group, all, ctx) {
+  const members = all.filter((row) => routerMeta(row).kind === "alias"
+    && routerMeta(row).canonical === group.id);
+  const body = el("div");
+  if (!members.length) {
+    body.append(el("p", { class: "muted", text: "No provider aliases belong to this group yet." }));
+  }
+  let dialog = null;
+  for (const member of members) {
+    const free = freeState(member);
+    const row = el("div", {
+      class: "row",
+      style: "gap:8px;padding:8px 0;border-bottom:1px solid var(--line);align-items:center",
+    },
+      el("div", { style: "flex:1;min-width:0" },
+        el("div", { class: "mono", text: member.id }),
+        el("div", { class: "muted", text: providerLabel(member) })),
+      free.free ? el("span", { class: "pill good", text: "free" }) : null,
+      el("button", {
+        class: "btn sm",
+        text: "Edit",
+        onclick: () => { dialog.close(); editOverride(member, ctx); },
+      }),
+      free.nativeFree && !free.freeOverride ? null : el("button", {
+        class: "btn sm",
+        text: free.freeOverride ? "Use catalog price" : "Mark free",
+        onclick: async () => { await toggleFree(member, ctx); dialog.close(); },
+      }),
+    );
+    body.append(row);
+  }
+  dialog = modal({
+    title: group.id,
+    subtitle: "Concrete provider models behind this canonical group",
+    body,
+    actions: [{ label: "Close" }],
+  });
 }
 
 function editOverride(item, ctx) {
@@ -467,12 +555,18 @@ function editOverride(item, ctx) {
         ${field("Cost override $/1M", `<input id="ov-cost" type="number" step="0.001" value="${value("cost_override")}" placeholder="blended">`)}
         ${field("Enabled", `<input id="ov-enabled" type="checkbox" ${override.enabled === false ? "" : "checked"}>`)}
       </div>
+      <div class="field-row">
+        ${field("Tools", `<input id="ov-tools" type="checkbox" ${(override.tools ?? meta.tools) === false ? "" : "checked"}>`)}
+        ${field("Image input", `<input id="ov-image" type="checkbox" ${(override.image ?? meta.image) === false ? "" : "checked"}>`)}
+        ${field("Alias only", `<input id="ov-alias-only" type="checkbox" ${(override.alias_only ?? meta.alias_only ?? false) ? "checked" : ""}>`, "keep this provider alias out of canonical routing")}
+      </div>
       ${kv([
         ["Effective input", `$${Number(meta.cost_in ?? 0).toFixed(4)} / 1M`],
         ["Effective output", `$${Number(meta.cost_out ?? 0).toFixed(4)} / 1M`],
+        ["Routing free", freeState(item).free ? "yes — qualifies for free-only budgets" : "no"],
         ["Source", meta.source || "—"],
       ])}
-      <p class="muted">Overrides are written to <span class="mono">model_overrides</span> in catalog.yaml. They do not change provider or upstream.</p>`,
+      <p class="muted">Overrides are written to <span class="mono">model_overrides</span> in catalog.yaml. They do not change provider or upstream. Set the cost override to 0 to make a paid model free for routing.</p>`,
     actions: `<button class="btn" data-close-inspector>Cancel</button>
       <button class="btn primary" id="save-model-override">Save override</button>`,
     onMount(panel) {
@@ -488,6 +582,9 @@ function editOverride(item, ctx) {
         const canonical = panel.querySelector("#ov-canonical").value.trim();
         if (canonical) output.canonical = canonical; else delete output.canonical;
         output.enabled = panel.querySelector("#ov-enabled").checked;
+        output.tools = panel.querySelector("#ov-tools").checked;
+        output.image = panel.querySelector("#ov-image").checked;
+        output.alias_only = panel.querySelector("#ov-alias-only").checked;
         try {
           const overrides = { ...(ctx.routerOverrides || {}) };
           overrides[item.id] = output;
@@ -750,13 +847,117 @@ async function renderProviders(host, ctx) {
 }
 
 async function renderRouterPresets(host, ctx) {
-  const router = await api.get("/settings/router");
+  const [router, inventory] = await Promise.all([
+    api.get("/settings/router"),
+    api.get("/settings/router/models"),
+  ]);
   const presets = clone(router.presets || {});
   const policy = clone(router.policy || {});
   const writable = Boolean(router.writable);
-  const presetCards = () => Object.entries(presets).map(([name, preset]) => `
-    <div class="card pad" data-preset="${attr(name)}">
+  const choices = (inventory.models || [])
+    .filter((item) => routerMeta(item).kind === "alias")
+    .map((item) => ({ id: item.id, label: providerLabel(item) }))
+    .sort((left, right) => left.id.localeCompare(right.id));
+  const choiceLabel = (id) => {
+    const found = choices.find((item) => item.id === id);
+    return found ? found.label : "not in the current catalog";
+  };
+  const defaultWeights = clone(presets.medium?.weights || presets.high?.weights
+    || presets.coder?.weights
+    || { aa_intelligence: 0.35, aa_coding: 0.35, aa_agentic: 0.15, oc_retention: 0.15 });
+  // Candidate order is UI state until Save; the fields stay in the DOM so typing
+  // is not interrupted by reordering.
+  const candidateState = {};
+  Object.entries(presets).forEach(([name, preset]) => {
+    candidateState[name] = (preset.candidates || []).slice();
+  });
+  let dragState = null;
+
+  const cardNode = (name) => [...host.querySelectorAll("[data-preset]")]
+    .find((node) => node.dataset.preset === name);
+
+  const candidateRows = (name) => {
+    const ids = candidateState[name] || [];
+    if (!ids.length) {
+      return `<p class="muted" style="margin:8px 0">Automatic benchmark order: every eligible model, highest benchmark score first.</p>`;
+    }
+    return ids.map((id, index) => `<div class="row" draggable="true" data-candidate="${attr(id)}"
+        data-index="${index}" style="gap:8px;padding:6px 8px;border:1px solid var(--line);border-radius:8px;margin-bottom:6px;align-items:center;cursor:grab">
+        <span class="pill">${index + 1}</span>
+        <div style="flex:1;min-width:0">
+          <div class="mono truncate">${esc(id)}</div>
+          <div class="muted truncate">${esc(choiceLabel(id))}</div>
+        </div>
+        <button class="btn sm" data-move="-1" data-move-index="${index}" ${index === 0 ? "disabled" : ""} aria-label="Move up">↑</button>
+        <button class="btn sm" data-move="1" data-move-index="${index}" ${index === ids.length - 1 ? "disabled" : ""} aria-label="Move down">↓</button>
+        <button class="btn sm danger" data-remove-candidate="${index}" aria-label="Remove">✕</button>
+      </div>`).join("");
+  };
+
+  const pickerOptions = (name) => {
+    const chosen = new Set(candidateState[name] || []);
+    const available = choices.filter((item) => !chosen.has(item.id));
+    return `<option value="">${available.length ? "Add a model…" : "No more models"}</option>`
+      + available.map((item) => `<option value="${attr(item.id)}">${esc(item.id)} — ${esc(item.label)}</option>`).join("");
+  };
+
+  const drawCandidates = (name) => {
+    const node = cardNode(name);
+    if (!node) return;
+    const list = node.querySelector("[data-candidate-list]");
+    if (list) list.innerHTML = candidateRows(name);
+    const picker = node.querySelector("[data-candidate-picker]");
+    if (picker) picker.innerHTML = pickerOptions(name);
+    const badge = node.querySelector("[data-candidate-badge]");
+    if (badge) {
+      const count = (candidateState[name] || []).length;
+      badge.textContent = count ? `${count} ordered` : "benchmark order";
+      badge.className = `pill ${count ? "warn" : "good"}`;
+    }
+    if (!list) return;
+    list.onclick = (event) => {
+      const row = event.target.closest("[data-candidate]");
+      if (!row) return;
+      const index = Number(row.dataset.index);
+      const remove = event.target.closest("[data-remove-candidate]");
+      if (remove) {
+        candidateState[name].splice(Number(remove.dataset.removeCandidate), 1);
+        drawCandidates(name);
+        return;
+      }
+      const move = event.target.closest("[data-move]");
+      if (!move) return;
+      const target = index + Number(move.dataset.move);
+      const ids = candidateState[name];
+      if (target < 0 || target >= ids.length) return;
+      [ids[index], ids[target]] = [ids[target], ids[index]];
+      drawCandidates(name);
+    };
+    list.ondragstart = (event) => {
+      const row = event.target.closest("[data-candidate]");
+      if (!row) return;
+      dragState = { name, index: Number(row.dataset.index) };
+      event.dataTransfer.effectAllowed = "move";
+    };
+    list.ondragover = (event) => {
+      if (dragState && dragState.name === name) event.preventDefault();
+    };
+    list.ondrop = (event) => {
+      const row = event.target.closest("[data-candidate]");
+      if (!row || !dragState || dragState.name !== name) return;
+      event.preventDefault();
+      const target = Number(row.dataset.index);
+      const ids = candidateState[name];
+      const [moved] = ids.splice(dragState.index, 1);
+      ids.splice(target, 0, moved);
+      dragState = null;
+      drawCandidates(name);
+    };
+  };
+
+  const presetCard = (name, preset) => `<div class="card pad" data-preset="${attr(name)}">
       <div class="row" style="margin-bottom:10px"><h2 class="mono">${esc(name)}</h2>
+        <span class="pill" data-candidate-badge>${(candidateState[name] || []).length ? `${candidateState[name].length} ordered` : "benchmark order"}</span>
         <button class="btn sm danger" data-remove-preset="${attr(name)}" ${writable ? "" : "disabled"}>Remove</button></div>
       <div class="field-row">
         ${field("Max blended $/1M", `<input data-preset-field="max_cost" type="number" step="0.01" value="${attr(preset.max_cost ?? "")}">`)}
@@ -764,15 +965,89 @@ async function renderRouterPresets(host, ctx) {
         ${field("Require tools", `<input data-preset-field="require_tools" type="checkbox" ${preset.require_tools ? "checked" : ""}>`)}
       </div>
       ${field("Weights (JSON)", `<textarea data-preset-field="weights" style="min-height:70px">${esc(JSON.stringify(preset.weights || {}, null, 0))}</textarea>`)}
-    </div>`).join("");
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin:12px 0 8px">
+        <strong>Ordered candidates</strong>
+        <span class="muted">first available wins</span>
+        <div class="row" style="gap:6px;margin-left:auto;flex-wrap:wrap">
+          <select data-candidate-picker style="min-width:220px">${pickerOptions(name)}</select>
+          <button class="btn sm" data-add-candidate ${writable ? "" : "disabled"}>Add</button>
+          <button class="btn sm" data-benchmark-order ${writable ? "" : "disabled"}>Load benchmark order</button>
+          <button class="btn sm" data-auto-order ${writable ? "" : "disabled"}>Automatic</button>
+        </div>
+      </div>
+      <div data-candidate-list>${candidateRows(name)}</div>
+      <p class="muted" style="margin:8px 0">Drag rows or use ↑/↓ to reorder. With no candidates the router
+        ranks all eligible models by the benchmark weights above. With candidates it tries only those models,
+        in this order.</p>
+      <label class="row" style="gap:8px">
+        <input data-on-no-match type="checkbox" ${preset.on_no_match === "error" ? "checked" : ""}>
+        <span>Fail when none of the listed candidates is available (instead of using benchmark order)</span>
+      </label>
+    </div>`;
+
+  const cards = () => Object.entries(presets).map(([name, preset]) => presetCard(name, preset)).join("");
+
+  const captureFields = () => {
+    host.querySelectorAll("[data-preset]").forEach((node) => {
+      const preset = { ...(presets[node.dataset.preset] || {}) };
+      node.querySelectorAll("[data-preset-field]").forEach((input) => {
+        if (input.dataset.presetField === "require_tools") preset.require_tools = input.checked;
+        else if (input.dataset.presetField === "weights") {
+          preset.weights = JSON.parse(input.value || "{}");
+        } else if (input.value !== "") preset[input.dataset.presetField] = Number(input.value);
+      });
+      presets[node.dataset.preset] = preset;
+    });
+  };
+
+  const bindCard = (node) => {
+    const name = node.dataset.preset;
+    node.querySelector("[data-add-candidate]")?.addEventListener("click", () => {
+      const picker = node.querySelector("[data-candidate-picker]");
+      const id = picker.value;
+      if (!id) return;
+      candidateState[name] = [...(candidateState[name] || []), id];
+      drawCandidates(name);
+    });
+    node.querySelector("[data-auto-order]")?.addEventListener("click", () => {
+      candidateState[name] = [];
+      drawCandidates(name);
+    });
+    node.querySelector("[data-benchmark-order]")?.addEventListener("click", async () => {
+      try {
+        const result = await api.get(`/settings/router/presets/${encodeURIComponent(name)}/candidates`);
+        candidateState[name] = (result.candidates || []).map((item) => item.id);
+        drawCandidates(name);
+        toast(`Loaded ${candidateState[name].length} models in benchmark order`, "good");
+      } catch (error) {
+        toast(error.message, "err");
+      }
+    });
+    drawCandidates(name);
+  };
+
+  const bindCards = () => {
+    host.querySelectorAll("[data-preset]").forEach(bindCard);
+    host.querySelectorAll("[data-remove-preset]").forEach((button) => {
+      button.addEventListener("click", () => {
+        try { captureFields(); } catch { toast("Preset weights must be valid JSON", "err"); return; }
+        const name = button.dataset.removePreset;
+        delete presets[name];
+        delete candidateState[name];
+        host.querySelector("[data-preset-cards]").innerHTML = cards();
+        bindCards();
+      });
+    });
+  };
+
   host.innerHTML = `
     ${card({
-      title: "Presets",
+      title: "Routers & presets",
       meta: `${Object.keys(presets).length} routing profiles`,
-      actions: `<button class="btn sm" id="add-preset" ${writable ? "" : "disabled"}>Add preset</button>
+      actions: `<button class="btn sm" id="add-preset" ${writable ? "" : "disabled"}>Add router</button>
         <button class="btn sm primary" id="save-router-settings" ${writable ? "" : "disabled"}>Save &amp; reload</button>`,
-      body: `<div class="grid" style="gap:12px" id="preset-cards">${presetCards()}</div>`,
-      note: "Presets keep working by name. Canonical model IDs route across providers; presets remain the safe fallback.",
+      body: `<div class="grid" style="gap:12px" data-preset-cards>${cards()}</div>`,
+      note: "A router is a preset with an optional ordered candidate list. Empty lists use the benchmark ranking; listed models are tried first available in order.",
     })}
     <div class="grid g2" style="margin-top:16px">
       ${card({
@@ -800,28 +1075,27 @@ async function renderRouterPresets(host, ctx) {
       })}
     </div>`;
 
-  const installPresetRemoval = () => host.querySelectorAll("[data-remove-preset]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const name = button.dataset.removePreset;
-      delete presets[name];
-      host.querySelectorAll("[data-preset]").forEach((node) => {
-        if (node.dataset.preset === name) node.remove();
-      });
-    });
-  });
-  installPresetRemoval();
+  bindCards();
   host.querySelector("#add-preset")?.addEventListener("click", () => {
     modal({
-      title: "Add preset",
+      title: "Add router",
+      subtitle: "Give it a name now; choose ordered models or leave the benchmark order.",
       body: fieldNode("Name", el("input", { id: "new-preset-name", placeholder: "fast" })),
       actions: [{ label: "Cancel" }, {
         label: "Add", class: "primary", onClick: (dialog) => {
+          try { captureFields(); } catch { toast("Preset weights must be valid JSON", "err"); return false; }
           const name = dialog.querySelector("#new-preset-name").value.trim();
-          if (!/^[a-z0-9_-]+$/.test(name)) { toast("Use lowercase letters, digits, _ or -", "err"); return false; }
+          if (!/^[a-z0-9][a-z0-9_-]*$/.test(name)) {
+            toast("Use lowercase letters, digits, _ or -", "err");
+            return false;
+          }
           if (presets[name]) { toast("Preset already exists", "err"); return false; }
-          presets[name] = { max_cost: 1, min_context: 0, require_tools: false, weights: { aa_intelligence: 1 } };
-          host.querySelector("#preset-cards").innerHTML = presetCards();
-          installPresetRemoval();
+          presets[name] = {
+            max_cost: 1, min_context: 0, require_tools: false, weights: clone(defaultWeights),
+          };
+          candidateState[name] = [];
+          host.querySelector("[data-preset-cards]").innerHTML = cards();
+          bindCards();
         },
       }],
     });
@@ -829,14 +1103,21 @@ async function renderRouterPresets(host, ctx) {
   host.querySelector("#save-router-settings")?.addEventListener("click", async () => {
     const output = {};
     try {
+      captureFields();
+    } catch {
+      toast("Preset weights must be valid JSON", "err");
+      return;
+    }
+    try {
       host.querySelectorAll("[data-preset]").forEach((node) => {
-        const preset = { ...(presets[node.dataset.preset] || {}) };
-        node.querySelectorAll("[data-preset-field]").forEach((input) => {
-          if (input.dataset.presetField === "require_tools") preset.require_tools = input.checked;
-          else if (input.dataset.presetField === "weights") preset.weights = JSON.parse(input.value || "{}");
-          else if (input.value !== "") preset[input.dataset.presetField] = Number(input.value);
-        });
-        output[node.dataset.preset] = preset;
+        const name = node.dataset.preset;
+        const preset = { ...(presets[name] || {}) };
+        const candidates = candidateState[name] || [];
+        if (candidates.length) preset.candidates = candidates.slice();
+        else delete preset.candidates;
+        if (node.querySelector("[data-on-no-match]").checked) preset.on_no_match = "error";
+        else delete preset.on_no_match;
+        output[name] = preset;
       });
     } catch {
       toast("Preset weights must be valid JSON", "err");
@@ -859,7 +1140,6 @@ async function renderRouterPresets(host, ctx) {
     }
   });
 }
-
 
 async function renderBenchmarks(host) {
   const [bench, refresh] = await Promise.all([

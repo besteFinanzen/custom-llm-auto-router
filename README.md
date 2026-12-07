@@ -119,6 +119,24 @@ minimum (and escalate to a bigger preset when nothing fits). Set `context_tiers:
 to make every preset enforce its static `min_context`. Every preset uses the same
 tier table; only the fallback `min_context` differs.
 
+### Custom routers and model overrides
+
+In **Models → Presets & policy**, **Add router** creates a named preset. Each
+router can keep the live benchmark order, or build an ordered model list with an
+add-model picker, drag-and-drop and up/down controls. **Load benchmark order**
+snapshots the currently eligible models in score order; **Automatic** removes
+the list and resumes live scoring. Routing still applies the preset's context,
+cost, tool, provider-balance and health gates, then tries the first available
+candidate. The optional fail-closed checkbox sets `on_no_match: error` instead
+of falling back to benchmark order.
+
+**Models → Models** exposes per-alias overrides for input/output cost, context,
+output tokens, canonical group, benchmark rank, capabilities and enabled state.
+Canonical groups have a **Models** action for editing their concrete provider
+aliases. **Mark free** sets `cost_override: 0`, making the model eligible for
+free-only routing and `$0` budgets; **Use catalog price** removes that override.
+This changes routing and local cost accounting, not what a paid upstream bills.
+
 ### Data policy
 
 Each provider declares `trains_on_data: no | yes | unknown` (default `unknown`).
@@ -142,6 +160,11 @@ picker from it (see `integrations/opencode/README.md`).
    provider, then the next provider for the *same model*; after the group is
    exhausted, fall back to `policy.canonical_fallback_preset` (default `medium`).
    Aliases pin one provider and never cross-provider fall back.
+   A preset may instead declare `candidates: [provider/upstream, …]`. Those
+   aliases form an ordered allow-list: routing tries the first available entry,
+   then the next. If none is available, the default `on_no_match: fallback` uses
+   normal benchmark scoring; `on_no_match: error` returns no candidates and does
+   not escalate to another preset.
 3. `x-oc-kind` ∈ `{title, compaction, generate}` → forced to
    `policy.aux_preset` (`low`) for preset-routed requests.
 4. Candidates = models with `enabled`, provider key present, blended cost ≤ ceiling
@@ -150,7 +173,8 @@ picker from it (see `integrations/opencode/README.md`).
    consecutive-failure thresholds.
 5. Preset candidates sort by score (weighted blend of AA
    intelligence/coding/agentic indices, opencode.ai retention + popularity share,
-   or `seed_rank` prior) desc, cost asc. Canonical candidates sort by cost.
+   or `seed_rank` prior) desc, cost asc. An ordered preset instead preserves its
+   explicit `candidates` order. Canonical candidates sort by cost.
 6. Try in order; on 429/5xx/timeout → cooldown (honors `Retry-After`) → next model.
    Models/providers already excluded by failure tracking are skipped without
    consuming a failover attempt.
@@ -238,12 +262,19 @@ number drills down:
 | Page | What it answers |
 | --- | --- |
 | `/` | Am I spending too much right now? Today vs daily budget, month-to-date vs target, projection, top spenders, attention list, live strip, heatmap and year calendar. |
-| `/live` | What is happening this minute? Request feed, active sessions, last-hour chart, per-session inspector. |
+| `/live` | What is happening this minute? Request feed, active sessions, last-hour chart, per-session inspector and missing-project assignment. |
 | `/spend` | Where did the money go? Range and group-by controls (project, model, provider, kind, device, tool, branch, job, day), cumulative chart, project × model matrix, time split. |
-| `/projects`, `/p?key=…` | Per-project overview, commits, features and budgets, with daily/weekly/monthly chart buckets; read-only share links. |
-| `/models` | Usage, router model inventory, provider onboarding, presets/policy/blocklist, catalog editing and benchmarks. |
-| `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup and runtime/refresh. |
+| `/projects`, `/p?key=…` | Per-project overview, individual Requests tab, commits, features and budgets, with daily/weekly/monthly chart buckets; read-only share links. |
+| `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding, custom ordered routers, presets/policy/blocklist, catalog editing and benchmarks. |
+| `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup/unassigned-request correction and runtime/refresh. |
 | `/share/<token>` | Public, read-only project summary with weekly and monthly intervals plus spend by feature. |
+
+Accepted requests stored without a project can be corrected from **Settings →
+Attribution → Unassigned requests** or the Live request inspector. This updates
+only `usage_events.project_id` and refreshes budget caches; measured usage is
+unchanged. Requests rejected before upstream execution have no usage row and
+therefore cannot be assigned retroactively. A project's **Requests** tab lists
+its individual usage rows and opens token/latency/session details.
 
 The time range is a control, not a page (`?range=live|today|7d|30d|90d|all`), so
 links keep their context. The first visit asks you to create the single owner

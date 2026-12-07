@@ -1,7 +1,7 @@
 import { api, apiPath } from "../api.js";
 import {
   card, pageHead, stat, dot, table, bindTable, empty, errorBox, sparkline, lineChart,
-  bindChart, openInspector, kv, pill,
+  bindChart, openInspector, closeInspector, kv, pill, field, toast,
 } from "../ui.js";
 import { usd, compact, dur, ago, dateTime, pct, integer, esc, attr } from "../lib.js";
 
@@ -29,7 +29,7 @@ function eventRow(event) {
   ];
 }
 
-function requestInspector(event) {
+function requestInspector(event, { onAssigned } = {}) {
   openInspector({
     title: event.model || "Request",
     subtitle: `${esc(event.project_id || "unassigned")} · ${esc(dateTime(event.ts))}`,
@@ -49,11 +49,70 @@ function requestInspector(event) {
       ["Tool", event.tool || "—"],
       ["Outcome", event.outcome || "success"],
     ]),
+    onMount: (panel) => {
+      if (!event.id || event.project_id) return;
+      const controls = document.createElement("div");
+      controls.className = "stack";
+      controls.style.gap = "10px";
+      controls.innerHTML = field("Assign project", `<select id="assign-project" disabled>
+        <option value="">Loading projects…</option></select>`,
+      "This request was stored without a project. Pick one to correct its attribution.");
+      const body = panel.querySelector(".inspector-body");
+      body.append(controls);
+      mountAssign(controls, event.id, () => {
+        closeInspector();
+        if (onAssigned) onAssigned();
+      });
+    },
+  });
+}
+
+// Shared by the live inspector and Settings → Attribution. Fills `host` with a
+// project picker plus an Assign button, then PATCHes the stored usage row.
+export async function mountAssign(host, eventId, onAssigned) {
+  const picker = host.querySelector("select");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "btn primary";
+  button.textContent = "Assign";
+  button.disabled = true;
+  host.append(button);
+  let projects = [];
+  try {
+    const data = await api.get("/projects?days=0");
+    projects = (data.projects || []).filter((project) => !project.archived);
+    picker.innerHTML = `<option value="">Choose a project…</option>${projects.map((project) =>
+      `<option value="${attr(project.key)}">${esc(project.display_name || project.key)}</option>`)
+      .join("")}`;
+    picker.disabled = false;
+  } catch (error) {
+    picker.innerHTML = `<option value="">Could not load projects</option>`;
+    toast(error.message, "err");
+    return;
+  }
+  picker.addEventListener("change", () => { button.disabled = !picker.value; });
+  button.addEventListener("click", async () => {
+    const key = picker.value;
+    if (!key) return;
+    picker.disabled = true;
+    button.disabled = true;
+    try {
+      const result = await api.patch(`/usage/${encodeURIComponent(eventId)}`, { project_key: key });
+      const name = (result.project || {}).display_name || key;
+      toast(`Request assigned to ${name}`, "good");
+      if (onAssigned) onAssigned(result);
+    } catch (error) {
+      toast(error.message, "err");
+      picker.disabled = false;
+      button.disabled = false;
+    }
   });
 }
 
 export async function render(host) {
   destroy();
+  // Re-render the live view (and sidebar totals) after a request is assigned.
+  const onAssigned = () => window.dispatchEvent(new CustomEvent("niktrack:reload"));
   const [windowData, presence, sessionsData] = await Promise.all([
     api.get("/window?minutes=60&bucket_minutes=1"),
     api.get("/presence"),
@@ -148,7 +207,7 @@ export async function render(host) {
   host.querySelectorAll("#event-feed .feed-row[data-id]").forEach((row) => {
     row.addEventListener("click", () => {
       const event = events.find((item) => item.id === row.dataset.id);
-      if (event) requestInspector(event);
+      if (event) requestInspector(event, { onAssigned });
     });
   });
   bindChart(host);
@@ -177,7 +236,7 @@ export async function render(host) {
       feed.querySelectorAll(".feed-row[data-id]").forEach((row) => {
         row.addEventListener("click", () => {
           const event = (next.recent || []).find((item) => item.id === row.dataset.id);
-          if (event) requestInspector(event);
+          if (event) requestInspector(event, { onAssigned });
         });
       });
     } catch { /* transient */ }

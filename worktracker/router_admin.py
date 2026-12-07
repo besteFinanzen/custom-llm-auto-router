@@ -8,6 +8,7 @@ blocklist and per-model overrides) plus the inventory shape the UI renders.
 from __future__ import annotations
 
 import pathlib
+import re
 from typing import Any
 
 from worktracker.catalog_admin import CatalogAdminError, load_yaml, save_yaml
@@ -23,6 +24,12 @@ __all__ = [
 _OVERRIDE_NUMERIC = {"cost_in", "cost_out", "context", "output", "seed_rank"}
 _OVERRIDE_BOOL = {"enabled", "tools", "image", "alias_only", "blocked"}
 _OVERRIDE_OPTIONAL = {"canonical", "rank_override", "cost_override"}
+
+# Preset names double as virtual model ids, so they must not collide with the
+# encoded spellings used for provider aliases. Keep them to the same charset the
+# dashboard already restricts new routers to.
+_PRESET_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_ON_NO_MATCH = ("fallback", "error")
 
 
 def _number(value: Any, field: str, *, minimum: float | None = None) -> float:
@@ -41,8 +48,9 @@ def validate_presets(value: Any) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for name, preset in value.items():
         name = str(name).strip()
-        if not name:
-            raise CatalogAdminError("preset name must not be empty")
+        if not _PRESET_NAME.match(name):
+            raise CatalogAdminError(
+                "preset names must be lowercase letters, digits, '-' or '_'")
         if not isinstance(preset, dict):
             raise CatalogAdminError(f"preset {name} must be an object")
         record = dict(preset)
@@ -54,6 +62,27 @@ def validate_presets(value: Any) -> dict[str, dict[str, Any]]:
         weights = record.get("weights")
         if weights is not None and not isinstance(weights, dict):
             raise CatalogAdminError(f"{name}.weights must be an object")
+        # An explicit ordered allow-list turns the preset into a user-defined
+        # router: models are tried in exactly this order, first available wins.
+        # Empty/absent keeps the benchmark-scored order computed at request time.
+        candidates = record.get("candidates")
+        if candidates is not None:
+            if not isinstance(candidates, list):
+                raise CatalogAdminError(
+                    f"{name}.candidates must be a list of model ids")
+            ordered: list[str] = []
+            for item in candidates:
+                model_id = str(item or "").strip()
+                if model_id and model_id not in ordered:
+                    ordered.append(model_id)
+            record["candidates"] = ordered
+        on_no_match = record.get("on_no_match")
+        if on_no_match is not None:
+            mode = str(on_no_match).strip().lower()
+            if mode not in _ON_NO_MATCH:
+                raise CatalogAdminError(
+                    f"{name}.on_no_match must be one of {'/'.join(_ON_NO_MATCH)}")
+            record["on_no_match"] = mode
         out[name] = record
     return out
 

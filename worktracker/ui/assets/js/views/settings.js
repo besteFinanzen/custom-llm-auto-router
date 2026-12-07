@@ -652,10 +652,15 @@ async function renderJobs(host) {
 }
 
 async function renderAttribution(host, ctx) {
-  const [config, rejected] = await Promise.all([
+  const [config, rejected, unassigned, projects] = await Promise.all([
     api.get("/config"),
     api.get("/rejected?limit=50").catch(() => ({ rejected: [] })),
+    api.get("/usage/unassigned?days=30&limit=50").catch(() => ({ usage: [] })),
+    api.get("/projects?days=0").catch(() => ({ projects: [] })),
   ]);
+  const assignableProjects = (projects.projects || []).filter((project) => !project.archived);
+  const projectOptions = `<option value="">Choose a project…</option>${assignableProjects.map((project) =>
+    `<option value="${attr(project.key)}">${esc(project.display_name || project.key)}</option>`).join("")}`;
   const headers = [
     ["x-oc-kind", "primary, compaction, title, generate"], ["x-oc-session", "OpenCode session id"],
     ["x-oc-project", "stable project id"], ["x-oc-project-root", "canonical project directory"],
@@ -672,10 +677,27 @@ async function renderAttribution(host, ctx) {
       `<span class="mono">${esc((row.missing || []).join(", "))}</span>`]),
     compact: true, empty: empty({ title: "No rejected requests", sub: "Attribution is complete." }),
   });
+  const unassignedRows = unassigned.usage || [];
+  const unassignedTable = table({
+    columns: [{ label: "When" }, { label: "Model" }, { label: "Tokens", num: true },
+      { label: "Cost", num: true }, { label: "Correct project" }, { label: "" }],
+    rows: unassignedRows.map((row) => [
+      `<span class="muted">${dateTime(row.ts)}</span>`,
+      `<div class="stack" style="gap:1px"><span class="mono">${esc(row.model || "—")}</span>
+        <span class="sub">${esc(row.provider || "—")}</span></div>`,
+      `<span class="num">${compact(row.tokens ?? ((row.tokens_in || 0) + (row.tokens_out || 0)))}</span>`,
+      `<span class="num">${usd(row.cost_usd)}</span>`,
+      `<select data-project-for="${attr(row.id)}" ${assignableProjects.length ? "" : "disabled"}>${projectOptions}</select>`,
+      `<button class="btn sm primary" data-assign-id="${attr(row.id)}" ${assignableProjects.length ? "" : "disabled"}>Assign</button>`,
+    ]),
+    compact: true,
+    empty: empty({ title: "Every request has a project", sub: "Stored usage from the last 30 days is fully attributed." }),
+  });
   host.innerHTML = `
   <div class="stat-grid">
     ${stat({ label: "Mode", value: esc(config.attribution_mode), sub: config.attribution_mode === "enforce" ? "missing headers are rejected" : "missing headers are recorded" })}
     ${stat({ label: "Rejected", value: integer((rejected.rejected || []).length), sub: "most recent 50" })}
+    ${stat({ label: "Unassigned", value: integer(unassignedRows.length), sub: "stored requests in the last 30 days" })}
     ${stat({ label: "Timezone", value: esc(config.timezone), sub: "day boundaries" })}
   </div>
   <div class="grid g2" style="margin-top:16px">
@@ -690,10 +712,34 @@ async function renderAttribution(host, ctx) {
       ${installStep("VS Code", `Install the official WakaTime extension, point its API URL at <span class="mono">${esc(config.public_url || location.origin)}</span>, and use an editor key.`)}
     </div>` })}
   </div>
+  <div style="margin-top:16px">${card({ title: "Unassigned requests",
+    meta: `${unassignedRows.length} awaiting correction`,
+    body: unassignedTable.html, flush: true,
+    note: assignableProjects.length
+      ? "Assigning a request changes only its project attribution; tokens, cost, latency and the original event remain unchanged. A link to Live’s request inspector offers the same control."
+      : "Create a project first, then return here to assign its missing requests." })}</div>
   <div style="margin-top:16px">${card({ title: "Missing attribution",
     actions: (rejected.rejected || []).length
       ? `<button class="btn sm danger" id="clear-rejected">Clear list</button>` : "",
     body: rejectedTable.html, flush: true })}</div>`;
+  host.querySelectorAll("[data-assign-id]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const eventId = button.dataset.assignId;
+      const picker = host.querySelector(`[data-project-for="${CSS.escape(eventId)}"]`);
+      if (!picker || !picker.value) { toast("Choose a project first", "err"); return; }
+      button.disabled = true;
+      picker.disabled = true;
+      try {
+        await api.patch(`/usage/${encodeURIComponent(eventId)}`, { project_key: picker.value });
+        toast("Request project corrected", "good");
+        if (ctx?.reload) ctx.reload(); else await renderAttribution(host, ctx);
+      } catch (error) {
+        toast(error.message, "err");
+        button.disabled = false;
+        picker.disabled = false;
+      }
+    });
+  });
   host.querySelector("#clear-rejected")?.addEventListener("click", async () => {
     const confirmed = await confirmDialog({
       title: "Clear missing-attribution records?",

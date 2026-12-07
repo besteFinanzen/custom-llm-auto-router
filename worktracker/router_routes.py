@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from selector import effective, rank_candidates, score
 from worktracker import modelsdev
 from worktracker.catalog_admin import CatalogAdmin, CatalogAdminError
 from worktracker.netguard import OutboundURLError
@@ -207,6 +208,37 @@ async def router_models(request: Request, q: str = "", provider: str | None = No
         enriched["blocked"] = model_id in blocked
         out.append(enriched)
     return {"models": out, "count": len(out)}
+
+
+@router.get("/settings/router/presets/{name}/candidates",
+            dependencies=[Depends(_auth("read"))])
+async def preset_candidates(name: str, request: Request):
+    """Benchmark-ranked eligible models for a preset, ignoring any pinned order.
+
+    The dashboard uses this to seed/snapshot a user-defined router in the default
+    benchmark order before the operator reorders it.
+    """
+    runtime = _runtime(request)
+    preset = runtime.catalog.presets.get(name)
+    if preset is None:
+        raise HTTPException(404, f"unknown preset {name}")
+    candidates, _ = rank_candidates(
+        runtime.catalog, name, runtime.ranks, runtime.state, runtime.models,
+        required_context=0, ignore_order=True)
+    out = []
+    for model in candidates:
+        cost_in, cost_out, context, _ = effective(model, runtime.ranks)
+        out.append({
+            "id": model.id,
+            "provider": model.provider,
+            "upstream": model.upstream,
+            "canonical": getattr(model, "canonical", None),
+            "score": round(score(model, preset, runtime.ranks, None), 4),
+            "cost_in": cost_in,
+            "cost_out": cost_out,
+            "context": context,
+        })
+    return {"preset": name, "candidates": out, "count": len(out)}
 
 
 @router.put("/settings/router/settings",

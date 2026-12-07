@@ -35,8 +35,8 @@ number drills into a row, page or right-side inspector.
 | `/live` | Minute buckets, request feed, active sessions/presence, per-request inspector. |
 | `/spend` | Range/group-by/cumulative controls, breakdown table, project × model matrix, human/AI/mixed time, outlier view (`?sort=cost`), single-day view (`?day=YYYY-MM-DD`). |
 | `/projects` | Project table with budget health, local filter (`?q=`), create dialog. |
-| `/p?key=…` | Project tabs: Overview, Commits, Features, Sessions, Budgets; daily/weekly/monthly chart and feature buckets (`?bucket=`); share dialog. |
-| `/models` | Usage, router model inventory, provider onboarding (models.dev), presets/policy/blocklist, catalog editor and benchmarks. Model detail: `?model=…`; tabs: `?tab=usage|models|providers|presets|catalog|benchmarks`. |
+| `/p?key=…` | Project tabs: Overview, Requests (individual usage rows), Commits, Features, Sessions, Budgets; daily/weekly/monthly chart and feature buckets (`?bucket=`); share dialog. |
+| `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding (models.dev), custom ordered routers, presets/policy/blocklist, catalog editor and benchmarks. Model detail: `?model=…`; tabs: `?tab=usage|models|providers|presets|catalog|benchmarks`. |
 | `/settings` | General, Security, Alerts, Sharing, Backup, API keys, Jobs, Attribution, Runtime. |
 | `/share/<token>` | Standalone read-only project summary: daily/weekly/monthly spend and feature breakdowns. |
 
@@ -101,9 +101,21 @@ Attribution mode is set with `TRACKER_ATTRIBUTION_MODE`:
   lists each missing header and its fix; the request never reaches upstream.
 - `off`: store usage without commit attribution.
 
+Accepted requests whose stored `project_id` is empty appear under **Settings →
+Attribution → Unassigned requests** (last 30 days). Select a project there, or
+open an unassigned row in the Live request inspector and use **Assign project**.
+The correction updates only `usage_events.project_id`; token counts, cost,
+latency and all other usage fields remain unchanged. It also invalidates the
+router's budget-check cache. Requests rejected in `enforce` mode never reach the
+gateway and have no usage row, so they appear only in the rejected list and
+cannot be assigned. A project's **Requests** tab lists its individual requests,
+newest first, with model, branch, tokens, cost, latency and outcome; selecting a
+row opens session, job, device and timing details.
+
 ## Data model
 
-`usage_events` is immutable: stored tokens, cost and latency are never rewritten.
+`usage_events` is immutable except for project-attribution corrections: stored
+tokens, cost and latency are never rewritten.
 Token counts come from the upstream when reported. Streaming calls request
 `stream_options.include_usage`, retry once without it if the provider rejects
 the field, and fall back to assistant content/tool-argument character estimates
@@ -303,6 +315,34 @@ that model, cheapest blended cost first (`0.75 × input + 0.25 × output`), with
 same-model failover before falling back to `policy.canonical_fallback_preset`.
 Aliases pin one provider and never fall back to another provider.
 
+**Models → Presets & policy** can create custom named routers. With no ordered
+list, a router uses live benchmark scoring. Adding `candidates` pins an ordered
+allow-list of concrete `provider/upstream` aliases; availability gates still
+apply, then routing walks the list in order. The editor supports an add-model
+picker, drag-and-drop, up/down buttons and removal. **Load benchmark order**
+snapshots the current eligible benchmark ranking into the list; **Automatic**
+clears it. By default an entirely unavailable list falls back to scored routing;
+`on_no_match: error` fails closed and suppresses preset escalation. `/v1/models`
+exposes this as `router.candidate_ids`, `router.ordered` and
+`router.on_no_match`. In YAML:
+
+```yaml
+presets:
+  coding-team:
+    max_cost: 2.0
+    min_context: 131072
+    require_tools: true
+    weights: {aa_coding: 0.60, aa_agentic: 0.20, aa_intelligence: 0.20}
+    candidates: [provider-a/model-one, provider-b/model-two]
+    on_no_match: fallback  # or error
+```
+
+**Models → Models** edits concrete aliases (costs, context/output limits,
+canonical group, rank, tools/image/alias-only and enabled state); canonical rows
+open their provider aliases. **Mark free** writes `cost_override: 0`, so the
+model qualifies for free-only routing and `$0` budgets; **Use catalog price**
+removes it. This does not alter provider-side billing.
+
 The tracker's **Models → Providers** tab uses the models.dev snapshot to add
 OpenAI-compatible providers, test `/models`, run discovery, and set a key.
 Provider keys are write-only: they are encrypted with AES-256-GCM using a master
@@ -343,7 +383,9 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `POST /settings/alerts/send`, `GET /benchmarks`
 - Router control plane (`APP_MODE=all`): `GET /settings/router` (overview),
   `GET /settings/router/models`, `PUT /settings/router/settings` (presets,
-  policy, blocklist, model overrides), `GET /settings/router/catalog[/{id}]`
+  policy, blocklist, model overrides),
+  `GET /settings/router/presets/{name}/candidates` (current benchmark order),
+  `GET /settings/router/catalog[/{id}]`
   (models.dev picker/prefill), provider `POST/PUT/DELETE
   /settings/router/providers`, write-only `PUT/DELETE .../{id}/key`, legacy
   `POST .../{id}/migrate-key`, `POST .../{id}/test`, and
@@ -354,6 +396,10 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `POST /settings/backups/wakatime/recompute` to derive active time from gaps
 - Projects: create, merge, list (`include_archived`), archive, restore, aliases,
   rename, commits, commit detail, recompute
+- Usage history: `GET /usage?project_key=&days=&limit=&offset=` (one project's
+  requests), `GET /usage/unassigned?days=&limit=`, and editor-scoped
+  `PATCH /usage/{event_id}` with `{project_key}` to correct attribution. Invalid
+  or unknown event ids return 400/404; assignment never rewrites usage metrics.
 - Ingestion: `heartbeats`, `snapshots`, `tool-events`, `commits`, `presence`,
   `usage` (batch; rejects invalid rows individually)
 - Budgets: list, create, delete, `budget/check` (add `include_branches=true`

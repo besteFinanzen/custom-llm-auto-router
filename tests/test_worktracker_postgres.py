@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import uuid
 
 import httpx
 import pytest
@@ -540,3 +541,70 @@ def test_usage_events_normalise_remotes_before_storage(postgres_url):
     finally:
         db.clear()
         db.close()
+
+
+def test_usage_rows_listing_assignment_and_pagination(store):
+    now = dt.datetime.now(dt.timezone.utc)
+    project = store.resolve_project(PROJECT)
+    store.record_usage_event(_usage(
+        "a0000000-0000-0000-0000-000000000001",
+        ts=(now - dt.timedelta(minutes=5)).isoformat(), cost=1.5))
+    store.record_usage_event(_usage(
+        "a0000000-0000-0000-0000-000000000002",
+        ts=(now - dt.timedelta(minutes=1)).isoformat(), cost=2.5,
+        tokens_in=7, tokens_out=3, latency_ms=42, ttft_ms=11, outcome="failure"))
+    store.record_usage_event(_usage(
+        "a0000000-0000-0000-0000-000000000003", project_id=None,
+        ts=now.isoformat(), cost=0.25))
+
+    rows = store.usage_events(PROJECT, days=30)
+    assert [row["id"] for row in rows] == [
+        "a0000000-0000-0000-0000-000000000002",
+        "a0000000-0000-0000-0000-000000000001"]
+    newest = rows[0]
+    assert isinstance(newest["ts"], str)
+    assert newest["tokens"] == 10 and newest["cost"] == pytest.approx(2.5)
+    assert newest["cost_usd"] == pytest.approx(2.5)
+    assert newest["latency_ms"] == 42 and newest["ttft_ms"] == 11
+    assert newest["outcome"] == "failure"
+    for field in ("session_id", "project_id", "branch", "provider", "model", "kind",
+                  "tokens_in", "tokens_out", "device", "tool", "job"):
+        assert field in newest
+
+    page = store.usage_events(PROJECT, days=30, limit=1, offset=1)
+    assert [row["id"] for row in page] == ["a0000000-0000-0000-0000-000000000001"]
+
+    store.add_alias(project["key"], "key", "legacy-usage")
+    assert len(store.usage_events("legacy-usage", days=30)) == 2
+    with pytest.raises(ValueError, match="project_key"):
+        store.usage_events("", days=30)
+
+    unassigned = store.unassigned_usage(days=30)
+    assert [row["id"] for row in unassigned] == [
+        "a0000000-0000-0000-0000-000000000003"]
+    assert unassigned[0]["project_id"] is None
+
+    event_id = unassigned[0]["id"]
+    before = store._fetchone(
+        "SELECT tokens_in, tokens_out, cost_usd, latency_ms FROM usage_events "
+        "WHERE id = %s", (uuid.UUID(event_id),))
+    assigned = store.assign_usage_project(event_id, "path:/repo/new")
+    assert assigned["ok"] is True
+    assert assigned["event"] == {"id": event_id, "project_id": "path:/repo/new"}
+    assert assigned["project"]["key"] == "path:/repo/new"
+    after = store._fetchone(
+        "SELECT tokens_in, tokens_out, cost_usd, latency_ms FROM usage_events "
+        "WHERE id = %s", (uuid.UUID(event_id),))
+    assert after == before  # only project_id changed
+
+    assert store.unassigned_usage(days=30) == []
+    reindexed = store.usage_events("path:/repo/new", days=30)
+    assert [row["id"] for row in reindexed] == [event_id]
+    assert reindexed[0]["project_id"] == "path:/repo/new"
+
+    with pytest.raises(ValueError, match="project_key"):
+        store.assign_usage_project(event_id, "   ")
+    with pytest.raises(KeyError):
+        store.assign_usage_project("00000000-0000-0000-0000-000000000000", PROJECT)
+    with pytest.raises(KeyError):
+        store.assign_usage_project("not-a-uuid", PROJECT)

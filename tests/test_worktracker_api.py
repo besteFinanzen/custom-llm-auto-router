@@ -285,6 +285,64 @@ def test_presence_snapshot_tools_usage_and_rejected_routes(api, store, usage):
     assert api.post("/worktracker/api/tool-events", headers=h, json=[]).status_code == 400
 
 
+def test_usage_requests_listing_and_assignment_routes(api, store, usage):
+    editor = {"authorization": "Bearer editor"}
+    read = {"authorization": "Bearer read"}
+    now = dt.datetime.now(dt.timezone.utc)
+    assigned_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    unassigned_id = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+    store.record_usage_event({**usage, "id": assigned_id,
+                              "ts": (now - dt.timedelta(minutes=2)).isoformat()})
+    store.record_usage_event({**usage, "id": unassigned_id, "project_id": None,
+                              "project_root": None, "ts": now.isoformat()})
+
+    listed = api.get("/worktracker/api/usage", headers=read,
+                     params={"project_key": "path:/repo/demo", "days": 30})
+    assert listed.status_code == 200
+    rows = listed.json()["usage"]
+    assert [row["id"] for row in rows] == [assigned_id]
+    assert rows[0]["project_id"] == "path:/repo/demo"
+    assert rows[0]["tokens"] == 150
+    page = api.get("/worktracker/api/usage", headers=read,
+                   params={"project_key": "path:/repo/demo", "limit": 1, "offset": 1})
+    assert page.status_code == 200 and page.json()["usage"] == []
+    assert api.get("/worktracker/api/usage", headers=read).status_code == 400
+
+    unassigned = api.get("/worktracker/api/usage/unassigned", headers=read)
+    assert unassigned.status_code == 200
+    unassigned_ids = [row["id"] for row in unassigned.json()["usage"]]
+    assert unassigned_id in unassigned_ids and assigned_id not in unassigned_ids
+
+    denied = api.patch(f"/worktracker/api/usage/{unassigned_id}", headers=read,
+                       json={"project_key": "path:/repo/demo"})
+    assert denied.status_code == 403
+    assert api.patch(f"/worktracker/api/usage/{unassigned_id}", headers=editor,
+                     json={}).status_code == 400
+
+    gate = type("Gate", (), {"invalidated": False,
+                             "invalidate": lambda s: setattr(s, "invalidated", True)})()
+    api._transport.app.state.wt_budget_gate = gate
+    assigned = api.patch(f"/worktracker/api/usage/{unassigned_id}", headers=editor,
+                         json={"project_key": "path:/repo/demo"})
+    assert assigned.status_code == 200
+    body = assigned.json()
+    assert body["ok"] is True and body["event"]["id"] == unassigned_id
+    assert body["project"]["key"] == "path:/repo/demo"
+    assert gate.invalidated is True
+
+    remaining = [row["id"] for row in
+                 api.get("/worktracker/api/usage/unassigned", headers=read).json()["usage"]]
+    assert unassigned_id not in remaining
+    project_ids = {row["id"] for row in api.get(
+        "/worktracker/api/usage", headers=read,
+        params={"project_key": "path:/repo/demo"}).json()["usage"]}
+    assert {assigned_id, unassigned_id} <= project_ids
+
+    unknown = api.patch("/worktracker/api/usage/00000000-0000-0000-0000-000000000000",
+                        headers=editor, json={"project_key": "path:/repo/demo"})
+    assert unknown.status_code == 404
+
+
 def test_live_event_stream_disconnects_cleanly(api, store, monkeypatch):
     import httpx
 

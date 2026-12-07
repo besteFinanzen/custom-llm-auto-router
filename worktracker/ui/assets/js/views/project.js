@@ -13,6 +13,7 @@ import { navigate } from "../router.js";
 
 const TABS = [
   { key: "overview", label: "Overview" },
+  { key: "requests", label: "Requests" },
   { key: "commits", label: "Commits" },
   { key: "features", label: "Features" },
   { key: "sessions", label: "Sessions" },
@@ -218,6 +219,46 @@ function renderCommits(project) {
   });
   return card({ title: "Commits", meta: `${(project.commits || []).length} in range`,
     body: built.html, flush: true });
+}
+
+function openRequest(event) {
+  openInspector({
+    title: event.model || "Request",
+    subtitle: `${dateTime(event.ts)} · ${esc(event.provider || "provider")}`,
+    body: kv([
+      ["Provider", event.provider || "—"], ["Model", event.model || "—"],
+      ["Branch", event.branch || "—"], ["Session", event.session_id || "—"],
+      ["Kind", event.kind || "—"], ["Job", event.job || "—"],
+      ["Input tokens", integer(event.tokens_in)], ["Output tokens", integer(event.tokens_out)],
+      ["Cost", usd(event.cost_usd, { precise: true })],
+      ["Latency", Number.isFinite(Number(event.latency_ms)) ? `${integer(event.latency_ms)} ms` : "—"],
+      ["Time to first token", Number.isFinite(Number(event.ttft_ms)) ? `${integer(event.ttft_ms)} ms` : "—"],
+      ["Device", event.device || "—"], ["Tool", event.tool || "—"],
+      ["Outcome", event.outcome || "—"], ["Event ID", event.id || "—"],
+    ]),
+  });
+}
+
+function renderRequests(requests) {
+  const built = table({
+    columns: [{ label: "When" }, { label: "Model" }, { label: "Branch" },
+      { label: "Tokens", num: true }, { label: "Cost", num: true },
+      { label: "Latency", num: true }, { label: "Outcome" }],
+    rows: requests.map((event) => [
+      `<span class="muted">${dateTime(event.ts)}</span>`,
+      `<div class="stack" style="gap:1px"><span class="mono">${esc(event.model || "—")}</span>
+        <span class="sub">${esc(event.provider || "—")}</span></div>`,
+      `<span class="mono truncate">${esc(event.branch || "—")}</span>`,
+      `<span class="num">${compact(event.tokens ?? ((event.tokens_in || 0) + (event.tokens_out || 0)))}</span>`,
+      `<span class="num">${usd(event.cost_usd)}</span>`,
+      `<span class="num">${event.latency_ms == null ? "—" : `${integer(event.latency_ms)} ms`}</span>`,
+      pill(event.outcome || "unknown", event.outcome === "success" ? "good" : "warn"),
+    ]),
+    compact: true,
+    empty: empty({ title: "No requests in this range", sub: "Widen the range or route a request with this project’s attribution headers." }),
+  });
+  return card({ title: "Requests", meta: `${requests.length} most recent`, body: built.html, flush: true,
+    note: "Recorded gateway usage for this project only. Select a row for token, latency and session details." });
 }
 
 function renderSessions(sessions, project) {
@@ -493,20 +534,25 @@ export async function render(host, ctx) {
   const bucketSeg = segmented(BUCKETS, bucket, (value) => navigate(projectPath(key, {
     tab, range: ctx.range, bucket: value === "day" ? undefined : value,
   })));
-  const [featuresData, suggestionsData, check, sessionsData] = await Promise.all([
+  const [featuresData, suggestionsData, check, sessionsData, requestsData] = await Promise.all([
     api.get(`/features?project_key=${encodeURIComponent(key)}&days=${days}`).catch(() => ({ features: [] })),
     api.get(`/features/suggest?project_key=${encodeURIComponent(key)}`).catch(() => ({ suggestions: [] })),
     api.get(`/budget/check?project_key=${encodeURIComponent(key)}&include_branches=true`).catch(() => ({ budgets: [] })),
     api.get(`/sessions?days=${days}&project_key=${encodeURIComponent(key)}`).catch(() => ({ sessions: [] })),
+    tab === "requests"
+      ? api.get(`/usage?project_key=${encodeURIComponent(key)}&days=${days}&limit=200`).catch(() => ({ usage: [] }))
+      : Promise.resolve({ usage: [] }),
   ]);
   const features = featuresData.features || [];
   const suggestions = suggestionsData.suggestions || [];
   const sessions = sessionsData.sessions || [];
+  const requests = requestsData.usage || [];
   const tabs = `<div class="tabs">${TABS.map((item) =>
     `<a href="${tabHref(key, item.key, ctx.range, bucket)}" data-link class="${tab === item.key ? "active" : ""}">${item.label}</a>`).join("")}</div>`;
 
   let body = "";
   if (tab === "overview") body = renderOverview(project, check, days, bucket, ctx.range);
+  if (tab === "requests") body = renderRequests(requests);
   if (tab === "commits") body = renderCommits(project);
   if (tab === "sessions") body = renderSessions(sessions, project);
   if (tab === "features") {
@@ -559,6 +605,12 @@ export async function render(host, ctx) {
         const commit = (project.commits || [])[index];
         if (commit) openCommit(key, commit.sha, () => ctx.reload());
       });
+    });
+  }
+  if (tab === "requests") {
+    [...host.querySelectorAll(".tbl tbody tr")].forEach((row, index) => {
+      const event = requests[index];
+      if (event) row.addEventListener("click", () => openRequest(event));
     });
   }
   if (tab === "sessions") {

@@ -1274,6 +1274,52 @@ async def post_usage(request: Request):
     return {"accepted": len(ids), "ids": ids, "rejected": rejected}
 
 
+@router.get("/usage", dependencies=[Depends(Auth("read"))])
+async def list_usage(request: Request, project_key: str = "", days: int = 30,
+                     limit: int = 200, offset: int = 0):
+    """Per-request usage rows for one project's Requests tab."""
+    key = (project_key or "").strip()
+    if not key:
+        raise HTTPException(400, "project_key is required")
+    try:
+        rows = await _run(_store(request).usage_events, key,
+                          _int(days, 30, 1, 730),
+                          _int(limit, 200, 1, 500),
+                          _int(offset, 0, 0, 1_000_000))
+    except Exception as exc:
+        raise _bad(exc) from exc
+    return _redact(request, {"usage": rows})
+
+
+# Declared before the dynamic ``/usage/{event_id}`` route so path matching never
+# mistakes the literal segment for an event id.
+@router.get("/usage/unassigned", dependencies=[Depends(Auth("read"))])
+async def list_unassigned_usage(request: Request, days: int = 30, limit: int = 200):
+    """Usage rows that still have no project attribution."""
+    rows = await _run(_store(request).unassigned_usage,
+                      _int(days, 30, 1, 730), _int(limit, 200, 1, 500))
+    return _redact(request, {"usage": rows})
+
+
+@router.patch("/usage/{event_id}", dependencies=[Depends(Auth("editor"))])
+async def assign_usage(event_id: str, request: Request):
+    """Assign a stored, unassigned usage event to a project."""
+    body = await _json(request)
+    if not isinstance(body, Mapping):
+        raise HTTPException(400, "body must be an object")
+    project_key = str(body.get("project_key") or body.get("project") or "").strip()
+    if not project_key:
+        raise HTTPException(400, "project_key is required")
+    try:
+        result = await _run(_store(request).assign_usage_project, event_id, project_key)
+    except Exception as exc:
+        raise _bad(exc) from exc
+    gate = getattr(request.app.state, "wt_budget_gate", None)
+    if gate:
+        gate.invalidate()
+    return _redact(request, result)
+
+
 # ---------------------------------------------------------------- budgets
 @router.get("/budgets", dependencies=[Depends(Auth("read"))])
 async def list_budgets(request: Request, project_key: str | None = None):

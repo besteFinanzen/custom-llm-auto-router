@@ -242,3 +242,21 @@ def test_real_catalog_slugs_never_contain_slash_or_shadow_presets():
     # openrouter/free is explicitly alias-only in catalog.yaml.
     assert "openrouter/free" in index.aliases
     assert "free" not in index.canonical_groups
+
+
+def test_ordered_preset_exposes_pinned_candidates(tmp_path):
+    model = _model("pa/flash", "pa", "vendor/flash")
+    presets = {
+        "team": {"max_cost": 1.0, "min_context": 0, "require_tools": False,
+                 "weights": {}, "candidates": ["pa/flash"], "on_no_match": "error"},
+    }
+    index = _index(tmp_path, [model], presets=presets)
+    router = {e["id"]: e for e in index.list_models(State(tmp_path / "state"))}["team"]["router"]
+    assert router["ordered"] is True
+    assert router["candidate_ids"] == ["pa/flash"]
+    assert router["on_no_match"] == "error"
+    # Use a different preset for the "not ordered" check
+    index_no_pinned = _index(pathlib.Path("/tmp"), [model], presets={"low": {"max_cost": 1.0}})
+    scored = {e["id"]: e for e in index_no_pinned.list_models(State(pathlib.Path("/tmp/state")))}["low"]["router"]
+    assert "candidate_ids" not in scored
+    assert scored["on_no_match"] == "fallback"

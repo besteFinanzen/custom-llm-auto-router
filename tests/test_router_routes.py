@@ -1,9 +1,14 @@
 import asyncio
+import copy
+from types import SimpleNamespace
 
 import httpx
 import yaml
 from fastapi import FastAPI
 
+from catalog import Catalog
+from selector import Ranks
+from state import State
 from worktracker.config import Settings
 from worktracker.modelsdev import write_snapshot
 from worktracker.router_routes import router as router_admin
@@ -98,6 +103,46 @@ def test_provider_delete_blocks_referenced_models(tmp_path):
     response = _run(app, "DELETE", "/settings/router/providers/fake", headers=auth)
     assert response.status_code == 400
     assert "referenced" in response.json()["detail"]
+
+
+def test_preset_candidates_snapshot_ignores_pinned_order(tmp_path):
+    catalog = Catalog(copy.deepcopy({
+        "policy": {},
+        "providers": {
+            "p1": {"base_url": "http://x/v1", "api_key_env": None},
+            "p2": {"base_url": "http://y/v1", "api_key_env": None},
+        },
+        "presets": {"low": {
+            "max_cost": 0.0, "min_context": 0, "weights": {"aa_intelligence": 1},
+            # Pinned order deliberately differs from the benchmark order.
+            "candidates": ["p1/free", "p2/small"],
+        }},
+        "models": [
+            {"id": "p1/free", "provider": "p1", "upstream": "free", "cost_in": 0,
+             "cost_out": 0, "seed_rank": 40, "context": 100000, "tools": True},
+            {"id": "p2/small", "provider": "p2", "upstream": "small", "cost_in": 0,
+             "cost_out": 0, "seed_rank": 70, "context": 8000, "tools": False},
+        ],
+    }))
+    app = _app(tmp_path)
+    app.state.wt_runtime = SimpleNamespace(
+        catalog=catalog, ranks=Ranks(tmp_path), state=State(tmp_path),
+        models=catalog.models)
+    read = {"authorization": "Bearer read"}
+
+    missing = _run(app, "GET", "/settings/router/presets/nope/candidates", headers=read)
+    assert missing.status_code == 404
+
+    listed = _run(app, "GET", "/settings/router/presets/low/candidates", headers=read)
+    assert listed.status_code == 200
+    body = listed.json()
+    # Benchmark order (higher seed rank first), not the pinned candidate order.
+    assert [item["id"] for item in body["candidates"]] == ["p2/small", "p1/free"]
+    assert body["count"] == 2
+    top = body["candidates"][0]
+    assert top["provider"] == "p2" and top["upstream"] == "small"
+    assert top["context"] == 8000 and top["cost_in"] == 0.0
+    assert top["score"] >= body["candidates"][1]["score"]
 
 
 def test_settings_and_model_overrides_round_trip(tmp_path):

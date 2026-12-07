@@ -352,6 +352,13 @@ class ModelIndex:
             router = {**self._base_router("preset"), **estimate}
             router["kind"] = "preset"
             router["source"] = "preset"
+            preset_cfg = self.presets.get(name) or {}
+            pinned = [str(x).strip() for x in (preset_cfg.get("candidates") or [])
+                      if str(x).strip()]
+            router["on_no_match"] = str(preset_cfg.get("on_no_match") or "fallback")
+            if pinned:
+                router["ordered"] = True
+                router["candidate_ids"] = pinned
             if self.policy.get("only_no_train"):
                 # every candidate has passed the provider-level policy filter
                 router["trains_on_data"] = "no"
@@ -404,6 +411,7 @@ class ModelIndex:
             "output": None,
             "tools": None,
             "image": None,
+            "alias_only": None,
             "trains_on_data": None,
             "source": kind,
             "available": True,
@@ -432,6 +440,7 @@ class ModelIndex:
             "output": int(getattr(model, "output", 8192) or 0),
             "tools": tools,
             "image": bool(getattr(model, "image", False)),
+            "alias_only": bool(getattr(model, "alias_only", False)),
             "trains_on_data": str(getattr(
                 self.providers.get(model.provider), "trains_on_data", "unknown")),
             "source": str(getattr(model, "source", "curated") or "curated"),

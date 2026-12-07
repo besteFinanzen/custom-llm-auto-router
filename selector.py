@@ -312,7 +312,8 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                     models: dict[str, Model] | None = None, *,
                     required_context: int | None = None,
                     job: Mapping | None = None,
-                    metrics: Mapping[str, Mapping] | None = None):
+                    metrics: Mapping[str, Mapping] | None = None,
+                    ignore_order: bool = False):
     """Returns (ordered candidates, rejected list) for decision logging.
 
     `models` is the candidate universe (curated catalog + discovered); defaults to
@@ -351,6 +352,21 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                            blended_cost(cost_in, cost_out), m))
     # highest rank first; ties -> cheaper first
     chosen.sort(key=lambda t: (-t[0], t[1]))
+    # A preset may pin an explicit ordered allow-list (`candidates`); when it is
+    # set, only those models are routed and in exactly that order, so availability
+    # walks the list in sequence. `on_no_match: error` yields nothing instead of
+    # falling back. Without `candidates`, the benchmark score order above applies.
+    ordered = ([str(x).strip() for x in (preset.get("candidates") or []) if str(x).strip()]
+               if not ignore_order else [])
+    if ordered:
+        index = {mid: i for i, mid in enumerate(ordered)}
+        eligible = [t for t in chosen if t[2].id in index]
+        eligible.sort(key=lambda t: index[t[2].id])
+        if eligible or str(preset.get("on_no_match") or "fallback") == "error":
+            rejected.extend(
+                {"id": t[2].id, "reason": "not_in_preset"}
+                for t in chosen if t[2].id not in index)
+            return [m for _, _, m in eligible], rejected
     return [m for _, _, m in chosen], rejected
 
 
@@ -388,6 +404,12 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
         "context": requirement,
     }
     if candidates or not allow_escalation:
+        return result
+    # A user-defined ordered router with `on_no_match: error` must fail closed
+    # instead of escalating into an unrelated preset.
+    requested = catalog.presets[preset_name]
+    if (requested.get("candidates")
+            and str(requested.get("on_no_match") or "fallback") == "error"):
         return result
     # Escalation must never downgrade: only presets at least as expensive as
     # the requested one are considered, cheapest first.

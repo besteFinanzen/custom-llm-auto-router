@@ -355,3 +355,27 @@ def test_free_only_payload_explains_the_zero_budget():
         "warnings": []})["error"]
     assert error["code"] == "free_only"
     assert error["budgets"][0]["id"] == "free"
+
+
+def test_ordered_router_fails_closed_without_escalating(routing):
+    """`on_no_match: error` must not silently escalate to another preset."""
+    cat, ranks, state = routing
+    cat.presets["team"] = {"max_cost": 0.0, "min_context": 0, "require_tools": False,
+                           "weights": {}, "candidates": ["p1/paid"], "on_no_match": "error"}
+    result = rank_for_request(cat, "team", ranks, state, cat.models, {"messages": []})
+    assert result["candidates"] == []
+    assert result["escalated"] is False
+
+    # Default policy keeps the old behaviour and escalates when nothing matches.
+    cat.presets["team"]["on_no_match"] = "fallback"
+    result = rank_for_request(cat, "team", ranks, state, cat.models, {"messages": []})
+    assert result["candidates"]
+
+
+def test_ordered_router_follows_declared_order(routing):
+    cat, ranks, state = routing
+    cat.presets["team"] = {"max_cost": 5.0, "min_context": 0, "require_tools": False,
+                           "weights": {"aa_intelligence": 1},
+                           "candidates": ["p2/small", "p1/paid"]}
+    result = rank_for_request(cat, "team", ranks, state, cat.models, {"messages": []})
+    assert [m.id for m in result["candidates"]] == ["p2/small", "p1/paid"]

@@ -208,3 +208,42 @@ def test_cache_input_cost_uses_refreshed_price(cat, rk, tmp_path):
     assert cache_input_cost(m, rk) == 0.25
     # Without a cache price the normal input price is the safe fallback.
     assert cache_input_cost(m, Ranks(tmp_path.parent / "missing")) == 3.0
+
+
+def test_ordered_preset_walks_the_declared_candidate_order(cat, st, rk):
+    """A user-defined router tries its pinned models in exactly that order."""
+    # p1/paid outranks p1/free on benchmarks, but the operator pinned it second.
+    cat.presets["high"]["candidates"] = ["p2/small", "p1/paid"]
+    cat.presets["high"]["max_cost"] = 5.0
+    cands, _ = rank_candidates(cat, "high", rk, st)
+    assert [m.id for m in cands] == ["p2/small", "p1/paid"]
+    assert "p1/free" not in [m.id for m in cands]
+
+
+def test_ordered_preset_skips_ineligible_members(cat, st, rk):
+    """Ineligible pinned models drop out; the rest keep their relative order."""
+    cat.presets["low"]["candidates"] = ["p1/paid", "p1/free", "missing/model"]
+    cands, rej = rank_candidates(cat, "low", rk, st)
+    assert [m.id for m in cands] == ["p1/free"]
+    assert any(r["id"] == "p1/paid" and "cost ceiling" in r["reason"] for r in rej)
+
+
+def test_ordered_preset_falls_back_to_scoring_when_nothing_is_eligible(cat, st, rk):
+    cat.presets["low"]["candidates"] = ["p1/paid"]
+    # With no pinned candidate eligible, default policy falls back to scoring.
+    cands, rej = rank_candidates(cat, "low", rk, st)
+    assert [m.id for m in cands] == ["p2/small", "p1/free"]
+    assert any(r["id"] == "p1/paid" and "cost ceiling" in r["reason"] for r in rej)
+
+
+def test_ordered_preset_error_policy_returns_nothing(cat, st, rk):
+    cat.presets["low"]["candidates"] = ["p1/paid"]
+    cat.presets["low"]["on_no_match"] = "error"
+    cands, _ = rank_candidates(cat, "low", rk, st)
+    assert cands == []
+
+
+def test_ignore_order_ignores_pinned_candidates(cat, st, rk):
+    cat.presets["high"]["candidates"] = ["p2/small", "p1/paid"]
+    cands, _ = rank_candidates(cat, "high", rk, st, ignore_order=True)
+    assert [m.id for m in cands] == ["p1/paid", "p2/small", "p1/free"]

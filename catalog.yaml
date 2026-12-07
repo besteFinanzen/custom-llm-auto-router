@@ -111,6 +111,10 @@ providers:
 
 # presets: virtual models exposed to OpenCode. max_cost is a blended $/1M
 # ceiling (0.75*input + 0.25*output); 0 = free models only.
+# Optional `candidates: [provider/upstream, ...]` pins an ordered allow-list;
+# availability walks that order. Without it, benchmark scores set the order.
+# `on_no_match: error` fails when all listed models are unavailable, rather
+# than falling back to scored routing (default: fallback).
 presets:
   low:          # aux calls (title/compaction) and cheap work
     max_cost: 0.0
