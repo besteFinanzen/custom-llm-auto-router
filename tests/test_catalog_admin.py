@@ -106,6 +106,20 @@ def test_trains_on_data_is_normalized_and_visible(admin, monkeypatch):
     assert admin.prefill("new")["trains_on_data"] == "unknown"
 
 
+def test_trust_reported_cost_defaults_true_and_can_be_disabled(admin):
+    cfg = validate_provider("new", {
+        "base_url": "https://api.example.com", "trust_reported_cost": "false",
+    })
+    assert cfg["trust_reported_cost"] is False
+    admin.upsert("beta", {"base_url": "https://api.beta.example/v1"})
+    beta = next(item for item in admin.providers() if item["id"] == "beta")
+    assert beta["trust_reported_cost"] is True
+    admin.upsert("gamma", {"base_url": "https://api.gamma.example/v1",
+                           "trust_reported_cost": False})
+    gamma = next(item for item in admin.providers() if item["id"] == "gamma")
+    assert gamma["trust_reported_cost"] is False
+
+
 def test_write_only_key_round_trip_and_origin_change(admin):
     status = admin.set_key("beta", "super-secret")
     assert status["key_source"] == "secret"

@@ -508,8 +508,10 @@ function providerForm(provider, prefill) {
   const input = (key, extra = {}) => el("input", {
     value: base[key] ?? "", "data-provider-field": key, ...extra,
   });
-  const checkbox = (key, label) => fieldNode(label, el("input", {
-    type: "checkbox", checked: Boolean(base[key]), "data-provider-check": key,
+  const checkbox = (key, label, defaultValue = false) => fieldNode(label, el("input", {
+    type: "checkbox",
+    checked: base[key] === undefined ? defaultValue : Boolean(base[key]),
+    "data-provider-check": key,
   }));
   const dataPolicy = el("select", { "data-provider-field": "trains_on_data" },
     [["no", "No — never trains on prompts"],
@@ -532,6 +534,8 @@ function providerForm(provider, prefill) {
     fieldNode("Priority", input("priority", { type: "number" }), "higher wins cost ties"),
     checkbox("enabled", "Enabled"),
     checkbox("allow_private", "Allow private network (SSRF risk)"),
+    checkbox("trust_reported_cost",
+      "Trust provider-reported cost (usage.cost)", true),
   );
   return {
     body,

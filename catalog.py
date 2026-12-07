@@ -11,6 +11,20 @@ ROOT = pathlib.Path(__file__).resolve().parent
 DATA_POLICY_VALUES = ("no", "yes", "unknown")
 
 
+def normalize_flag(value: object, default: bool = True) -> bool:
+    """Parse a YAML/JSON boolean, tolerating the strings the admin API sends."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 def normalize_data_policy(value: object) -> str:
     """Normalize a provider's ``trains_on_data`` declaration.
 
@@ -70,6 +84,11 @@ class Provider:
         # Operator declaration: does this provider train on submitted prompts?
         # ``no`` is the only value that passes the no-training-data switch.
         self.trains_on_data = normalize_data_policy(cfg.get("trains_on_data"))
+        # Some free allocations sit behind a gateway (e.g. LiteLLM) that stamps
+        # a nominal ``usage.cost`` from its own price map. When the operator
+        # says that reported cost is not real spend, bill the catalog price.
+        self.trust_reported_cost = normalize_flag(
+            cfg.get("trust_reported_cost"), True)
         # models.dev key used for costs/limits/canonical ids (defaults to the
         # provider id when a snapshot has that key).
         self.mdev_provider = str(cfg.get("mdev_provider") or "").strip() or None

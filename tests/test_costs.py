@@ -98,6 +98,48 @@ def test_streaming_uses_provider_reported_cost(client, stub, tmp_path):
     assert rec["usage"] == {"in": 100, "out": 50, "cached": 0, "estimated": False}
 
 
+def _untrusted_cost_client(tmp_path, stub, monkeypatch):
+    """A client whose ``fake`` provider ignores gateway-reported usage.cost."""
+    monkeypatch.setenv("FAKE_KEY", "k1")
+    monkeypatch.setenv("FAKE2_KEY", "k2")
+    catalog = CATALOG.replace(
+        "  fake:\n    base_url: PLACEHOLDER\n    api_key_env: FAKE_KEY",
+        "  fake:\n    base_url: PLACEHOLDER\n    api_key_env: FAKE_KEY\n"
+        "    trust_reported_cost: false",
+    )
+    (tmp_path / "catalog.yaml").write_text(catalog.replace("PLACEHOLDER", stub.base_url))
+    (tmp_path / ".env").write_text("")
+    return build_client(tmp_path)
+
+
+def test_streaming_can_ignore_provider_reported_cost(stub, tmp_path, monkeypatch):
+    # e-Infra's LiteLLM stamps a nominal usage.cost on streaming responses even
+    # though the allocation is free; trust_reported_cost: false must bill the
+    # catalog price instead.
+    c = _untrusted_cost_client(tmp_path, stub, monkeypatch)
+    try:
+        stub.httpd.state["behavior"]["strong"] = "sse_reported_cost"
+        status, raw = stream(c, {**BODY, "stream": True})
+        assert status == 200 and b"[DONE]" in raw
+        rec = json.loads(
+            (tmp_path / "state" / "decisions.jsonl").read_text().strip().splitlines()[-1])
+        assert rec["cost_usd"] == 0.0006  # 100*$4 + 50*$4 per 1M
+        assert rec["price"] == {"in": 4.0, "out": 4.0}
+    finally:
+        run(c.aclose())
+
+
+def test_nonstream_can_ignore_provider_reported_cost(stub, tmp_path, monkeypatch):
+    c = _untrusted_cost_client(tmp_path, stub, monkeypatch)
+    try:
+        stub.httpd.state["behavior"]["strong"] = "json_reported_cost"
+        r = run(c.post("/v1/chat/completions", json=BODY))
+        assert r.status_code == 200
+        assert float(r.headers["x-router-cost-usd"]) == 0.0006
+    finally:
+        run(c.aclose())
+
+
 def test_streaming_cached_input_is_priced_cheaper(client, stub, tmp_path):
     stub.httpd.state["behavior"]["strong"] = "sse_cached_usage"
     status, raw = stream(client, {**BODY, "stream": True})

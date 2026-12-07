@@ -179,7 +179,9 @@ available, otherwise from a chars/4 estimate:
   final prompt/completion tokens; if a provider rejects the field the call is
   retried once without it (set `stream_usage: false` on a provider to skip it)
 - a numeric `usage.cost` (OpenRouter) is stored as the actual USD cost instead
-  of recomputing from catalog prices
+  of recomputing from catalog prices; set `trust_reported_cost: false` on a
+  provider whose gateway reports a nominal price it never charges (e-Infra
+  runs LiteLLM, which stamps `usage.cost` on streaming responses)
 - cached prompt tokens (DeepSeek `prompt_cache_hit_tokens`, OpenAI
   `prompt_tokens_details.cached_tokens`) are billed at the models.dev
   `cache_read` price, which is much cheaper than fresh input

@@ -109,6 +109,14 @@ class StubHandler(BaseHTTPRequestHandler):
                 b"data: [DONE]\n\n",
             ])
             return self._send(200, payload, ctype="text/event-stream")
+        if action == "json_reported_cost":
+            return self._send(200, {
+                "id": "c", "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": "hi"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50,
+                          "cost": 0.0123456789},
+            })
         return self._send(200, {
             "id": "c", "object": "chat.completion",
             "choices": [{"index": 0, "finish_reason": "stop",

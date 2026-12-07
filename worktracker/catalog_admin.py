@@ -122,6 +122,8 @@ def validate_provider(provider_id: str, payload: dict[str, Any],
             raise CatalogAdminError("priority must be an integer") from exc
     if "allow_private" in out:
         out["allow_private"] = _bool(out["allow_private"])
+    if "trust_reported_cost" in out:
+        out["trust_reported_cost"] = _bool(out["trust_reported_cost"], True)
     if "trains_on_data" in out:
         declared = str(out["trains_on_data"] or "").strip().lower()
         if declared not in DATA_POLICY_VALUES:
@@ -194,6 +196,7 @@ class CatalogAdmin:
             "priority": int(cfg.get("priority", 0) or 0),
             "mdev_provider": str(cfg.get("mdev_provider") or ""),
             "allow_private": _bool(cfg.get("allow_private"), False),
+            "trust_reported_cost": _bool(cfg.get("trust_reported_cost"), True),
             "trains_on_data": (
                 str(cfg.get("trains_on_data") or "").strip().lower()
                 if str(cfg.get("trains_on_data") or "").strip().lower()
@@ -341,6 +344,7 @@ class CatalogAdmin:
             "enabled": True,
             "priority": 0,
             "trains_on_data": "unknown",
+            "trust_reported_cost": True,
             "discovery": {"enabled": True},
             "models": modelsdev.provider_models(data, provider_id),
         }

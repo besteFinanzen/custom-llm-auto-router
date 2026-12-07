@@ -320,6 +320,11 @@ list returns `503` with `error.type: no_training_data_policy`. `/v1/models`
 reports the flag as `router.trains_on_data` so clients such as the OpenCode
 plugin can label and filter the picker locally.
 
+Providers whose upstream gateway reports a nominal `usage.cost` it never
+charges can set `trust_reported_cost: false` (e-Infra runs LiteLLM, which
+stamps a price from its own model map on streaming responses). The router then
+bills the catalog price — zero for e-Infra — instead of the reported one.
+
 ## API surface
 
 Tracker management routes are under `/worktracker/api` (scopes: `admin` >

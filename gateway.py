@@ -653,6 +653,17 @@ def _is_free_model(rt: Runtime, model: Model) -> bool:
     return float(cost_in) <= 0 and float(cost_out) <= 0
 
 
+def _trusts_reported_cost(rt: Runtime, model: Model) -> bool:
+    """Whether a provider's ``usage.cost`` reflects real spend for this model.
+
+    Free allocations can still be proxied by a gateway that computes a nominal
+    price (e-Infra runs LiteLLM), so a nonzero reported cost is not evidence
+    that the operator was charged.
+    """
+    provider = rt.catalog.providers.get(model.provider)
+    return bool(getattr(provider, "trust_reported_cost", True))
+
+
 def _known_model(rt: Runtime, provider: str, upstream: str) -> Model | None:
     for model in rt.models.values():
         if model.provider == provider and model.upstream == upstream:
@@ -868,9 +879,10 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
                     tout = max(normalizer.output_chars // EST_CHARS_PER_TOKEN, 1)
                 cached = min(_cached_tokens(reported), tin)
                 cost = cost_of(tin, tout, cached)
-                reported_cost = reported.get("cost")
-                if isinstance(reported_cost, (int, float)) and not isinstance(reported_cost, bool):
-                    cost = round(max(float(reported_cost), 0.0), 10)
+                if _trusts_reported_cost(rt, model):
+                    reported_cost = reported.get("cost")
+                    if isinstance(reported_cost, (int, float)) and not isinstance(reported_cost, bool):
+                        cost = round(max(float(reported_cost), 0.0), 10)
                 rec.update(chosen=model.id, latency_ms=int((time.time() - t0) * 1000),
                            ttft_ms=ttft_ms, stream=True,
                            usage={"in": tin, "out": tout, "cached": cached,
@@ -908,9 +920,10 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
         est_out_chars // EST_CHARS_PER_TOKEN, 1)
     cached = min(_cached_tokens(usage), tin)
     cost = cost_of(tin, tout, cached)
-    reported_cost = usage.get("cost")
-    if isinstance(reported_cost, (int, float)) and not isinstance(reported_cost, bool):
-        cost = round(max(float(reported_cost), 0.0), 10)
+    if _trusts_reported_cost(rt, model):
+        reported_cost = usage.get("cost")
+        if isinstance(reported_cost, (int, float)) and not isinstance(reported_cost, bool):
+            cost = round(max(float(reported_cost), 0.0), 10)
     estimated = raw_tin is None or raw_tout is None
     latency_ms = int((time.time() - t0) * 1000)
     rec.update(chosen=model.id, latency_ms=latency_ms, ttft_ms=latency_ms, stream=False,

@@ -70,6 +70,9 @@ providers:
     base_url: https://llm.ai.e-infra.cz/v1
     api_key_env: E_INFRA_API_KEY
     trains_on_data: unknown
+    # e-Infra runs LiteLLM, which stamps a nominal usage.cost from its own
+    # price map even though the allocation is free. Bill the catalog price.
+    trust_reported_cost: false
     discovery: {default_cost_in: 0, default_cost_out: 0, default_context: 131072}
     balance:
       type: budget               # no known balance API -> budget accounting
