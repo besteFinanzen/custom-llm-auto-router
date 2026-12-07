@@ -194,6 +194,27 @@ def test_settings_reload_failure_surfaces_and_rolls_back(tmp_path):
     assert (tmp_path / "catalog.yaml").read_text(encoding="utf-8") == before
 
 
+def test_settings_save_failure_surfaces_reason(tmp_path, monkeypatch):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+
+    class Failing:
+        def __init__(self, path):
+            self.path = path
+
+        def update(self, payload):
+            raise OSError("read-only file system")
+
+    monkeypatch.setattr("worktracker.router_routes.RouterAdmin", Failing)
+    response = _run(app, "PUT", "/settings/router/settings", headers=auth, json={
+        "blocklist": ["fake/one"],
+    })
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert "could not save catalog" in detail
+    assert "read-only" in detail
+
+
 def test_modelsdev_catalog_and_prefill(tmp_path, monkeypatch):
     write_snapshot(tmp_path / "models_dev.json", {
         "acme": {

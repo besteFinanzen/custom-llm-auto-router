@@ -258,6 +258,10 @@ async def router_settings(request: Request):
         RouterAdmin(path).update(payload)
     except CatalogAdminError as exc:
         raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        # Disk or serialization failures (e.g. a read-only catalog.yaml) must
+        # name the cause rather than surface as a bare 500.
+        raise HTTPException(500, f"could not save catalog: {exc}") from exc
     try:
         _reload(request)
     except HTTPException:
