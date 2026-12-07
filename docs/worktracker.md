@@ -318,13 +318,15 @@ Aliases pin one provider and never fall back to another provider.
 **Models → Presets & policy** can create custom named routers. With no ordered
 list, a router uses live benchmark scoring. Adding `candidates` pins an ordered
 allow-list of concrete `provider/upstream` aliases; availability gates still
-apply, then routing walks the list in order. The editor supports an add-model
-picker, drag-and-drop, up/down buttons and removal. **Load benchmark order**
-snapshots the current eligible benchmark ranking into the list; **Automatic**
-clears it. By default an entirely unavailable list falls back to scored routing;
-`on_no_match: error` fails closed and suppresses preset escalation. `/v1/models`
-exposes this as `router.candidate_ids`, `router.ordered` and
-`router.on_no_match`. In YAML:
+apply, then routing walks the list in order. The editor opens a searchable
+catalog browser (the same model list as the Models tab), with drag-and-drop,
+up/down buttons and removal. **Load benchmark order** snapshots the current
+eligible benchmark ranking into the list; **Automatic** clears it. Benchmark
+weights do not affect a pinned list; they only seed that snapshot and rank the
+fallback when the list is empty. By default an entirely unavailable list falls
+back to scored routing; `on_no_match: error` fails closed and suppresses preset
+escalation. `/v1/models` exposes this as `router.candidate_ids`,
+`router.ordered` and `router.on_no_match`. In YAML:
 
 ```yaml
 presets:

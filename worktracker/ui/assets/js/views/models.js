@@ -856,7 +856,19 @@ async function renderRouterPresets(host, ctx) {
   const writable = Boolean(router.writable);
   const choices = (inventory.models || [])
     .filter((item) => routerMeta(item).kind === "alias")
-    .map((item) => ({ id: item.id, label: providerLabel(item) }))
+    .map((item) => {
+      const meta = routerMeta(item);
+      return {
+        id: item.id,
+        label: providerLabel(item),
+        provider: meta.provider || "",
+        canonical: meta.canonical || "",
+        cost: meta.blended_cost,
+        context: meta.context,
+        available: meta.available !== false,
+        blocked: Boolean(item.blocked),
+      };
+    })
     .sort((left, right) => left.id.localeCompare(right.id));
   const choiceLabel = (id) => {
     const found = choices.find((item) => item.id === id);
@@ -894,11 +906,89 @@ async function renderRouterPresets(host, ctx) {
       </div>`).join("");
   };
 
-  const pickerOptions = (name) => {
+  // A searchable catalog browser, modeled on the Models inventory table, is much
+  // easier than scrolling a giant <select> when a deployment has hundreds of aliases.
+  const openAddModels = (name) => {
     const chosen = new Set(candidateState[name] || []);
     const available = choices.filter((item) => !chosen.has(item.id));
-    return `<option value="">${available.length ? "Add a model…" : "No more models"}</option>`
-      + available.map((item) => `<option value="${attr(item.id)}">${esc(item.id)} — ${esc(item.label)}</option>`).join("");
+    const body = el("div");
+    const search = el("input", {
+      type: "search",
+      placeholder: "Filter by model, provider or canonical group…",
+      "aria-label": "Filter models",
+      style: "min-width:260px",
+    });
+    const selectAll = el("button", { type: "button", class: "btn sm", text: "Select all shown" });
+    const status = el("span", { class: "muted" });
+    const list = el("div", {
+      style: "display:grid;gap:2px;max-height:52vh;overflow:auto;margin-top:10px;"
+        + "border:1px solid var(--line);border-radius:8px;padding:4px",
+    });
+    const rowNode = (item) => el("label", {
+      class: "row",
+      style: "gap:10px;padding:7px 8px;border-radius:6px;align-items:center;cursor:pointer",
+    },
+      el("input", { type: "checkbox", "data-pick": item.id }),
+      el("div", { style: "flex:1;min-width:0" },
+        el("div", { class: "mono truncate", text: item.id }),
+        el("div", { class: "muted truncate", text: item.label })),
+      item.cost != null
+        ? el("span", { class: "num muted", text: `${usd(item.cost, { precise: true })}/1M` })
+        : null,
+      item.context ? el("span", { class: "num muted", text: compact(item.context) }) : null,
+      (!item.available || item.blocked)
+        ? el("span", {
+            class: `pill ${item.blocked ? "bad" : "warn"}`,
+            text: item.blocked ? "blocked" : "unavailable",
+          })
+        : null);
+    const draw = () => {
+      const term = search.value.trim().toLowerCase();
+      const matches = choices.filter((item) => !chosen.has(item.id)
+        && (!term
+          || item.id.toLowerCase().includes(term)
+          || item.label.toLowerCase().includes(term)
+          || item.provider.toLowerCase().includes(term)
+          || item.canonical.toLowerCase().includes(term)));
+      list.replaceChildren(...(matches.length
+        ? matches.map(rowNode)
+        : [el("p", {
+            class: "muted",
+            style: "padding:8px",
+            text: available.length === 0
+              ? "Every catalog model is already in this router."
+              : "No models match this filter.",
+          })]));
+      status.textContent = `${matches.length} of ${available.length} available`;
+    };
+    selectAll.addEventListener("click", () => {
+      list.querySelectorAll("[data-pick]").forEach((box) => { box.checked = true; });
+    });
+    search.addEventListener("input", draw);
+    body.append(el("div", { class: "row", style: "gap:8px;flex-wrap:wrap" }, search, selectAll),
+      status, list);
+    draw();
+    modal({
+      title: `Add models to ${name}`,
+      subtitle: "Pick any catalog aliases. They are appended in this order; reorder them afterwards by dragging.",
+      body,
+      actions: [{ label: "Cancel" }, {
+        label: "Add selected", class: "primary", onClick: (dialog) => {
+          const picked = [...dialog.querySelectorAll("[data-pick]:checked")]
+            .map((box) => box.dataset.pick);
+          if (!picked.length) {
+            toast("Select at least one model", "err");
+            return false;
+          }
+          const current = candidateState[name] || [];
+          candidateState[name] = [...current,
+            ...picked.filter((id, index) => picked.indexOf(id) === index
+              && !current.includes(id))];
+          drawCandidates(name);
+        },
+      }],
+    });
+    search.focus();
   };
 
   const drawCandidates = (name) => {
@@ -906,8 +996,11 @@ async function renderRouterPresets(host, ctx) {
     if (!node) return;
     const list = node.querySelector("[data-candidate-list]");
     if (list) list.innerHTML = candidateRows(name);
-    const picker = node.querySelector("[data-candidate-picker]");
-    if (picker) picker.innerHTML = pickerOptions(name);
+    const summary = node.querySelector("[data-candidate-summary]");
+    if (summary) {
+      const count = (candidateState[name] || []).length;
+      summary.textContent = count ? `${count} listed · first available wins` : "benchmark order";
+    }
     const badge = node.querySelector("[data-candidate-badge]");
     if (badge) {
       const count = (candidateState[name] || []).length;
@@ -964,21 +1057,26 @@ async function renderRouterPresets(host, ctx) {
         ${field("Min context", `<input data-preset-field="min_context" type="number" value="${attr(preset.min_context ?? "")}">`)}
         ${field("Require tools", `<input data-preset-field="require_tools" type="checkbox" ${preset.require_tools ? "checked" : ""}>`)}
       </div>
-      ${field("Weights (JSON)", `<textarea data-preset-field="weights" style="min-height:70px">${esc(JSON.stringify(preset.weights || {}, null, 0))}</textarea>`)}
-      <div class="row" style="gap:8px;flex-wrap:wrap;margin:12px 0 8px">
-        <strong>Ordered candidates</strong>
-        <span class="muted">first available wins</span>
+      <div class="row" style="gap:8px;flex-wrap:wrap;margin:4px 0 8px">
+        <strong>Models</strong>
+        <span class="muted" data-candidate-summary></span>
         <div class="row" style="gap:6px;margin-left:auto;flex-wrap:wrap">
-          <select data-candidate-picker style="min-width:220px">${pickerOptions(name)}</select>
-          <button class="btn sm" data-add-candidate ${writable ? "" : "disabled"}>Add</button>
+          <button class="btn sm primary" data-add-candidates ${writable ? "" : "disabled"}>Add models…</button>
           <button class="btn sm" data-benchmark-order ${writable ? "" : "disabled"}>Load benchmark order</button>
           <button class="btn sm" data-auto-order ${writable ? "" : "disabled"}>Automatic</button>
         </div>
       </div>
       <div data-candidate-list>${candidateRows(name)}</div>
-      <p class="muted" style="margin:8px 0">Drag rows or use ↑/↓ to reorder. With no candidates the router
-        ranks all eligible models by the benchmark weights above. With candidates it tries only those models,
-        in this order.</p>
+      <p class="muted" style="margin:8px 0">This list is the routing order: the first available model wins.
+        Drag rows or use ↑/↓ to reorder; remove any row with ✕. The cost ceiling, context minimum and tool
+        requirement above still filter each model before it is tried.</p>
+      <details style="margin:4px 0 8px">
+        <summary class="muted" style="cursor:pointer">Benchmark weights — only used for automatic order and fallback</summary>
+        <p class="muted" style="margin:8px 0">An ordered router follows the list above exactly, so these
+          weights never change its order. They only seed <strong>Load benchmark order</strong> and rank the
+          fallback when the list is empty (or when nothing in it is available, unless you fail closed below).</p>
+        ${field("Weights (JSON)", `<textarea data-preset-field="weights" style="min-height:70px">${esc(JSON.stringify(preset.weights || {}, null, 0))}</textarea>`)}
+      </details>
       <label class="row" style="gap:8px">
         <input data-on-no-match type="checkbox" ${preset.on_no_match === "error" ? "checked" : ""}>
         <span>Fail when none of the listed candidates is available (instead of using benchmark order)</span>
@@ -1002,13 +1100,7 @@ async function renderRouterPresets(host, ctx) {
 
   const bindCard = (node) => {
     const name = node.dataset.preset;
-    node.querySelector("[data-add-candidate]")?.addEventListener("click", () => {
-      const picker = node.querySelector("[data-candidate-picker]");
-      const id = picker.value;
-      if (!id) return;
-      candidateState[name] = [...(candidateState[name] || []), id];
-      drawCandidates(name);
-    });
+    node.querySelector("[data-add-candidates]")?.addEventListener("click", () => openAddModels(name));
     node.querySelector("[data-auto-order]")?.addEventListener("click", () => {
       candidateState[name] = [];
       drawCandidates(name);

@@ -122,13 +122,19 @@ tier table; only the fallback `min_context` differs.
 ### Custom routers and model overrides
 
 In **Models → Presets & policy**, **Add router** creates a named preset. Each
-router can keep the live benchmark order, or build an ordered model list with an
-add-model picker, drag-and-drop and up/down controls. **Load benchmark order**
-snapshots the currently eligible models in score order; **Automatic** removes
-the list and resumes live scoring. Routing still applies the preset's context,
-cost, tool, provider-balance and health gates, then tries the first available
-candidate. The optional fail-closed checkbox sets `on_no_match: error` instead
-of falling back to benchmark order.
+router can keep the live benchmark order, or build an ordered model list with a
+searchable model browser (the same catalog view as the Models tab) plus
+drag-and-drop and up/down controls. **Load benchmark order** snapshots the
+currently eligible models in score order; **Automatic** removes the list and
+resumes live scoring. Routing still applies the preset's context, cost, tool,
+provider-balance and health gates, then tries the first available candidate.
+The optional fail-closed checkbox sets `on_no_match: error` instead of falling
+back to benchmark order.
+
+Weights are irrelevant to an ordered router: when `candidates` is set, the list
+defines the order and weights never reorder it. They only seed **Load benchmark
+order** and rank the fallback when the list is empty (or nothing in it is
+available and fallback is allowed).
 
 **Models → Models** exposes per-alias overrides for input/output cost, context,
 output tokens, canonical group, benchmark rank, capabilities and enabled state.
