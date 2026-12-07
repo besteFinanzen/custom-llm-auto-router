@@ -22,8 +22,26 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from catalog import Model
-from selector import Ranks, blended_cost, context_requirement, effective, eligibility_reason
+from selector import (
+    Ranks,
+    blended_cost,
+    context_requirement,
+    effective,
+    eligibility_reason,
+    score,
+)
 from state import State
+
+# A single neutral weighting gives every model one benchmark score for the
+# inventory UI: it drives the picker's "best first" order and the "sort by
+# benchmark" action, independent of any one preset's tuning.
+_INVENTORY_WEIGHTS = {
+    "aa_intelligence": 0.30,
+    "aa_coding": 0.30,
+    "aa_agentic": 0.20,
+    "oc_retention": 0.10,
+    "oc_popularity": 0.10,
+}
 
 
 @dataclass
@@ -445,6 +463,7 @@ class ModelIndex:
                 self.providers.get(model.provider), "trains_on_data", "unknown")),
             "source": str(getattr(model, "source", "curated") or "curated"),
             "available": bool(available),
+            "score": round(score(model, {"weights": _INVENTORY_WEIGHTS}, self.ranks), 4),
         })
         return {
             "id": model_id,

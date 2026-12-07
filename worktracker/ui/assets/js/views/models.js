@@ -1118,7 +1118,7 @@ async function renderRouterPresets(host, ctx) {
         <span class="muted" data-candidate-summary></span>
         <div class="row" style="gap:6px;margin-left:auto;flex-wrap:wrap">
           <button class="btn sm primary" data-add-candidates ${writable ? "" : "disabled"}>Add models…</button>
-          <button class="btn sm" data-benchmark-order ${writable ? "" : "disabled"}>Load benchmark order</button>
+          <button class="btn sm" data-benchmark-order ${writable ? "" : "disabled"}>Sort by benchmark</button>
           <button class="btn sm" data-auto-order ${writable ? "" : "disabled"}>Automatic</button>
         </div>
       </div>
@@ -1129,7 +1129,7 @@ async function renderRouterPresets(host, ctx) {
       <details style="margin:4px 0 8px">
         <summary class="muted" style="cursor:pointer">Benchmark weights — only used for automatic order and fallback</summary>
         <p class="muted" style="margin:8px 0">An ordered router follows the list above exactly, so these
-          weights never change its order. They only seed <strong>Load benchmark order</strong> and rank the
+          weights never change its order. They only seed <strong>Sort by benchmark</strong> and rank the
           fallback when the list is empty (or when nothing in it is available, unless you fail closed below).</p>
         ${field("Weights (JSON)", `<textarea data-preset-field="weights" style="min-height:70px">${esc(JSON.stringify(preset.weights || {}, null, 0))}</textarea>`)}
       </details>
@@ -1167,14 +1167,25 @@ async function renderRouterPresets(host, ctx) {
       drawCandidates(name);
     });
     node.querySelector("[data-benchmark-order]")?.addEventListener("click", async () => {
+      const current = candidateState[name] || [];
+      if (!current.length) {
+        toast("Add models first, then sort them by benchmark", "err");
+        return;
+      }
+      // Sort only the models already in this router; never reintroduce the rest
+      // of the catalog. Prefer the preset's own benchmark ranking and fall back
+      // to the inventory order for a preset that has not been saved yet.
+      let rank = new Map(choices.map((item, index) => [item.id, index]));
       try {
         const result = await api.get(`/settings/router/presets/${encodeURIComponent(name)}/candidates`);
-        candidateState[name] = (result.candidates || []).map((item) => item.id);
-        drawCandidates(name);
-        toast(`Loaded ${candidateState[name].length} models in benchmark order`, "good");
-      } catch (error) {
-        toast(error.message, "err");
+        rank = new Map((result.candidates || []).map((item, index) => [item.id, index]));
+      } catch {
+        // No server-side ranking yet (unsaved router); keep the inventory order.
       }
+      const position = (id) => (rank.has(id) ? rank.get(id) : Number.MAX_SAFE_INTEGER);
+      candidateState[name] = current.slice().sort((left, right) => position(left) - position(right));
+      drawCandidates(name);
+      toast(`Sorted ${current.length} selected models by benchmark`, "good");
     });
     drawCandidates(name);
   };
