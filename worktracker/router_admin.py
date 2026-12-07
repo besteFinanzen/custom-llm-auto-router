@@ -182,9 +182,15 @@ class RouterOverrides:
             return None
 
     def _applied(self) -> dict[str, Any]:
-        data = load_yaml(self.base.path)
+        try:
+            digest = catalog_digest(self.base.path)
+            data = load_yaml(self.base.path)
+        except OSError:
+            # An unreadable catalog must not take the control plane down; a save
+            # then reports the reason, and the reload surfaces the loader error.
+            return self.base.settings()
         stored = self._stored()
-        if stored and stored["base_digest"] == catalog_digest(self.base.path):
+        if stored and stored["base_digest"] == digest:
             data.update(stored["sections"])
         return data
 
@@ -205,7 +211,10 @@ class RouterOverrides:
 
     def update(self, payload: dict[str, Any]) -> dict[str, Any]:
         stored = self._stored()
-        base_digest = catalog_digest(self.base.path)
+        try:
+            base_digest = catalog_digest(self.base.path)
+        except OSError as exc:
+            raise CatalogAdminError(f"could not read catalog.yaml: {exc}") from exc
         overrides = dict(stored["sections"]) if stored else {}
         if "presets" in payload:
             overrides["presets"] = validate_presets(payload["presets"])
@@ -222,7 +231,11 @@ class RouterOverrides:
 
     def discard(self) -> dict[str, Any]:
         """Drop every stored edit and fall back to the shipped catalog."""
-        self._save({}, catalog_digest(self.base.path))
+        try:
+            digest = catalog_digest(self.base.path)
+        except OSError as exc:
+            raise CatalogAdminError(f"could not read catalog.yaml: {exc}") from exc
+        self._save({}, digest)
         return self.settings()
 
 

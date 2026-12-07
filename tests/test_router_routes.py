@@ -268,6 +268,30 @@ def test_settings_save_failure_surfaces_reason(tmp_path, monkeypatch):
     assert "read-only" in detail
 
 
+def test_unreadable_catalog_reports_reason(tmp_path, monkeypatch):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+    store = _OverridesStore()
+    app.state.wt_store = store
+
+    def unreadable(_path):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr("worktracker.router_admin.catalog_digest", unreadable)
+    overview = _run(app, "GET", "/settings/router",
+                    headers={"authorization": "Bearer read"})
+    # The overview still answers, showing the shipped defaults.
+    assert overview.status_code == 200
+    assert "low" in overview.json()["presets"]
+
+    response = _run(app, "PUT", "/settings/router/settings", headers=auth, json={
+        "blocklist": ["fake/one"],
+    })
+    assert response.status_code == 400
+    assert "could not read catalog.yaml" in response.json()["detail"]
+    assert store.router_overrides() is None
+
+
 def test_modelsdev_catalog_and_prefill(tmp_path, monkeypatch):
     write_snapshot(tmp_path / "models_dev.json", {
         "acme": {
