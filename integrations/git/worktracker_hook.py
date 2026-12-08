@@ -23,6 +23,11 @@ read and the installer therefore fall back to the shared location resolved from
 `git rev-parse --git-common-dir`, so one credential covers the main checkout and
 every worktree of the same repository.
 
+This covers the default layout only: a repository that sets `core.hooksPath` runs
+its hooks elsewhere, and `install` still writes to the repository's shared hooks
+directory. An already-installed payload is a verbatim copy, so re-run `install`
+after upgrading this file to pick up changes.
+
 Only stdlib is used, so the installer can drop this single file anywhere.
 """
 from __future__ import annotations
@@ -69,7 +74,7 @@ def git_common_dir(cwd: str | None = None) -> pathlib.Path | None:
     """Shared git directory for this repository, or ``None`` if unknown.
 
     For the main checkout this equals ``git_dir``; for a linked worktree it is the
-    ``.git`` directory the worktrees share, which is where hooks actually run from
+    ``.git`` directory the worktrees share, which is where hooks normally run from
     and where the shared ``worktracker.env`` belongs.
     """
     out = ""
@@ -86,14 +91,19 @@ def git_common_dir(cwd: str | None = None) -> pathlib.Path | None:
     path = pathlib.Path(out)
     if path.is_absolute():
         return path
-    return (pathlib.Path(cwd) if cwd else pathlib.Path.cwd()) / path
+    base = pathlib.Path(cwd) if cwd else pathlib.Path.cwd()
+    return (base / path).resolve()
 
 
 def parse_env(path: pathlib.Path) -> dict[str, str]:
     values: dict[str, str] = {}
-    if not path.exists():
+    try:
+        text = path.read_text()
+    except OSError:
+        # Missing, unreadable or a broken symlink: callers treat this as an
+        # unconfigured hook rather than failing the commit or the status command.
         return values
-    for line in path.read_text().splitlines():
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -113,10 +123,13 @@ def tracker_config(cwd: str | None = None) -> dict[str, str]:
     if not all(values.get(k) for k in keys):
         # A linked worktree has its own GIT_DIR with no worktracker.env, so fill
         # any gap from the credential shared in the repository's common git dir.
+        # A key that is present but empty counts as a gap, matching the trigger
+        # above; a file with a real value still wins.
         common = git_common_dir(cwd)
         if common is not None and common != gd:
             for key, value in parse_env(common / "worktracker.env").items():
-                values.setdefault(key, value)
+                if not values.get(key):
+                    values[key] = value
     values.update({k: v for k, v in os.environ.items() if k.startswith("WORKTRACKER_")})
     url = os.environ.get("WORKTRACKER_URL") or values.get("WORKTRACKER_URL", "")
     token = os.environ.get("WORKTRACKER_TOKEN") or values.get("WORKTRACKER_TOKEN", "")

@@ -571,3 +571,45 @@ def test_main_commands(repo, server, capsys, monkeypatch, tmp_path):
     assert hook.main(["hook", "install", "--url", url, "--token", "bad",
                       "--no-prompt"]) == 0
     assert "credential check failed" in capsys.readouterr().out
+
+
+def test_common_dir_without_path_format_falls_back(repo, worktree, monkeypatch):
+    """git < 2.31 has no --path-format: resolve the cwd-relative form instead."""
+    real = hook.git
+
+    def old_git(*args: str, cwd: str | None = None) -> str:
+        if "--path-format=absolute" in args:
+            raise RuntimeError("unknown option: --path-format (git < 2.31)")
+        return real(*args, cwd=cwd)
+
+    monkeypatch.setattr(hook, "git", old_git)
+    assert hook.git_common_dir(str(repo)) == hook.git_dir(str(repo))
+    assert hook.git_common_dir(str(worktree)) == hook.git_dir(str(repo))
+
+
+def test_worktree_empty_value_inherits_shared_credential(repo, worktree, monkeypatch):
+    """A key present but empty is a gap: the shared value must still be used."""
+    monkeypatch.delenv("WORKTRACKER_URL", raising=False)
+    monkeypatch.delenv("WORKTRACKER_TOKEN", raising=False)
+    monkeypatch.delenv("WORKTRACKER_DEVICE", raising=False)
+    write_env(repo, "http://shared:1", token="shared-token", device="shared-device")
+    (hook.git_dir(str(worktree)) / "worktracker.env").write_text(
+        "WORKTRACKER_URL=http://private:1\nWORKTRACKER_TOKEN=\n")
+    config = hook.tracker_config(str(worktree))
+    assert config["url"] == "http://private:1"  # an explicit value still wins
+    assert config["token"] == "shared-token"
+    assert config["device"] == "shared-device"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+def test_unreadable_env_file_is_treated_as_unconfigured(repo, monkeypatch):
+    monkeypatch.delenv("WORKTRACKER_URL", raising=False)
+    monkeypatch.delenv("WORKTRACKER_TOKEN", raising=False)
+    monkeypatch.delenv("WORKTRACKER_DEVICE", raising=False)
+    path = write_env(repo, "http://h:1")
+    path.chmod(0)
+    try:
+        config = hook.tracker_config(str(repo))
+    finally:
+        path.chmod(0o600)
+    assert config == {"url": "", "token": "", "device": hook.default_device()}
