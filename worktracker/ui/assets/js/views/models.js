@@ -1245,6 +1245,7 @@ async function renderRouterPresets(host, ctx) {
   const presetCard = (name, preset) => `<div class="card pad" data-preset="${attr(name)}">
       <div class="row" style="margin-bottom:10px"><h2 class="mono">${esc(name)}</h2>
         <span class="pill" data-candidate-badge>${(candidateState[name] || []).length ? `${candidateState[name].length} ordered` : "benchmark order"}</span>
+        <button class="btn sm" data-rename-preset="${attr(name)}" ${writable ? "" : "disabled"}>Rename</button>
         <button class="btn sm danger" data-remove-preset="${attr(name)}" ${writable ? "" : "disabled"}>Remove</button></div>
       <div class="field-row">
         ${field("Max blended $/1M", `<input data-preset-field="max_cost" type="number" step="0.01" value="${attr(preset.max_cost ?? "")}">`)}
@@ -1301,6 +1302,53 @@ async function renderRouterPresets(host, ctx) {
     });
   };
 
+  // Persists every router card, the policy fields and the blocklist in one
+  // request. Shared by the Save button and by Rename, which stores the current
+  // edits first so the rename operates on durable state rather than a draft.
+  const saveRouterSettings = async ({ reload = true } = {}) => {
+    const output = {};
+    try {
+      captureFields();
+    } catch (error) {
+      toast(error.message, "err");
+      return false;
+    }
+    host.querySelectorAll("[data-preset]").forEach((node) => {
+      const name = node.dataset.preset;
+      const preset = { ...(presets[name] || {}) };
+      const candidates = candidateState[name] || [];
+      if (candidates.length) preset.candidates = candidates.slice();
+      else delete preset.candidates;
+      if (node.querySelector("[data-on-no-match]")?.checked) preset.on_no_match = "error";
+      else delete preset.on_no_match;
+      output[name] = preset;
+    });
+    host.querySelectorAll("[data-policy-field]").forEach((input) => {
+      if (input.value === "") return;
+      // Only numeric inputs are coerced; text fields such as the canonical
+      // fallback preset name must stay strings (Number("medium") would be NaN).
+      policy[input.dataset.policyField] = input.type === "number"
+        ? Number(input.value)
+        : input.value.trim();
+    });
+    host.querySelectorAll("[data-policy-flag]").forEach((input) => {
+      policy[input.dataset.policyFlag] = input.checked;
+    });
+    policy.discovery = { ...(policy.discovery || {}), enabled: host.querySelector("[data-policy-discovery]").checked };
+    const blocklist = host.querySelector("#blocklist-text").value.split("\n").map((line) => line.trim()).filter(Boolean);
+    try {
+      await api.put("/settings/router/settings", { presets: output, policy, blocklist });
+    } catch (error) {
+      toast(error.message, "err");
+      return false;
+    }
+    if (reload) {
+      toast("Router settings saved and reloaded", "good");
+      ctx.reload();
+    }
+    return true;
+  };
+
   const bindCard = (node) => {
     const name = node.dataset.preset;
     node.querySelector("[data-add-candidates]")?.addEventListener("click", () => openAddModels(name));
@@ -1351,6 +1399,48 @@ async function renderRouterPresets(host, ctx) {
 
   const bindCards = () => {
     host.querySelectorAll("[data-preset]").forEach(bindCard);
+    host.querySelectorAll("[data-rename-preset]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const current = button.dataset.renamePreset;
+        modal({
+          title: `Rename ${current}`,
+          subtitle: "Candidates, weights, cost ceiling and every other setting move to the new name.",
+          body: (() => {
+            const wrap = el("div");
+            wrap.append(fieldNode("New name", el("input", { id: "rename-preset-name", value: current })));
+            wrap.append(el("p", { class: "muted", text: "Job profiles that used this router are repointed to the new name as well." }));
+            return wrap;
+          })(),
+          actions: [{ label: "Cancel" }, {
+            label: "Rename", class: "primary", onClick: async (dialog) => {
+              const next = dialog.querySelector("#rename-preset-name").value.trim();
+              if (next === current) return true;
+              if (!/^[a-z0-9][a-z0-9_-]*$/.test(next)) {
+                toast("Use lowercase letters, digits, _ or -", "err");
+                return false;
+              }
+              if (presets[next]) {
+                toast("A router with that name already exists", "err");
+                return false;
+              }
+              // Persist any draft edits first: the rename moves stored state.
+              if (!(await saveRouterSettings({ reload: false }))) return false;
+              try {
+                await api.post(
+                  `/settings/router/presets/${encodeURIComponent(current)}/rename`,
+                  { name: next },
+                );
+              } catch (error) {
+                toast(error.message, "err");
+                return false;
+              }
+              toast(`Router renamed to ${next}`, "good");
+              ctx.reload();
+            },
+          }],
+        });
+      });
+    });
     host.querySelectorAll("[data-remove-preset]").forEach((button) => {
       button.addEventListener("click", () => {
         try { captureFields(); } catch { toast("Preset weights must be valid JSON", "err"); return; }
@@ -1435,53 +1525,8 @@ async function renderRouterPresets(host, ctx) {
     toast("Catalogue edits reset to the shipped defaults", "ok");
     ctx.reload();
   });
-  host.querySelector("#save-router-settings")?.addEventListener("click", async () => {
-    const output = {};
-    let captureError = null;
-    try {
-      captureFields();
-    } catch (error) {
-      captureError = error;
-    }
-    if (captureError) {
-      toast(captureError.message, "err");
-      return;
-    }
-    try {
-      host.querySelectorAll("[data-preset]").forEach((node) => {
-        const name = node.dataset.preset;
-        const preset = { ...(presets[name] || {}) };
-        const candidates = candidateState[name] || [];
-        if (candidates.length) preset.candidates = candidates.slice();
-        else delete preset.candidates;
-        if (node.querySelector("[data-on-no-match]").checked) preset.on_no_match = "error";
-        else delete preset.on_no_match;
-        output[name] = preset;
-      });
-    } catch (error) {
-      toast("An unexpected error occurred while saving presets", "err");
-      return;
-    }
-    host.querySelectorAll("[data-policy-field]").forEach((input) => {
-      if (input.value === "") return;
-      // Only numeric inputs are coerced; text fields such as the canonical
-      // fallback preset name must stay strings (Number("medium") would be NaN).
-      policy[input.dataset.policyField] = input.type === "number"
-        ? Number(input.value)
-        : input.value.trim();
-    });
-    host.querySelectorAll("[data-policy-flag]").forEach((input) => {
-      policy[input.dataset.policyFlag] = input.checked;
-    });
-    policy.discovery = { ...(policy.discovery || {}), enabled: host.querySelector("[data-policy-discovery]").checked };
-    const blocklist = host.querySelector("#blocklist-text").value.split("\n").map((line) => line.trim()).filter(Boolean);
-    try {
-      await api.put("/settings/router/settings", { presets: output, policy, blocklist });
-      toast("Router settings saved and reloaded", "good");
-      ctx.reload();
-    } catch (error) {
-      toast(error.message, "err");
-    }
+  host.querySelector("#save-router-settings")?.addEventListener("click", () => {
+    saveRouterSettings();
   });
 }
 

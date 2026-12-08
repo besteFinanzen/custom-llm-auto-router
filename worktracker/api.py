@@ -1301,6 +1301,29 @@ async def list_unassigned_usage(request: Request, days: int = 30, limit: int = 2
     return _redact(request, {"usage": rows})
 
 
+@router.post("/usage/assign", dependencies=[Depends(Auth("editor"))])
+async def assign_usage_bulk(request: Request):
+    """Assign many stored, unassigned usage events to one project at once."""
+    body = await _json(request)
+    if not isinstance(body, Mapping):
+        raise HTTPException(400, "body must be an object")
+    project_key = str(body.get("project_key") or body.get("project") or "").strip()
+    if not project_key:
+        raise HTTPException(400, "project_key is required")
+    event_ids = body.get("event_ids")
+    if not isinstance(event_ids, list):
+        raise HTTPException(400, "event_ids must be a list of usage event ids")
+    try:
+        result = await _run(_store(request).assign_usage_projects,
+                            event_ids, project_key)
+    except Exception as exc:
+        raise _bad(exc) from exc
+    gate = getattr(request.app.state, "wt_budget_gate", None)
+    if gate:
+        gate.invalidate()
+    return _redact(request, result)
+
+
 @router.patch("/usage/{event_id}", dependencies=[Depends(Auth("editor"))])
 async def assign_usage(event_id: str, request: Request):
     """Assign a stored, unassigned usage event to a project."""

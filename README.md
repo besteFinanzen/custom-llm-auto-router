@@ -284,16 +284,17 @@ number drills down:
 | `/live` | What is happening this minute? Request feed, active sessions, last-hour chart, per-session inspector and missing-project assignment. |
 | `/spend` | Where did the money go? Range and group-by controls (project, model, provider, kind, device, tool, branch, job, day), cumulative chart, project × model matrix, time split. |
 | `/projects`, `/p?key=…` | Per-project overview, individual Requests tab, commits, features and budgets, with daily/weekly/monthly chart buckets; read-only share links. |
-| `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding, custom ordered routers, presets/policy/blocklist, catalog editing and benchmarks. |
+| `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding, renameable custom ordered routers, presets/policy/blocklist, catalog editing and benchmarks. |
 | `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup/unassigned-request correction and runtime/refresh. |
 | `/share/<token>` | Public, read-only project summary with weekly and monthly intervals plus spend by feature. |
 
 Accepted requests stored without a project can be corrected from **Settings →
-Attribution → Unassigned requests** or the Live request inspector. This updates
-only `usage_events.project_id` and refreshes budget caches; measured usage is
-unchanged. Requests rejected before upstream execution have no usage row and
-therefore cannot be assigned retroactively. A project's **Requests** tab lists
-its individual usage rows and opens token/latency/session details.
+Attribution → Unassigned requests** — one at a time or in bulk — or the Live
+request inspector. This updates only `usage_events.project_id` and refreshes
+budget caches; measured usage is unchanged. Requests rejected before upstream
+execution have no usage row and therefore cannot be assigned retroactively. A
+project's **Requests** tab lists its individual usage rows and opens
+token/latency/session details.
 
 The time range is a control, not a page (`?range=live|today|7d|30d|90d|all`), so
 links keep their context. The first visit asks you to create the single owner

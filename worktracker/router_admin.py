@@ -322,6 +322,74 @@ class RouterOverrides:
         self._store_sections(overrides)
         return self.settings()
 
+    def rename_preset(self, old: str, new: str) -> dict[str, Any]:
+        """Rename a preset in place, keeping its settings and references.
+
+        The stored preset map keeps the same record under the new key, policy
+        fallbacks that named the old key are repointed, and job profiles that
+        referenced it are updated in the tracker store. A collision or unknown
+        name is rejected before anything is written.
+        """
+        old = str(old or "").strip()
+        new = str(new or "").strip()
+        if not _PRESET_NAME.match(new):
+            raise CatalogAdminError(
+                "preset names must be lowercase letters, digits, '-' or '_'")
+        data = self._applied()
+        presets = dict(data.get("presets") or {})
+        if old not in presets:
+            raise CatalogAdminError(f"unknown preset {old}")
+        if new == old:
+            return self.settings()
+        if new in presets:
+            raise CatalogAdminError(f"preset {new} already exists")
+        # Move the *stored* record, not the merged view. The presets section
+        # replaces the shipped one wholesale, so writing the merged map here
+        # would snapshot every shipped preset into the overrides and freeze them
+        # against future catalog.yaml updates.
+        try:
+            digest = catalog_digest(self.base.path)
+        except OSError as exc:
+            raise CatalogAdminError(f"could not read catalog.yaml: {exc}") from exc
+        stored = self._stored()
+        if stored is None:
+            raise CatalogAdminError(
+                f"preset {old} ships with catalog.yaml and cannot be renamed here; "
+                "create your own router instead")
+        if stored["base_digest"] != digest:
+            # Stale sections belong to another catalog; storing them now would
+            # silently promote them by re-stamping the digest.
+            raise CatalogAdminError(
+                "stored router edits do not match this catalog; save the router "
+                "settings first, then rename it")
+        overrides = dict(stored["sections"])
+        stored_presets = overrides.get("presets")
+        if not isinstance(stored_presets, dict) or old not in stored_presets:
+            raise CatalogAdminError(
+                f"preset {old} ships with catalog.yaml and cannot be renamed here; "
+                "create your own router instead")
+        stored_presets = dict(stored_presets)
+        stored_presets[new] = stored_presets.pop(old)
+        overrides["presets"] = stored_presets
+        policy = dict(data.get("policy") or {})
+        repointed = False
+        for field in ("canonical_fallback_preset", "aux_preset"):
+            if policy.get(field) == old:
+                policy[field] = new
+                repointed = True
+        if repointed:
+            overrides["policy"] = validate_policy(policy)
+        self._store_sections(overrides)
+        rename = getattr(self.store, "rename_job_preset", None)
+        if callable(rename):
+            try:
+                rename(old, new)
+            except Exception:
+                # Job profiles are advisory metadata; a tracker hiccup must not
+                # roll back the router rename itself.
+                pass
+        return self.settings()
+
     def set_provider_balance(self, provider_id: str, balance: Any) -> dict[str, Any]:
         """Store a provider's balance cap, merging into any existing patch."""
         validated = validate_provider_balance(balance)

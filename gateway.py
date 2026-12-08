@@ -411,7 +411,10 @@ class Runtime:
             self.budget = RemoteBudgetClient(
                 self.remote_url, self.remote_token,
                 fail_closed=self.wt_settings.budget_fail_closed)
-        self._refresh_models()
+        # The initial catalog load above happens before PostgreSQL is available.
+        # Reload now so durable custom routers and other stored edits are visible
+        # immediately after a process restart, not only after a manual reload.
+        self.reload()
 
     def _refresh_models(self) -> None:
         if (self.catalog.policy.get("discovery") or {}).get("enabled", True):

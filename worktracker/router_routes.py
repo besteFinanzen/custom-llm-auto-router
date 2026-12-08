@@ -268,6 +268,34 @@ async def preset_candidates(name: str, request: Request):
     return {"preset": name, "candidates": out, "count": len(out)}
 
 
+@router.post("/settings/router/presets/{name}/rename",
+             dependencies=[Depends(_auth("admin"))])
+async def rename_preset(name: str, request: Request):
+    """Rename a router, keeping its candidates, weights and caps under the new id."""
+    _require_all(request)
+    payload = await _body(request)
+    new = str(payload.get("name") or "").strip()
+    store = getattr(request.app.state, "wt_store", None)
+    if store is None:
+        raise HTTPException(409, "no tracker store to rename a preset; edit catalog.yaml instead")
+    previous = store.router_overrides()
+    admin = RouterOverrides(RouterAdmin(_path(request)), store)
+    try:
+        admin.rename_preset(name, new)
+    except CatalogAdminError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    try:
+        _reload(request)
+    except HTTPException:
+        # A rename the runtime will not load must not linger: put the stored
+        # edits back exactly as they were before the attempt.
+        if previous is not None:
+            store.save_router_overrides(previous["sections"], catalog_digest(_path(request)))
+        _reload_quietly(request)
+        raise
+    return {"ok": True, "preset": new}
+
+
 @router.put("/settings/router/settings",
             dependencies=[Depends(_auth("admin"))])
 async def router_settings(request: Request):

@@ -104,13 +104,14 @@ Attribution mode is set with `TRACKER_ATTRIBUTION_MODE`:
 Accepted requests whose stored `project_id` is empty appear under **Settings →
 Attribution → Unassigned requests** (last 30 days). Select a project there, or
 open an unassigned row in the Live request inspector and use **Assign project**.
-The correction updates only `usage_events.project_id`; token counts, cost,
-latency and all other usage fields remain unchanged. It also invalidates the
-router's budget-check cache. Requests rejected in `enforce` mode never reach the
-gateway and have no usage row, so they appear only in the rejected list and
-cannot be assigned. A project's **Requests** tab lists its individual requests,
-newest first, with model, branch, tokens, cost, latency and outcome; selecting a
-row opens session, job, device and timing details.
+Tick several rows (or **Select all**) and pick one project to assign the whole
+batch in a single request. The correction updates only `usage_events.project_id`;
+token counts, cost, latency and all other usage fields remain unchanged. It also
+invalidates the router's budget-check cache. Requests rejected in `enforce` mode
+never reach the gateway and have no usage row, so they appear only in the rejected
+list and cannot be assigned. A project's **Requests** tab lists its individual
+requests, newest first, with model, branch, tokens, cost, latency and outcome;
+selecting a row opens session, job, device and timing details.
 
 ## Data model
 
@@ -415,6 +416,12 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `DELETE /settings/router/overrides` (drop every stored edit and fall back to
   the shipped defaults),
   `GET /settings/router/presets/{name}/candidates` (current benchmark order),
+  `POST /settings/router/presets/{name}/rename` with `{name}` (moves a custom
+  router to a new key with all of its settings, repoints the policy presets that
+  referenced it and any job profile that used it, and reloads the runtime; an
+  unknown source, a taken target or an illegal name is a 400, and a rename the
+  loader rejects is rolled back as a 500; it needs a tracker store, without one
+  the call answers 409 because the shipped file stays read-only),
   `GET /settings/router/catalog[/{id}]`
   (models.dev picker/prefill), provider `POST/PUT/DELETE
   /settings/router/providers`, write-only `PUT/DELETE .../{id}/key`, legacy

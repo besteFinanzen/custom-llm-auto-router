@@ -679,9 +679,10 @@ async function renderAttribution(host, ctx) {
   });
   const unassignedRows = unassigned.usage || [];
   const unassignedTable = table({
-    columns: [{ label: "When" }, { label: "Model" }, { label: "Tokens", num: true },
+    columns: [{ label: "Pick" }, { label: "When" }, { label: "Model" }, { label: "Tokens", num: true },
       { label: "Cost", num: true }, { label: "Correct project" }, { label: "" }],
     rows: unassignedRows.map((row) => [
+      `<input type="checkbox" class="unassigned-pick" value="${attr(row.id)}" aria-label="Select this request">`,
       `<span class="muted">${dateTime(row.ts)}</span>`,
       `<div class="stack" style="gap:1px"><span class="mono">${esc(row.model || "—")}</span>
         <span class="sub">${esc(row.provider || "—")}</span></div>`,
@@ -693,6 +694,21 @@ async function renderAttribution(host, ctx) {
     compact: true,
     empty: empty({ title: "Every request has a project", sub: "Stored usage from the last 30 days is fully attributed." }),
   });
+  // Bulk correction: one project picker for every ticked row. Storing the same
+  // attribution per row would mean one click per request, which is hopeless
+  // after a client was configured without headers for a week.
+  const bulkBar = unassignedRows.length ? `
+    <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+      <label class="row" style="gap:6px">
+        <input type="checkbox" id="unassigned-all" aria-label="Select all unassigned requests">
+        <span class="muted">Select all ${integer(unassignedRows.length)}</span>
+      </label>
+      <select id="unassigned-project" aria-label="Project for selected requests"
+        ${assignableProjects.length ? "" : "disabled"}>${projectOptions}</select>
+      <button class="btn sm primary" id="assign-selected" disabled
+        ${assignableProjects.length ? "" : "disabled"}>Assign selected</button>
+      <span class="muted" id="assign-selected-count">Nothing selected</span>
+    </div>` : "";
   host.innerHTML = `
   <div class="stat-grid">
     ${stat({ label: "Mode", value: esc(config.attribution_mode), sub: config.attribution_mode === "enforce" ? "missing headers are rejected" : "missing headers are recorded" })}
@@ -714,14 +730,70 @@ async function renderAttribution(host, ctx) {
   </div>
   <div style="margin-top:16px">${card({ title: "Unassigned requests",
     meta: `${unassignedRows.length} awaiting correction`,
-    body: unassignedTable.html, flush: true,
+    body: `${bulkBar}${unassignedTable.html}`, flush: true,
     note: assignableProjects.length
-      ? "Assigning a request changes only its project attribution; tokens, cost, latency and the original event remain unchanged. A link to Live’s request inspector offers the same control."
+      ? "Assigning a request changes only its project attribution; tokens, cost, latency and the original event remain unchanged. Tick several rows to assign them all at once. A link to Live’s request inspector offers the same control."
       : "Create a project first, then return here to assign its missing requests." })}</div>
   <div style="margin-top:16px">${card({ title: "Missing attribution",
     actions: (rejected.rejected || []).length
       ? `<button class="btn sm danger" id="clear-rejected">Clear list</button>` : "",
     body: rejectedTable.html, flush: true })}</div>`;
+  // --- bulk assignment -----------------------------------------------------
+  const picks = [...host.querySelectorAll(".unassigned-pick")];
+  const bulkButton = host.querySelector("#assign-selected");
+  const bulkProject = host.querySelector("#unassigned-project");
+  const bulkCount = host.querySelector("#assign-selected-count");
+  const bulkAll = host.querySelector("#unassigned-all");
+  const refreshBulk = () => {
+    const chosen = picks.filter((input) => input.checked);
+    if (bulkButton) bulkButton.disabled = !chosen.length || !bulkProject?.value;
+    if (bulkCount) {
+      bulkCount.textContent = chosen.length
+        ? `${chosen.length} selected`
+        : "Nothing selected";
+    }
+    if (bulkAll) {
+      bulkAll.checked = picks.length > 0 && chosen.length === picks.length;
+      bulkAll.indeterminate = chosen.length > 0 && chosen.length < picks.length;
+    }
+  };
+  picks.forEach((input) => input.addEventListener("change", refreshBulk));
+  bulkAll?.addEventListener("change", () => {
+    picks.forEach((input) => { input.checked = bulkAll.checked; });
+    refreshBulk();
+  });
+  bulkProject?.addEventListener("change", () => {
+    // A chosen bulk target also fills the rows left on the table, so a second
+    // pass over the same batch never needs the picker again.
+    if (!bulkProject.value) return;
+    host.querySelectorAll("[data-project-for]").forEach((picker) => {
+      if (!picker.value) picker.value = bulkProject.value;
+    });
+    refreshBulk();
+  });
+  bulkButton?.addEventListener("click", async () => {
+    const eventIds = picks.filter((input) => input.checked).map((input) => input.value);
+    if (!eventIds.length) { toast("Select at least one request", "err"); return; }
+    if (!bulkProject?.value) { toast("Choose a project first", "err"); return; }
+    bulkButton.disabled = true;
+    picks.forEach((input) => { input.disabled = true; });
+    try {
+      const result = await api.post("/usage/assign", {
+        event_ids: eventIds,
+        project_key: bulkProject.value,
+      });
+      const skipped = integer(result.skipped || 0);
+      toast(`Assigned ${integer(result.assigned)} request${result.assigned === 1 ? "" : "s"}`
+        + (result.skipped ? ` · ${skipped} already had a project` : ""), "good");
+      if (ctx?.reload) ctx.reload(); else await renderAttribution(host, ctx);
+    } catch (error) {
+      toast(error.message, "err");
+      picks.forEach((input) => { input.disabled = false; });
+      refreshBulk();
+    }
+  });
+  refreshBulk();
+
   host.querySelectorAll("[data-assign-id]").forEach((button) => {
     button.addEventListener("click", async () => {
       const eventId = button.dataset.assignId;

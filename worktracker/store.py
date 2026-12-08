@@ -1762,6 +1762,22 @@ class TrackerStore:
             cur = self._conn.execute("DELETE FROM tracker_job_profiles WHERE name = %s", (name,))
             return cur.rowcount > 0
 
+    def rename_job_preset(self, old: str, new: str) -> int:
+        """Repoint job profiles at a preset's new name after a rename.
+
+        Only the profile's base preset changes; scores, weights and caps stay
+        as they were. Returns how many profiles were updated.
+        """
+        old = str(old or "").strip()
+        new = str(new or "").strip()
+        if not old or not new or old == new:
+            return 0
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE tracker_job_profiles SET base_preset = %s, updated_at = now() "
+                "WHERE base_preset = %s", (new, old))
+            return cur.rowcount
+
     # ------------------------------------------------------------------ presence
     def upsert_presence(self, payload: Mapping) -> dict:
         session = str(payload.get("session") or payload.get("session_id") or "unknown")
@@ -2575,6 +2591,50 @@ class TrackerStore:
         return {
             "ok": True,
             "event": {"id": str(row["id"]), "project_id": row["project_id"]},
+            "project": {"key": project["key"],
+                        "display_name": project.get("display_name")},
+        }
+
+    def assign_usage_projects(self, event_ids: list[str], project_key: str) -> dict:
+        """Attach many stored, still-unassigned usage events to one project.
+
+        The bulk form of :meth:`assign_usage_project`: a single statement moves
+        every selected event, and only ``project_id`` changes so tokens, cost,
+        latency and the rest of each record stay immutable.  Ids that are unknown
+        or already carry a project are reported as ``skipped`` rather than
+        failing the batch, so a stale list in the UI cannot undo a good assign.
+        """
+        key = (project_key or "").strip()
+        if not key:
+            raise ValueError("project_key is required")
+        if not isinstance(event_ids, (list, tuple)):
+            raise ValueError("event_ids must be a list of usage event ids")
+        wanted: list[uuid.UUID] = []
+        seen: set[uuid.UUID] = set()
+        for raw in event_ids:
+            try:
+                eid = uuid.UUID(str(raw))
+            except (TypeError, ValueError, AttributeError) as exc:
+                raise ValueError(f"invalid usage event id: {raw}") from exc
+            if eid not in seen:
+                seen.add(eid)
+                wanted.append(eid)
+        if not wanted:
+            raise ValueError("select at least one usage event")
+        if len(wanted) > 500:
+            raise ValueError("at most 500 usage events can be assigned at once")
+        project = self.resolve_project(key)
+        rows = self._fetchall(
+            """UPDATE usage_events SET project_id = %s
+               WHERE id = ANY(%s) AND project_id IS NULL
+               RETURNING id""",
+            (project["key"], wanted))
+        assigned = [str(row["id"]) for row in rows]
+        return {
+            "ok": True,
+            "assigned": len(assigned),
+            "skipped": len(wanted) - len(assigned),
+            "event_ids": assigned,
             "project": {"key": project["key"],
                         "display_name": project.get("display_name")},
         }

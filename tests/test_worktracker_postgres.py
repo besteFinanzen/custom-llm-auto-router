@@ -248,8 +248,16 @@ def test_heartbeats_presence_jobs_and_time_breakdown(store):
         "entity": "a.py", "is_write": True,
         "metadata": {"prompt": "never stored", "safe": "kept"},
     })
+    # Ten minutes after the heartbeat, but never past the end of the tracker's
+    # local day: presence and the "today" aggregates key on the local calendar
+    # date, so running this test in the last ten minutes before midnight would
+    # otherwise legitimately exclude the event.
+    local_now = now.astimezone(store.settings.tz)
+    usage_ts = min(now + dt.timedelta(minutes=10),
+                   dt.datetime.combine(local_now.date(), dt.time(23, 59, 59),
+                                       tzinfo=store.settings.tz))
     store.record_usage_event(_usage("77777777-7777-7777-7777-777777777777",
-                                    ts=(now + dt.timedelta(minutes=10)).isoformat(),
+                                    ts=usage_ts.isoformat(),
                                     latency_ms=600000, cost=3.0))
 
     heat = store.heatmap(days=1, project_key=PROJECT)
@@ -632,3 +640,65 @@ def test_usage_rows_listing_assignment_and_pagination(store):
         store.assign_usage_project("00000000-0000-0000-0000-000000000000", PROJECT)
     with pytest.raises(KeyError):
         store.assign_usage_project("not-a-uuid", PROJECT)
+
+
+def test_assign_usage_projects_moves_only_attribution(store):
+    now = dt.datetime.now(dt.timezone.utc)
+    free = [f"b0000000-0000-0000-0000-00000000000{n}" for n in (1, 2, 3)]
+    for offset, event_id in enumerate(free):
+        store.record_usage_event(_usage(
+            event_id, project_id=None, ts=(now - dt.timedelta(minutes=offset)).isoformat(),
+            cost=0.5 + offset, latency_ms=100 + offset, tokens_in=10, tokens_out=5))
+    taken = "b0000000-0000-0000-0000-000000000009"
+    store.record_usage_event(_usage(taken, ts=now.isoformat(), cost=7.0))
+
+    before = {row["id"]: store._fetchone(
+        "SELECT tokens_in, tokens_out, cost_usd, latency_ms, ts, outcome FROM usage_events "
+        "WHERE id = %s", (uuid.UUID(row["id"]),)) for row in store.unassigned_usage(days=30)}
+
+    result = store.assign_usage_projects(free + [free[0], taken,
+                                                "00000000-0000-0000-0000-000000000000"],
+                                         "path:/repo/bulk")
+    assert result["ok"] is True
+    assert result["assigned"] == 3 and result["skipped"] == 2
+    assert sorted(result["event_ids"]) == sorted(free)
+    assert result["project"]["key"] == "path:/repo/bulk"
+
+    assert store.unassigned_usage(days=30) == []
+    moved = store.usage_events(result["project"]["key"], days=30)
+    assert {row["id"] for row in moved} == set(free)
+    for row in moved:
+        assert row["project_id"] == result["project"]["key"]
+        # Immutability: every measured field is byte-for-byte what it was.
+        after = store._fetchone(
+            "SELECT tokens_in, tokens_out, cost_usd, latency_ms, ts, outcome FROM usage_events "
+            "WHERE id = %s", (uuid.UUID(row["id"]),))
+        assert after == before[row["id"]]
+    # The already attributed row kept its own project.
+    assert [row["id"] for row in store.usage_events(PROJECT, days=30)] == [taken]
+
+    with pytest.raises(ValueError, match="project_key"):
+        store.assign_usage_projects(free, "  ")
+    with pytest.raises(ValueError, match="at least one"):
+        store.assign_usage_projects([], PROJECT)
+    with pytest.raises(ValueError, match="invalid usage event id"):
+        store.assign_usage_projects(["not-a-uuid"], PROJECT)
+    with pytest.raises(ValueError, match="list"):
+        store.assign_usage_projects("b0000000-0000-0000-0000-000000000001", PROJECT)
+    with pytest.raises(ValueError, match="500"):
+        store.assign_usage_projects(
+            [str(uuid.UUID(int=n)) for n in range(501)], PROJECT)
+
+
+def test_rename_job_preset_repoints_profiles(store):
+    store.upsert_job({"name": "review", "base_preset": "free-and-good"})
+    store.upsert_job({"name": "docs", "base_preset": "medium"})
+
+    assert store.rename_job_preset("free-and-good", "cheap") == 1
+    assert store.get_job("review")["base_preset"] == "cheap"
+    assert store.get_job("docs")["base_preset"] == "medium"
+    # Nothing to do: unknown source, and a no-op rename.
+    assert store.rename_job_preset("free-and-good", "cheap") == 0
+    assert store.rename_job_preset("cheap", "cheap") == 0
+    assert store.rename_job_preset("", "cheap") == 0
+

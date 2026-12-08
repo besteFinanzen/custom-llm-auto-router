@@ -200,6 +200,7 @@ class _OverridesStore:
 
     def __init__(self):
         self.row = None
+        self.renamed: list[tuple[str, str]] = []
 
     def router_overrides(self):
         return None if self.row is None else {"sections": dict(self.row[0]),
@@ -207,6 +208,10 @@ class _OverridesStore:
 
     def save_router_overrides(self, sections, base_digest):
         self.row = (dict(sections), base_digest)
+
+    def rename_job_preset(self, old, new):
+        self.renamed.append((old, new))
+        return 0
 
 
 def test_settings_saved_as_overrides_without_writing_catalog(tmp_path):
@@ -245,6 +250,112 @@ def test_discard_overrides_falls_back_to_shipped_catalog(tmp_path):
     overview = _run(app, "GET", "/settings/router",
                     headers={"authorization": "Bearer read"}).json()
     assert overview["presets"]["low"]["max_cost"] == 0
+
+
+def test_preset_rename_keeps_settings_and_repoints_references(tmp_path):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+    store = _OverridesStore()
+    app.state.wt_store = store
+    store.save_router_overrides({
+        "presets": {
+            "low": {"max_cost": 0, "min_context": 0},
+            "fast": {"max_cost": 0.2, "min_context": 200000, "require_tools": True,
+                     "weights": {"aa_coding": 0.5}, "candidates": ["fake/one"],
+                     "on_no_match": "error"},
+        },
+        "policy": {"max_failovers": 5, "canonical_fallback_preset": "fast"},
+    }, catalog_digest(tmp_path / "catalog.yaml"))
+    before = (tmp_path / "catalog.yaml").read_bytes()
+
+    renamed = _run(app, "POST", "/settings/router/presets/fast/rename", headers=auth,
+                   json={"name": "cheap"})
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json() == {"ok": True, "preset": "cheap"}
+    # The shipped catalog stays byte-for-byte identical.
+    assert (tmp_path / "catalog.yaml").read_bytes() == before
+
+    sections = store.router_overrides()["sections"]
+    assert "fast" not in sections["presets"]
+    # Every setting moved with the name.
+    assert sections["presets"]["cheap"] == {
+        "max_cost": 0.2, "min_context": 200000, "require_tools": True,
+        "weights": {"aa_coding": 0.5}, "candidates": ["fake/one"],
+        "on_no_match": "error"}
+    # Policy references and job profiles follow the new name.
+    assert sections["policy"]["canonical_fallback_preset"] == "cheap"
+    assert sections["policy"]["max_failovers"] == 5
+    assert store.renamed == [("fast", "cheap")]
+
+    overview = _run(app, "GET", "/settings/router",
+                    headers={"authorization": "Bearer read"}).json()
+    assert "cheap" in overview["presets"] and "fast" not in overview["presets"]
+
+
+def test_preset_rename_validates_and_rolls_back(tmp_path):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+    store = _OverridesStore()
+    app.state.wt_store = store
+    stored = {"presets": {"low": {"max_cost": 0, "min_context": 0},
+                          "fast": {"max_cost": 1, "min_context": 0,
+                                   "candidates": ["fake/one"]}}}
+    store.save_router_overrides(stored, catalog_digest(tmp_path / "catalog.yaml"))
+
+    assert _run(app, "POST", "/settings/router/presets/fast/rename",
+                headers={"authorization": "Bearer read"},
+                json={"name": "cheap"}).status_code == 403
+    assert _run(app, "POST", "/settings/router/presets/fast/rename", headers=auth,
+                json={}).status_code == 400
+    # Unknown source, taken target and an illegal name are all rejected.
+    for name, source in (("cheap", "missing"), ("low", "fast"), ("Bad Name", "fast")):
+        response = _run(app, "POST", f"/settings/router/presets/{source}/rename",
+                        headers=auth, json={"name": name})
+        assert response.status_code == 400, response.text
+    assert store.router_overrides()["sections"] == stored
+    assert store.renamed == []
+
+    # A rename the runtime will not load is undone rather than left half-applied.
+    app.state.wt_runtime = SimpleNamespace(reload=lambda: (_ for _ in ()).throw(
+        RuntimeError("unknown provider: nope")))
+    broken = _run(app, "POST", "/settings/router/presets/fast/rename", headers=auth,
+                  json={"name": "cheap"})
+    assert broken.status_code == 500
+    assert "reload failed" in broken.json()["detail"]
+    assert store.router_overrides()["sections"] == stored
+
+
+def test_preset_rename_without_store_points_at_the_catalog_file(tmp_path):
+    app = _app(tmp_path)
+    response = _run(app, "POST", "/settings/router/presets/low/rename",
+                    headers={"authorization": "Bearer admin"}, json={"name": "cheap"})
+    assert response.status_code == 409
+    assert "catalog.yaml" in response.json()["detail"]
+
+
+def test_preset_rename_needs_live_overrides(tmp_path):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+
+    # Only the shipped preset is visible and nothing is stored yet.
+    store = _OverridesStore()
+    app.state.wt_store = store
+    response = _run(app, "POST", "/settings/router/presets/low/rename", headers=auth,
+                    json={"name": "cheap"})
+    assert response.status_code == 400
+    assert "catalog.yaml" in response.json()["detail"]
+    assert store.row is None
+
+    # Sections from another catalog revision must not be promoted by a rename.
+    stale = _OverridesStore()
+    stale.save_router_overrides(
+        {"presets": {"low": {"max_cost": 1, "min_context": 0}}}, "0" * 64)
+    app.state.wt_store = stale
+    response = _run(app, "POST", "/settings/router/presets/low/rename",
+                    headers=auth, json={"name": "cheap"})
+    assert response.status_code == 400
+    assert "save the router settings first" in response.json()["detail"]
+    assert stale.row[1] == "0" * 64
 
 
 def test_settings_save_failure_surfaces_reason(tmp_path, monkeypatch):

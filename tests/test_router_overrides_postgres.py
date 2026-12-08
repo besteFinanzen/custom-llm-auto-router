@@ -54,7 +54,7 @@ def _catalog(root: pathlib.Path, *, max_cost: float = 0.0) -> pathlib.Path:
     return path
 
 
-def test_saved_overrides_survive_a_process_restart(tmp_path, store):
+def test_saved_overrides_survive_a_process_restart(tmp_path, store, postgres_url, monkeypatch):
     path = _catalog(tmp_path)
     before = path.read_bytes()
 
@@ -67,15 +67,19 @@ def test_saved_overrides_survive_a_process_restart(tmp_path, store):
     assert path.read_bytes() == before
     assert store.router_overrides()["base_digest"] == catalog_digest(path)
 
-    # A fresh Runtime (as after a container restart) picks the edits up.
+    # Startup connects the store after the initial base-catalog load. A fresh
+    # Runtime must still expose the stored routers immediately, with no manual
+    # reload or assignment of runtime.worktracker required.
+    monkeypatch.setenv("ROUTER_DATABASE_URL", postgres_url)
     runtime = Runtime(tmp_path, tmp_path / "state", mode="all")
     try:
-        runtime.worktracker = store
-        runtime.reload()
         assert "fast" in runtime.catalog.presets
+        assert "fast" in runtime.model_index.presets
         assert runtime.models["fake/one"].provider == "fake"
     finally:
         run(runtime.client.aclose())
+        runtime.worktracker.close()
+        runtime.tracker.close()
 
 
 def test_stored_edits_skipped_when_the_tracker_is_unreachable(tmp_path):

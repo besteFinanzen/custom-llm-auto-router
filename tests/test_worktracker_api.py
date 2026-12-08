@@ -343,6 +343,59 @@ def test_usage_requests_listing_and_assignment_routes(api, store, usage):
     assert unknown.status_code == 404
 
 
+def test_usage_bulk_assignment_route(api, store, usage):
+    editor = {"authorization": "Bearer editor"}
+    read = {"authorization": "Bearer read"}
+    now = dt.datetime.now(dt.timezone.utc)
+    ids = [f"{n:08x}-0000-0000-0000-00000000000{n}" for n in range(1, 4)]
+    for offset, event_id in enumerate(ids):
+        store.record_usage_event({**usage, "id": event_id, "project_id": None,
+                                  "project_root": None,
+                                  "ts": (now - dt.timedelta(minutes=offset)).isoformat()})
+    attributed = ids[0]
+    store.assign_usage_project(attributed, "path:/repo/demo")
+
+    gate = type("Gate", (), {"invalidated": False,
+                             "invalidate": lambda s: setattr(s, "invalidated", True)})()
+    api._transport.app.state.wt_budget_gate = gate
+
+    assert api.post("/worktracker/api/usage/assign", headers=read,
+                    json={"event_ids": ids, "project_key": "path:/repo/bulk"}).status_code == 403
+    assert api.post("/worktracker/api/usage/assign", headers=editor,
+                    json={"event_ids": "nope"}).status_code == 400
+    assert api.post("/worktracker/api/usage/assign", headers=editor,
+                    json={"event_ids": ids}).status_code == 400
+    assert api.post("/worktracker/api/usage/assign", headers=editor,
+                    json={"event_ids": [], "project_key": "path:/repo/bulk"}).status_code == 400
+    assert api.post("/worktracker/api/usage/assign", headers=editor,
+                    json={"event_ids": ["nope"], "project_key": "path:/repo/bulk"}).status_code == 400
+
+    # Duplicate ids collapse; the already attributed row is skipped, not moved.
+    response = api.post("/worktracker/api/usage/assign", headers=editor,
+                        json={"event_ids": ids + [ids[1], "00000000-0000-0000-0000-000000000000"],
+                              "project_key": "path:/repo/bulk"})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["ok"] is True
+    assert body["assigned"] == 2 and body["skipped"] == 2
+    assert sorted(body["event_ids"]) == sorted(ids[1:])
+    assert body["project"]["key"] == "path:/repo/bulk"
+    assert gate.invalidated is True
+
+    rows = {row["id"]: row for row in api.get(
+        "/worktracker/api/usage", headers=read,
+        params={"project_key": "path:/repo/bulk"}).json()["usage"]}
+    assert set(rows) == set(ids[1:])
+    assert all(row["project_id"] == "path:/repo/bulk" for row in rows.values())
+    # Immutability: only attribution moved.
+    assert rows[ids[1]]["tokens"] == rows[ids[2]]["tokens"] == 150
+    assert api.get("/worktracker/api/usage/unassigned", headers=read).json()["usage"] == []
+    demo = {row["id"] for row in api.get(
+        "/worktracker/api/usage", headers=read,
+        params={"project_key": "path:/repo/demo"}).json()["usage"]}
+    assert attributed in demo
+
+
 def test_live_event_stream_disconnects_cleanly(api, store, monkeypatch):
     import httpx
 
