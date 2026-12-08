@@ -495,6 +495,56 @@ def test_main_install_no_prompt_requires_credentials(repo, capsys, monkeypatch):
     assert "missing credentials" in capsys.readouterr().err
 
 
+@pytest.fixture
+def worktree(repo):
+    """A linked worktree of ``repo``: private GIT_DIR, shared common dir."""
+    commit(repo)
+    path = repo.parent / "linked-worktree"
+    git("worktree", "add", "-q", "--detach", str(path), "HEAD", cwd=repo)
+    return path
+
+
+def test_common_dir_equals_git_dir_for_a_plain_checkout(repo):
+    assert hook.git_common_dir(str(repo)) == hook.git_dir(str(repo))
+
+
+def test_common_dir_is_none_outside_a_repository(tmp_path):
+    assert hook.git_common_dir(str(tmp_path)) is None
+
+
+def test_worktree_config_falls_back_to_shared_env(repo, worktree, monkeypatch):
+    monkeypatch.delenv("WORKTRACKER_URL", raising=False)
+    monkeypatch.delenv("WORKTRACKER_TOKEN", raising=False)
+    monkeypatch.delenv("WORKTRACKER_DEVICE", raising=False)
+    write_env(repo, "http://h:1")  # the shared file lives in the common dir
+    assert hook.git_dir(str(worktree)) != hook.git_common_dir(str(worktree))
+    assert not (hook.git_dir(str(worktree)) / "worktracker.env").exists()
+    assert hook.tracker_config(str(worktree)) == {"url": "http://h:1",
+                                                  "token": "hook-token", "device": "laptop"}
+
+
+def test_worktree_local_env_wins_over_shared_env(repo, worktree, monkeypatch):
+    monkeypatch.delenv("WORKTRACKER_URL", raising=False)
+    monkeypatch.delenv("WORKTRACKER_TOKEN", raising=False)
+    write_env(repo, "http://shared:1")
+    hook.git_dir(str(worktree)).joinpath("worktracker.env").write_text(
+        "WORKTRACKER_URL=http://private:2\nWORKTRACKER_TOKEN=private-token\n")
+    config = hook.tracker_config(str(worktree))
+    assert config["url"] == "http://private:2" and config["token"] == "private-token"
+    assert config["device"] == "laptop"  # only the shared file sets a device
+
+
+def test_install_from_worktree_targets_shared_hooks_dir(repo, worktree, monkeypatch):
+    monkeypatch.delenv("WORKTRACKER_URL", raising=False)
+    monkeypatch.delenv("WORKTRACKER_TOKEN", raising=False)
+    target = hook.install(str(worktree), url="http://h:1", token="tok", prompt=False)
+    common = hook.git_common_dir(str(worktree))
+    assert target == common / "hooks" / "post-commit"
+    assert target.exists() and (common / "worktracker.env").exists()
+    # A hook inside the worktree-private git dir would never be executed by git.
+    assert not (hook.git_dir(str(worktree)) / "hooks" / "post-commit").exists()
+
+
 def test_main_commands(repo, server, capsys, monkeypatch, tmp_path):
     monkeypatch.chdir(repo)
     assert hook.main(["hook", "status"]) == 0

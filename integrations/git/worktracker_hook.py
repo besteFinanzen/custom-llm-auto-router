@@ -17,6 +17,12 @@ The hook reads `$GIT_DIR/worktracker.env` (mode 0600) for the tracker URL and
 token. Anything it cannot deliver is appended to `$GIT_DIR/worktracker-queue.jsonl`
 and retried on the next commit, so a router outage never blocks a commit.
 
+A linked worktree has its own `$GIT_DIR` (`.git/worktrees/<name>`), which holds no
+`worktracker.env` and whose `hooks/` directory git never executes. Both the config
+read and the installer therefore fall back to the shared location resolved from
+`git rev-parse --git-common-dir`, so one credential covers the main checkout and
+every worktree of the same repository.
+
 Only stdlib is used, so the installer can drop this single file anywhere.
 """
 from __future__ import annotations
@@ -35,7 +41,7 @@ import urllib.request
 from typing import TextIO, cast
 
 TIMEOUT = 8
-__version__ = "1.1.1"
+__version__ = "1.2.0"
 # Cloudflare (and similar WAFs) reject urllib's default ``Python-urllib/x.y``
 # user agent with HTTP 403 even when the token is valid, so identify ourselves.
 USER_AGENT = f"llm-auto-router-worktracker-hook/{__version__}"
@@ -59,6 +65,30 @@ def git_dir(cwd: str | None = None) -> pathlib.Path:
         return base / ".git"
 
 
+def git_common_dir(cwd: str | None = None) -> pathlib.Path | None:
+    """Shared git directory for this repository, or ``None`` if unknown.
+
+    For the main checkout this equals ``git_dir``; for a linked worktree it is the
+    ``.git`` directory the worktrees share, which is where hooks actually run from
+    and where the shared ``worktracker.env`` belongs.
+    """
+    out = ""
+    try:
+        # ``--path-format`` needs git >= 2.31; the plain form is relative to cwd.
+        out = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=cwd).strip()
+    except RuntimeError:
+        try:
+            out = git("rev-parse", "--git-common-dir", cwd=cwd).strip()
+        except RuntimeError:
+            return None
+    if not out:
+        return None
+    path = pathlib.Path(out)
+    if path.is_absolute():
+        return path
+    return (pathlib.Path(cwd) if cwd else pathlib.Path.cwd()) / path
+
+
 def parse_env(path: pathlib.Path) -> dict[str, str]:
     values: dict[str, str] = {}
     if not path.exists():
@@ -77,7 +107,16 @@ def default_device() -> str:
 
 
 def tracker_config(cwd: str | None = None) -> dict[str, str]:
-    values = parse_env(git_dir(cwd) / "worktracker.env")
+    gd = git_dir(cwd)
+    values = parse_env(gd / "worktracker.env")
+    keys = ("WORKTRACKER_URL", "WORKTRACKER_TOKEN", "WORKTRACKER_DEVICE")
+    if not all(values.get(k) for k in keys):
+        # A linked worktree has its own GIT_DIR with no worktracker.env, so fill
+        # any gap from the credential shared in the repository's common git dir.
+        common = git_common_dir(cwd)
+        if common is not None and common != gd:
+            for key, value in parse_env(common / "worktracker.env").items():
+                values.setdefault(key, value)
     values.update({k: v for k, v in os.environ.items() if k.startswith("WORKTRACKER_")})
     url = os.environ.get("WORKTRACKER_URL") or values.get("WORKTRACKER_URL", "")
     token = os.environ.get("WORKTRACKER_TOKEN") or values.get("WORKTRACKER_TOKEN", "")
@@ -534,7 +573,10 @@ def install(cwd: str | None = None, url: str = "", token: str = "", prompt: bool
             device: str | None = None, interactive: bool = False) -> pathlib.Path:
     global _LAST_CHECK
     _LAST_CHECK = None
-    gd = git_dir(cwd)
+    # Hooks only execute from the repository's shared hooks directory, so install
+    # there: inside a linked worktree git_dir() is private and git never runs a
+    # hook file placed in it.
+    gd = git_common_dir(cwd) or git_dir(cwd)
     url = url or os.environ.get("WORKTRACKER_URL", "")
     token = token or os.environ.get("WORKTRACKER_TOKEN", "")
     if prompt and (interactive or not url or not token):
