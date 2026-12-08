@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import secrets
 import time
 import uuid
@@ -239,6 +240,108 @@ class UpstreamFail(Exception):
         self.ttft_ms = ttft_ms
 
 
+# A parallel-slot throttle frees in seconds. Retry the same model a couple of
+# times (waiting for a provider slot) before spending a failover attempt.
+PARALLEL_RETRY_DELAY = 0.5
+PARALLEL_RETRIES = 2
+_PARALLEL_LIMIT_RE = re.compile(r"current\s+limit\s*:?\s*(\d+)", re.IGNORECASE)
+_PARALLEL_HINTS = ("max_parallel_requests", "max concurrent requests",
+                   "concurrency limit", "too many concurrent")
+
+
+def _is_parallel_throttle(status: int, detail: str) -> bool:
+    """True when a 429 only reports that the provider's parallel slots are busy.
+
+    Such a throttle is transient and must not count as a model/provider failure
+    or take the advertised Retry-After at face value: LiteLLM-based free tiers
+    report the whole quota window (e.g. 18000 s) for a slot that frees in
+    seconds.
+    """
+    if status != 429:
+        return False
+    text = detail.lower()
+    return any(hint in text for hint in _PARALLEL_HINTS)
+
+
+def _parallel_limit(detail: str) -> int | None:
+    """Extract ``Current limit: N`` from a provider's parallel-throttle body."""
+    match = _PARALLEL_LIMIT_RE.search(detail)
+    if not match:
+        return None
+    value = int(match.group(1))
+    return value if 0 < value <= 256 else None
+
+
+class ProviderGate:
+    """Track and cap concurrent upstream requests for one provider.
+
+    The cap starts unlimited. A provider that reports ``max_parallel_requests``
+    teaches the gate its limit on the first throttle; later requests queue here
+    instead of racing into another 429. In-flight work is counted even before a
+    limit is known, so learning the limit immediately accounts for requests
+    that are already running.
+
+    The gate is per process. Run one router worker per upstream key; separate
+    workers or replicas each allow the learned cap.
+    """
+
+    # An abandoned streaming generator must not hold a slot forever; after this
+    # long the lease is reclaimed.
+    STALE_LEASE_SECONDS = 3600.0
+
+    def __init__(self) -> None:
+        self._active: dict[int, float] = {}
+        self._limit = 0
+        self._next_token = 0
+        self._cond = asyncio.Condition()
+
+    @property
+    def limit(self) -> int:
+        return self._limit
+
+    @property
+    def inflight(self) -> int:
+        return len(self._active)
+
+    def _reap(self) -> bool:
+        cutoff = time.monotonic() - self.STALE_LEASE_SECONDS
+        removed = False
+        for token, started in list(self._active.items()):
+            if started < cutoff:
+                self._active.pop(token, None)
+                removed = True
+        return removed
+
+    async def acquire(self) -> int:
+        async with self._cond:
+            while True:
+                if self._reap():
+                    # A stale lease freed a slot; let the other waiters re-check.
+                    self._cond.notify_all()
+                if not self._limit or len(self._active) < self._limit:
+                    break
+                await self._cond.wait()
+            self._next_token += 1
+            token = self._next_token
+            self._active[token] = time.monotonic()
+            return token
+
+    async def release(self, token: int) -> None:
+        async with self._cond:
+            if self._active.pop(token, None) is not None:
+                self._cond.notify_all()
+
+    async def set_limit(self, limit: int) -> None:
+        if limit <= 0:
+            return
+        async with self._cond:
+            # Only tighten: another pool sharing the key may advertise a larger
+            # limit, and raising the cap automatically would re-trigger 429s.
+            if not self._limit or limit < self._limit:
+                self._limit = limit
+                self._cond.notify_all()
+
+
 class Runtime:
     """Swappable app context so /v1/reload can hot-reload config and ranks."""
 
@@ -272,6 +375,7 @@ class Runtime:
                              or self.wt_settings.admin_token)
         self._metrics_at = 0.0
         self._metrics: dict[str, dict] = {}
+        self._provider_gates: dict[str, ProviderGate] = {}
         self.job_defaults = job_profiles.load_defaults(config_dir)
         # Standard for managed deployments; retain the original local aliases.
         database_url = (self.wt_settings.database_url or
@@ -386,6 +490,14 @@ class Runtime:
     def job_profile(self, name: str) -> dict | None:
         return self.job_profiles().get(name)
 
+    def provider_gate(self, provider_id: str) -> ProviderGate:
+        """Return the concurrency gate shared by every request to a provider."""
+        gate = self._provider_gates.get(provider_id)
+        if gate is None:
+            gate = ProviderGate()
+            self._provider_gates[provider_id] = gate
+        return gate
+
     def model_metrics(self) -> dict[str, dict]:
         if not self.worktracker:
             return {}
@@ -498,7 +610,8 @@ class Runtime:
             logging.getLogger("uvicorn.error").exception(
                 "failed to persist usage event for %s", model.id)
 
-    async def track_failure(self, model: Model, rec: dict, error: str) -> None:
+    async def track_failure(self, model: Model, rec: dict, error: str,
+                            status: int = 0) -> None:
         """Record failed upstream attempts for latency/success routing metrics."""
         rec["outcome"] = "error"
         if not self.worktracker:
@@ -506,7 +619,7 @@ class Runtime:
         try:
             await asyncio.to_thread(
                 self.worktracker.record_model_stat, model.provider, model.id, False,
-                rec.get("latency_ms"), rec.get("ttft_ms"), error[:500])
+                rec.get("latency_ms"), rec.get("ttft_ms"), error[:500], status)
         except Exception as exc:
             self.worktracker_error = f"{type(exc).__name__}: {exc}"
 
@@ -814,24 +927,89 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
                                       json=payload, headers=prov.auth_headers())
         return await rt.client.send(req, stream=True)
 
-    try:
-        resp = await send(upstream_body)
-        # A few OpenAI-compatible endpoints reject stream_options instead of
-        # ignoring it. Retry once without usage reporting; the fallback token
-        # estimate still works and the provider can set stream_usage: false.
-        if stream and resp.status_code == 400 and "stream_options" in upstream_body:
-            await resp.aclose()
-            upstream_body.pop("stream_options", None)
+    gate = rt.provider_gate(prov.id)
+    slot: int | None = None
+
+    async def take_slot() -> None:
+        nonlocal slot
+        if slot is None:
+            slot = await gate.acquire()
+
+    async def drop_slot() -> None:
+        nonlocal slot
+        if slot is not None:
+            token, slot = slot, None
+            await gate.release(token)
+
+    async def close_response(response) -> None:
+        """Close an upstream response and always return its provider slot."""
+        try:
+            await response.aclose()
+        finally:
+            await drop_slot()
+
+    async def transport_failure(exc: Exception) -> UpstreamFail:
+        """Back the model off after a transport error and describe the failure."""
+        err_text = f"transport error: {exc}"
+        await rt.state.record_model_failure(model.id, prov.id, err_text, 0)
+        base = float(failure_policy.get("backoff_base_seconds", 60))
+        mult = float(failure_policy.get("backoff_multiplier", 2.0))
+        cap = float(failure_policy.get("backoff_max_seconds", 900))
+        n = rt.state.get_model_failures(model.id).get("count", 1)
+        backoff_cd = min(base * (mult ** max(n - 1, 0)), cap)
+        rt.state.set_backoff(model.id, backoff_cd, mult, prov.id)
+        await rt.state.set_cooldown(model.id, backoff_cd)
+        return UpstreamFail(0, err_text, latency_ms=int((time.time() - t0) * 1000))
+
+    parallel_retries = 0
+    while True:
+        await take_slot()
+        try:
             resp = await send(upstream_body)
+            # A few OpenAI-compatible endpoints reject stream_options instead of
+            # ignoring it. Retry once without usage reporting; the fallback token
+            # estimate still works and the provider can set stream_usage: false.
+            if stream and resp.status_code == 400 and "stream_options" in upstream_body:
+                await resp.aclose()
+                upstream_body.pop("stream_options", None)
+                resp = await send(upstream_body)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            await drop_slot()
+            fail = await transport_failure(exc)
+            raise fail from exc
+        except BaseException:
+            await drop_slot()
+            raise
+
         if resp.status_code >= 400:
-            raw = await resp.aread()
-            await resp.aclose()
-            if resp.status_code in FAILOVER_STATUSES:
+            try:
+                raw = await resp.aread()
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                fail = await transport_failure(exc)
+                raise fail from exc
+            finally:
+                await close_response(resp)
+            err_text = raw.decode("utf-8", "replace")
+            if _is_parallel_throttle(resp.status_code, err_text):
+                limit = _parallel_limit(err_text)
+                if limit is not None:
+                    await gate.set_limit(limit)
+                parallel_retries += 1
+                if parallel_retries <= PARALLEL_RETRIES:
+                    # Wait for a real slot (the gate may have just learned its
+                    # limit) and retry this model instead of failing over and
+                    # multiplying the provider's load.
+                    await asyncio.sleep(PARALLEL_RETRY_DELAY * parallel_retries)
+                    continue
+                await rt.state.set_cooldown(
+                    model.id,
+                    float(failure_policy.get("parallel_cooldown_seconds", 2)))
+            elif resp.status_code in FAILOVER_STATUSES:
                 retry_after = resp.headers.get("retry-after")
 
                 # ---- record consecutive failure (model counter + provider counter) ----
-                err_text = raw.decode("utf-8", "replace")
-                await rt.state.record_model_failure(model.id, prov.id, err_text, resp.status_code)
+                await rt.state.record_model_failure(model.id, prov.id, err_text,
+                                                    resp.status_code)
 
                 # ---- apply exponential backoff (multiplier^n) ----
                 mult = float(failure_policy.get("backoff_multiplier", 2.0))
@@ -846,22 +1024,9 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
                         backoff_cd = min(base * (mult ** max(n - 1, 0)), cap)
                 rt.state.set_backoff(model.id, backoff_cd, mult, prov.id)
                 await rt.state.set_cooldown(model.id, backoff_cd)
-            raise UpstreamFail(resp.status_code, raw.decode("utf-8", "replace"),
+            raise UpstreamFail(resp.status_code, err_text,
                                latency_ms=int((time.time() - t0) * 1000))
-    except UpstreamFail:
-        raise
-    except (httpx.TimeoutException, httpx.TransportError) as exc:
-        err_text = f"transport error: {exc}"
-        await rt.state.record_model_failure(model.id, prov.id, err_text, 0)
-        base = float(failure_policy.get("backoff_base_seconds", 60))
-        mult = float(failure_policy.get("backoff_multiplier", 2.0))
-        cap = float(failure_policy.get("backoff_max_seconds", 900))
-        n = rt.state.get_model_failures(model.id).get("count", 1)
-        backoff_cd = min(base * (mult ** max(n - 1, 0)), cap)
-        rt.state.set_backoff(model.id, backoff_cd, mult, prov.id)
-        await rt.state.set_cooldown(model.id, backoff_cd)
-        raise UpstreamFail(0, f"transport error: {exc}",
-                           latency_ms=int((time.time() - t0) * 1000)) from exc
+        break
 
     cost_in, cost_out, _, _ = effective(model, rt.ranks)
     cache_in = cache_input_cost(model, rt.ranks)
@@ -902,7 +1067,7 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
                     for frame in normalizer.finish():
                         yield frame
             finally:
-                await resp.aclose()
+                await close_response(resp)
                 reported = normalizer.usage
 
                 def as_int(*keys: str) -> int | None:
@@ -949,7 +1114,7 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
     try:
         data = await resp.aread()
     finally:
-        await resp.aclose()
+        await close_response(resp)
     payload: dict = {}
     usage: dict[str, Any] = {}
     try:
@@ -1362,7 +1527,7 @@ def create_app(config_dir: pathlib.Path | None = None,
                     rec["latency_ms"] = f.latency_ms
                 if f.ttft_ms is not None:
                     rec["ttft_ms"] = f.ttft_ms
-                await rt.track_failure(m, rec, f.detail)
+                await rt.track_failure(m, rec, f.detail, f.status)
         rec.update(error="all candidates failed")
         rt.log_decision(rec)
         if tried == 0:  # candidates existed but every one was skipped (balance/capacity)
@@ -1371,7 +1536,7 @@ def create_app(config_dir: pathlib.Path | None = None,
                                or "all candidates over budget")
                             + "); see /v1/status and state/decisions.jsonl", "no_candidates")
         last = rec["tried"][-1] if rec["tried"] else {}
-        return err(502, f"all candidates failed; last: {last.get('id')} -> {last.get('status')} "
+        return err(503, f"all candidates failed; last: {last.get('id')} -> {last.get('status')} "
                         f"{last.get('error', '')[:200]}", "upstream_error")
 
     @app.get("/v1/models", dependencies=[Depends(v1_auth("models"))])

@@ -23,13 +23,16 @@ class StubHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # silence request logging
         pass
 
-    def _send(self, code: int, body, ctype: str = "application/json"):
+    def _send(self, code: int, body, ctype: str = "application/json",
+              headers: dict | None = None):
         if isinstance(body, (dict, list)):
             body = json.dumps(body)
         data = body if isinstance(body, bytes) else body.encode()
         self.send_response(code)
         self.send_header("content-type", ctype)
         self.send_header("content-length", str(len(data)))
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(data)
 
@@ -54,6 +57,16 @@ class StubHandler(BaseHTTPRequestHandler):
         action = self.server.state["behavior"].get(model, "ok")
         if action == "429":
             return self._send(429, {"error": {"message": "rate limited", "type": "rate_limit_error"}})
+        if action == "parallel_429":
+            # Mirrors LiteLLM's slot-based concurrency throttle: a useless
+            # 5-hour Retry-After for a limit that frees in seconds.
+            return self._send(
+                429,
+                {"error": {
+                    "message": "Rate limit exceeded for api_key: demo. Limit type: "
+                               "max_parallel_requests. Current limit: 4, Remaining: 0.",
+                    "type": "throttling_error"}},
+                headers={"retry-after": "18000"})
         if action == "403":
             return self._send(403, {"error": {"message": "forbidden", "type": "auth_error"}})
         if action == "err":

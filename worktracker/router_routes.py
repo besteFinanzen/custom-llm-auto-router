@@ -233,7 +233,8 @@ async def router_models(request: Request, q: str = "", provider: str | None = No
         enriched["override"] = overrides.get(model_id) or {}
         enriched["blocked"] = model_id in blocked
         out.append(enriched)
-    return {"models": out, "count": len(out)}
+    return {"models": out, "count": len(out),
+            "benchmarks": runtime.ranks.benchmark_names()}
 
 
 @router.get("/settings/router/presets/{name}/candidates",

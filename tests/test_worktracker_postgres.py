@@ -103,6 +103,30 @@ def test_usage_is_immutable_and_statistics_keep_historical_cost(store):
     assert observed["rt_latency_p50_ms"] == pytest.approx(1000.0)
     assert store.provider_models(days=30)["providers"][0]["models"][0]["observed"]
 
+    summary = store.latency_summary(minutes=1440)
+    by_model = {row["name"]: row for row in summary["models"]}
+    assert by_model["fake/model"]["calls"] == 3
+    assert by_model["fake/model"]["failures"] == 1
+    assert by_model["fake/model"]["avg_latency_ms"] == pytest.approx(1000.0)
+    assert by_model["fake/model"]["p95_latency_ms"] == pytest.approx(1180.0, abs=20)
+    by_provider = {row["name"]: row for row in summary["providers"]}
+    assert by_provider["fake"]["calls"] == 3
+    assert by_provider["fake"]["failures"] == 1
+
+    # A failed attempt keeps its status code and reason for the live failure feed.
+    store.record_model_stat("fake", "fake/model", False, latency_ms=500,
+                            error="upstream 503", status=503)
+    failures = store.recent_failures(minutes=1440)
+    assert failures[0]["model"] == "fake/model"
+    assert failures[0]["status"] == 503
+    assert failures[0]["error"] == "upstream 503"
+    assert failures[0]["latency_ms"] == 500
+
+    window = store.recent_window(minutes=1440, bucket_minutes=60)
+    assert window["totals"]["failures"] == 2
+    assert window["failures"][0]["status"] == 503
+    assert window["latency"]["providers"][0]["name"] == "fake"
+
     sessions = store.sessions(days=1, project_key=PROJECT)
     assert sessions[0]["session_id"] == "sess-1"
     assert sessions[0]["cost"] == pytest.approx(6.0)

@@ -507,7 +507,9 @@ class TrackerStore:
                    latency_ms integer,
                    ttft_ms integer,
                    error text)""",
+            "ALTER TABLE router_model_stats ADD COLUMN IF NOT EXISTS status integer",
             "CREATE INDEX IF NOT EXISTS router_model_stats_model_ts_idx ON router_model_stats (model, ts DESC)",
+            "CREATE INDEX IF NOT EXISTS router_model_stats_ts_idx ON router_model_stats (ts DESC)",
             """CREATE TABLE IF NOT EXISTS tracker_api_keys (
                    id uuid PRIMARY KEY,
                    name text NOT NULL,
@@ -1862,13 +1864,13 @@ class TrackerStore:
 
     def record_model_stat(self, provider: str | None, model: str, success: bool,
                           latency_ms: int | None = None, ttft_ms: int | None = None,
-                          error: str | None = None) -> None:
+                          error: str | None = None, status: int = 0) -> None:
         self._execute(
             """INSERT INTO router_model_stats
-               (provider, model, success, latency_ms, ttft_ms, error)
-               VALUES (%s,%s,%s,%s,%s,%s)""",
+               (provider, model, success, latency_ms, ttft_ms, error, status)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
             (provider, model, success, latency_ms, ttft_ms,
-             (error or "")[:500] or None))
+             (error or "")[:500] or None, int(status or 0)))
 
     def observed_metrics(self, minutes: int = 1440,
                          providers: Collection[str] | None = None) -> dict[str, dict]:
@@ -1901,6 +1903,60 @@ class TrackerStore:
                 "rt_requests": int(row["requests"]),
             }
         return out
+
+    def recent_failures(self, minutes: int = 60, limit: int = 50) -> list[dict]:
+        """Recent failed upstream attempts with their reason and observed latency."""
+        minutes = max(1, min(minutes, 60 * 24 * 7))
+        cutoff = utcnow() - dt.timedelta(minutes=minutes)
+        rows = self._fetchall(
+            """SELECT ts, provider, model, status, latency_ms, ttft_ms, error
+               FROM router_model_stats
+               WHERE ts >= %s AND NOT success
+               ORDER BY ts DESC LIMIT %s""",
+            (cutoff, min(max(int(limit), 1), 200)))
+        return self._redact([{**row, "ts": _iso(row["ts"])} for row in rows])
+
+    def latency_summary(self, minutes: int = 1440) -> dict:
+        """Average and p95 call latency plus failure counts, by model and provider.
+
+        Sourced from router-observed attempts (``router_model_stats``) so failed
+        calls are included: a failed attempt still has a real observed latency.
+        """
+        minutes = max(1, min(minutes, 60 * 24 * 30))
+        cutoff = utcnow() - dt.timedelta(minutes=minutes)
+
+        def shape(rows: list[dict]) -> list[dict]:
+            out = []
+            for row in rows:
+                out.append({
+                    **row,
+                    "calls": int(row["calls"]),
+                    "failures": int(row["failures"]),
+                    "avg_latency_ms": (round(float(row["avg_latency_ms"]), 1)
+                                       if row["avg_latency_ms"] is not None else None),
+                    "p95_latency_ms": (round(float(row["p95"]), 1)
+                                       if row["p95"] is not None else None),
+                })
+                out[-1].pop("p95", None)
+            return out
+
+        models = self._fetchall(
+            """SELECT model AS name, provider, count(*) AS calls,
+                      count(*) FILTER (WHERE NOT success) AS failures,
+                      avg(latency_ms) AS avg_latency_ms,
+                      percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95
+               FROM router_model_stats
+               WHERE ts >= %s AND latency_ms IS NOT NULL
+               GROUP BY model, provider ORDER BY calls DESC""", (cutoff,))
+        providers = self._fetchall(
+            """SELECT provider AS name, count(*) AS calls,
+                      count(*) FILTER (WHERE NOT success) AS failures,
+                      avg(latency_ms) AS avg_latency_ms,
+                      percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95
+               FROM router_model_stats
+               WHERE ts >= %s AND latency_ms IS NOT NULL
+               GROUP BY provider ORDER BY calls DESC""", (cutoff,))
+        return {"minutes": minutes, "models": shape(models), "providers": shape(providers)}
 
     # ------------------------------------------------------------------ feeds
     def record_usage_event(self, payload: Mapping) -> str:
@@ -2453,11 +2509,16 @@ class TrackerStore:
                    "cost": float(row["cost_usd"] or 0),
                    "tokens": int(row["tokens_in"] or 0) + int(row["tokens_out"] or 0)}
                   for row in rows[:min(limit, 200)]]
+        latency = self.latency_summary(minutes)
+        failures = self.recent_failures(minutes, limit=20)
+        totals["failures"] = sum(item["failures"] for item in latency["providers"])
         totals["cost"] = round(totals["cost"], 10)
         return self._redact({"minutes": minutes, "bucket_minutes": bucket_minutes,
                              "totals": totals,
                              "buckets": [buckets[k] for k in sorted(buckets)],
-                             "recent": recent})
+                             "recent": recent,
+                             "failures": failures,
+                             "latency": latency})
 
     # ------------------------------------------------------------------ usage rows
     def usage_events(self, project_key: str, days: int = 30, limit: int = 200,

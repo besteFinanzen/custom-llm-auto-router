@@ -32,7 +32,7 @@ number drills into a row, page or right-side inspector.
 | Route | Contents |
 | --- | --- |
 | `/` | Home: today vs daily budget, month-to-date vs target, projected month end, top spenders, attention list, live strip, 30-day chart, heatmap, year calendar. |
-| `/live` | Minute buckets, request feed, active sessions/presence, per-request inspector. |
+| `/live` | Minute buckets, request feed, failed calls with reason/latency, average latency by provider and model, active sessions/presence, per-request inspector. |
 | `/spend` | Range/group-by/cumulative controls, breakdown table, project × model matrix, human/AI/mixed time, outlier view (`?sort=cost`), single-day view (`?day=YYYY-MM-DD`). |
 | `/projects` | Project table with budget health, local filter (`?q=`), create dialog. |
 | `/p?key=…` | Project tabs: Overview, Requests (individual usage rows), Commits, Features, Sessions, Budgets; daily/weekly/monthly chart and feature buckets (`?bucket=`); share dialog. |
@@ -134,7 +134,10 @@ Everything else hangs off it:
   live presence.
 - `tracker_budgets`, `tracker_job_profiles` — caps and job definitions.
 - `tracker_rejected_requests`, `tracker_refresh_runs`, `router_model_stats` —
-  audit, refresh history and per-model statistics.
+  audit, refresh history and per-model statistics. `router_model_stats` holds one
+  row per upstream attempt with `success`, `status`, latency/TTFT and the failure
+  `error`, so the Live view can list failed calls with their reason and average
+  latency by provider and model.
 
 Opening a `TrackerStore` applies the idempotent schema (`CREATE TABLE IF NOT
 EXISTS` / `ALTER TABLE … ADD COLUMN IF NOT EXISTS`).

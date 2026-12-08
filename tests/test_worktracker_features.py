@@ -669,6 +669,8 @@ def test_attention_features_share_and_window_endpoints(api):
     window = run(client.get("/worktracker/api/window", headers=headers,
                             params={"minutes": 60, "bucket_minutes": 5})).json()
     assert window["totals"]["requests"] == 1
+    assert window["failures"] == []
+    assert window["latency"]["models"] == [] and window["latency"]["providers"] == []
     matrix = run(client.get("/worktracker/api/matrix", headers=headers,
                             params={"days": 30})).json()["cells"]
     assert matrix[0]["project"] == PROJECT

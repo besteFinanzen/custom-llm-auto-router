@@ -464,6 +464,7 @@ class ModelIndex:
             "source": str(getattr(model, "source", "curated") or "curated"),
             "available": bool(available),
             "score": round(score(model, {"weights": _INVENTORY_WEIGHTS}, self.ranks), 4),
+            "scores": self.ranks.scores(model.id),
         })
         return {
             "id": model_id,

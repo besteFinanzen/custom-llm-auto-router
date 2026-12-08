@@ -974,6 +974,7 @@ async function renderRouterPresets(host, ctx) {
         available: meta.available !== false,
         blocked: Boolean(item.blocked),
         score: meta.score || 0,
+        scores: meta.scores || {},
       };
     })
     .sort((left, right) => right.score - left.score || left.id.localeCompare(right.id));
@@ -981,8 +982,28 @@ async function renderRouterPresets(host, ctx) {
     const found = choices.find((item) => item.id === id);
     return found ? found.label : "not in the current catalog";
   };
-  const scoreById = new Map(choices.map((item) => [item.id, item.score]));
-  const scoreText = (id) => (scoreById.has(id) ? Number(scoreById.get(id)).toFixed(1) : "—");
+  const choiceById = new Map(choices.map((item) => [item.id, item]));
+  // Individual benchmarks the operator can sort the ordered routers by. Empty
+  // selection ("") keeps the shipped inventory weighting / preset ranking.
+  const benchmarks = Array.isArray(inventory.benchmarks) ? inventory.benchmarks : [];
+  const benchmarkSelection = {};
+  const benchmarkValue = (id, component) => {
+    const item = choiceById.get(id);
+    if (!item) return null;
+    if (component) {
+      const value = (item.scores || {})[component];
+      return value != null && Number.isFinite(Number(value)) ? Number(value) : null;
+    }
+    return Number.isFinite(Number(item.score)) ? Number(item.score) : null;
+  };
+  const scoreText = (id, component = "") => {
+    const value = benchmarkValue(id, component);
+    return value != null ? value.toFixed(1) : "—";
+  };
+  const contextText = (id) => {
+    const item = choiceById.get(id);
+    return item && item.context ? compact(item.context) : "—";
+  };
   const defaultWeights = clone(presets.medium?.weights || presets.high?.weights
     || presets.coder?.weights
     || { aa_intelligence: 0.35, aa_coding: 0.35, aa_agentic: 0.15, oc_retention: 0.15 });
@@ -999,6 +1020,7 @@ async function renderRouterPresets(host, ctx) {
 
   const candidateRows = (name) => {
     const ids = candidateState[name] || [];
+    const component = benchmarkSelection[name] || "";
     if (!ids.length) {
       return `<p class="muted" style="margin:8px 0">Automatic benchmark order: every eligible model, highest benchmark score first.</p>`;
     }
@@ -1009,7 +1031,8 @@ async function renderRouterPresets(host, ctx) {
           <div class="mono truncate">${esc(id)}</div>
           <div class="muted truncate">${esc(choiceLabel(id))}</div>
         </div>
-        <span class="num muted" style="min-width:44px;text-align:right" title="Benchmark score" aria-label="Benchmark score">${scoreText(id)}</span>
+        <span class="num muted" style="min-width:44px;text-align:right" title="${attr(component ? `Benchmark: ${component}` : "Benchmark score")}" aria-label="Benchmark score">${scoreText(id, component)}</span>
+        <span class="num muted" style="min-width:52px;text-align:right" title="Max context window" aria-label="Max context window">${contextText(id)}</span>
         <button class="btn sm" data-move="-1" data-move-index="${index}" ${index === 0 ? "disabled" : ""} aria-label="Move up">↑</button>
         <button class="btn sm" data-move="1" data-move-index="${index}" ${index === ids.length - 1 ? "disabled" : ""} aria-label="Move down">↓</button>
         <button class="btn sm danger" data-remove-candidate="${index}" aria-label="Remove">✕</button>
@@ -1020,6 +1043,7 @@ async function renderRouterPresets(host, ctx) {
   // easier than scrolling a giant <select> when a deployment has hundreds of aliases.
   const openAddModels = (name) => {
     const chosen = new Set(candidateState[name] || []);
+    const component = benchmarkSelection[name] || "";
     // Selection lives outside the DOM so it survives a filter redraw.
     const picked = new Set();
     const available = choices.filter((item) => !chosen.has(item.id));
@@ -1074,7 +1098,7 @@ async function renderRouterPresets(host, ctx) {
         el("div", { style: "flex:1;min-width:0" },
           el("div", { class: "mono truncate", text: item.id }),
           el("div", { class: "muted truncate", text: item.label })),
-        el("span", { class: "num muted", title: "Benchmark score", text: scoreText(item.id) }),
+        el("span", { class: "num muted", title: component ? `Benchmark: ${component}` : "Benchmark score", text: scoreText(item.id, component) }),
         item.cost != null
           ? el("span", { class: "num muted", text: `${usd(item.cost, { precise: true })}/1M` })
           : null,
@@ -1091,7 +1115,7 @@ async function renderRouterPresets(host, ctx) {
       const costCap = maxCost.value.trim() === "" ? null : Number(maxCost.value);
       const contextFloor = parseCount(minContext.value);
       const wantFree = freeOnly.checked;
-      const matches = choices.filter((item) => {
+      let matches = choices.filter((item) => {
         if (chosen.has(item.id)) return false;
         if (term
           && !item.id.toLowerCase().includes(term)
@@ -1105,6 +1129,10 @@ async function renderRouterPresets(host, ctx) {
         if (wantFree && !(item.cost != null && item.cost <= 0)) return false;
         return true;
       });
+      if (component) {
+        const value = (item) => benchmarkValue(item.id, component) ?? -Infinity;
+        matches = matches.slice().sort((left, right) => value(right) - value(left));
+      }
       list.replaceChildren(...(matches.length
         ? matches.map(rowNode)
         : [el("p", {
@@ -1228,6 +1256,10 @@ async function renderRouterPresets(host, ctx) {
         <span class="muted" data-candidate-summary></span>
         <div class="row" style="gap:6px;margin-left:auto;flex-wrap:wrap">
           <button class="btn sm primary" data-add-candidates ${writable ? "" : "disabled"}>Add models…</button>
+          <select class="btn sm" data-benchmark-select ${writable ? "" : "disabled"} aria-label="Benchmark to sort by" title="Choose which benchmark to sort by">
+            <option value="">Preset weights</option>
+            ${benchmarks.map((item) => `<option value="${attr(item)}" ${benchmarkSelection[name] === item ? "selected" : ""}>${esc(item)}</option>`).join("")}
+          </select>
           <button class="btn sm" data-benchmark-order ${writable ? "" : "disabled"}>Sort by benchmark</button>
           <button class="btn sm" data-auto-order ${writable ? "" : "disabled"}>Automatic</button>
         </div>
@@ -1272,6 +1304,10 @@ async function renderRouterPresets(host, ctx) {
   const bindCard = (node) => {
     const name = node.dataset.preset;
     node.querySelector("[data-add-candidates]")?.addEventListener("click", () => openAddModels(name));
+    node.querySelector("[data-benchmark-select]")?.addEventListener("change", (event) => {
+      benchmarkSelection[name] = event.target.value;
+      drawCandidates(name);
+    });
     node.querySelector("[data-auto-order]")?.addEventListener("click", () => {
       candidateState[name] = [];
       drawCandidates(name);
@@ -1280,6 +1316,19 @@ async function renderRouterPresets(host, ctx) {
       const current = candidateState[name] || [];
       if (!current.length) {
         toast("Add models first, then sort them by benchmark", "err");
+        return;
+      }
+      const component = benchmarkSelection[name] || "";
+      if (component) {
+        // Sort the listed models by one explicit benchmark, highest first. Models
+        // missing that benchmark sink to the bottom, then keep catalog order.
+        const rank = new Map(choices.map((item, index) => [item.id, index]));
+        const value = (id) => benchmarkValue(id, component) ?? -Infinity;
+        candidateState[name] = current.slice().sort((left, right) =>
+          value(right) - value(left)
+          || (rank.get(left) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right) ?? Number.MAX_SAFE_INTEGER));
+        drawCandidates(name);
+        toast(`Sorted ${current.length} selected models by ${component}`, "good");
         return;
       }
       // Sort only the models already in this router; never reintroduce the rest
@@ -1295,7 +1344,7 @@ async function renderRouterPresets(host, ctx) {
       const position = (id) => (rank.has(id) ? rank.get(id) : Number.MAX_SAFE_INTEGER);
       candidateState[name] = current.slice().sort((left, right) => position(left) - position(right));
       drawCandidates(name);
-      toast(`Sorted ${current.length} selected models by benchmark`, "good");
+      toast(`Sorted ${current.length} selected models by preset weights`, "good");
     });
     drawCandidates(name);
   };

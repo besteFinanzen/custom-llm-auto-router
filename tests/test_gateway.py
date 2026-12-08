@@ -1,6 +1,7 @@
 """End-to-end gateway behaviour against a scriptable stub upstream."""
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 import time
@@ -40,6 +41,54 @@ def test_429_fails_over_and_cools_down(client, stub, tmp_path):
     r2 = run(client.post("/v1/chat/completions", json=BODY))
     assert r2.json()["choices"][0]["message"]["content"] == "hello from mid"
     assert [b["model"] for b in stub.httpd.state["received"]] == ["strong", "mid", "mid"]
+
+
+def test_parallel_throttle_retries_without_poisoning_failure_state(client, stub, tmp_path):
+    """A slot-based 429 must queue/retry, not start a 15-minute cooldown."""
+    stub.httpd.state["behavior"]["strong"] = "parallel_429"
+    r = run(client.post("/v1/chat/completions", json=BODY))
+    assert r.status_code == 200
+    assert r.json()["choices"][0]["message"]["content"] == "hello from mid"
+    # The same model is retried twice (while its slot frees) before failover.
+    assert [b["model"] for b in stub.httpd.state["received"]] == [
+        "strong", "strong", "strong", "mid"]
+
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert state.get("failures", {}).get("models", {}) == {}
+    assert state.get("failures", {}).get("providers", {}) == {}
+    # Retry-After says 18000s; a parallel slot is transient, so the cooldown
+    # must stay short instead of excluding the model for 15 minutes.
+    assert 0 < state["cooldowns"]["fake/strong"] - time.time() <= 2.5
+
+    gate = client._transport.app.state.wt_runtime.provider_gate("fake")
+    assert gate.limit == 4
+    assert gate.inflight == 0
+
+
+def test_provider_gate_queues_past_learned_limit():
+    from gateway import ProviderGate
+
+    async def go():
+        gate = ProviderGate()
+        await gate.set_limit(2)
+        active = 0
+        peak = 0
+
+        async def worker():
+            nonlocal active, peak
+            token = await gate.acquire()
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.01)
+            active -= 1
+            await gate.release(token)
+
+        await asyncio.gather(*(worker() for _ in range(5)))
+        return peak, gate.inflight
+
+    peak, inflight = run(go())
+    assert peak == 2
+    assert inflight == 0
 
 
 def test_aux_kind_forces_low_preset(client, stub):
@@ -188,7 +237,7 @@ def test_success_resets_failure_counter(tmp_path):
 def test_all_upstreams_fail(client, stub):
     stub.httpd.state["behavior"].update({"strong": "err", "mid": "err", "cheap": "err"})
     r = run(client.post("/v1/chat/completions", json=BODY))
-    assert r.status_code == 502
+    assert r.status_code == 503
     assert len(stub.httpd.state["received"]) == 3  # one try each, then give up
 
 
@@ -196,7 +245,7 @@ def test_provider_failures_counted_once(client, stub, tmp_path):
     """A failed attempt bumps the provider counter exactly once, not twice."""
     stub.httpd.state["behavior"].update({"strong": "err", "mid": "err", "cheap": "err"})
     r = run(client.post("/v1/chat/completions", json=BODY))
-    assert r.status_code == 502
+    assert r.status_code == 503
     state = json.loads((tmp_path / "state" / "state.json").read_text())
     assert state["failures"]["models"]["fake/strong"]["count"] == 1
     assert state["failures"]["models"]["fake/mid"]["count"] == 1
@@ -363,7 +412,7 @@ def test_provider_alias_never_falls_back_across_providers(tmp_path, stub, monkey
     finally:
         run(c.aclose())
 
-    assert r.status_code == 502
+    assert r.status_code == 503
     assert [b["model"] for b in stub.httpd.state["received"]] == ["a/flash"]
     rec = json.loads((tmp_path / "state" / "decisions.jsonl")
                      .read_text().strip().splitlines()[-1])

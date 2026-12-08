@@ -91,6 +91,29 @@ class Ranks:
             extra = {}
         return {**extra, **base}
 
+    def benchmark_names(self) -> list[str]:
+        """Sorted numeric component keys available across all known models.
+
+        These are the individual benchmarks the ordering UI can sort by:
+        ``aa_*`` / ``oc_*`` from Artificial Analysis/opencode plus the public
+        source names (aider_polyglot, swebench, terminalbench, bfcl, livebench).
+        """
+        names: set[str] = set()
+        for group in (self.data.get("models") or {}, self.benchmarks.get("models") or {}):
+            for values in group.values():
+                for key, value in (values or {}).items():
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        names.add(str(key))
+        return sorted(names)
+
+    def scores(self, model_id: str) -> dict[str, float]:
+        """Numeric benchmark components for one model, rounded for display."""
+        out: dict[str, float] = {}
+        for key, value in self.components(model_id).items():
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                out[str(key)] = round(float(value), 2)
+        return out
+
 
 def _components(model: Model, ranks: Ranks) -> dict:
     return ranks.components(model.id)

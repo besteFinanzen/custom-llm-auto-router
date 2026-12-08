@@ -255,6 +255,25 @@ def test_gateway_warns_and_persists_ttft_historical_cost(client):
     assert "messages" not in event and "prompt" not in event
 
 
+def test_gateway_records_failed_attempts_with_status_reason_and_latency(client, stub):
+    """Failed upstream calls must reach router stats with status, reason and timing."""
+    rt = client._transport.app.state.wt_runtime
+    store = RecordingStore()
+    rt.worktracker = store
+    for upstream in ("strong", "mid", "cheap"):
+        stub.httpd.state["behavior"][upstream] = "err"
+    response = run(client.post("/v1/chat/completions", json={
+        "model": "high", "messages": [{"role": "user", "content": "hello"}],
+    }, headers=complete_headers()))
+    assert response.status_code == 503
+    failures = [stat for stat in store.stats if stat[2] is False]
+    assert failures
+    provider, model_id, success, latency_ms, ttft_ms, error, status = failures[-1]
+    assert success is False
+    assert status == 500
+    assert "boom" in error or "500" in error
+
+
 def test_gateway_budget_block_returns_429_without_calling_upstream(client):
     rt = client._transport.app.state.wt_runtime
     rt.budget = BudgetGate(FakeBudgetStore({

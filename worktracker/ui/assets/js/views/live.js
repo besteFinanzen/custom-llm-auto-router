@@ -29,6 +29,61 @@ function eventRow(event) {
   ];
 }
 
+function failureRowsHtml(failures) {
+  const head = `<div class="feed-row feed-head"><span>Time</span><span>Model</span><span>Provider</span><span class="right">Status</span><span class="right">Latency</span><span>Reason</span></div>`;
+  if (!failures.length) {
+    return head + `<div class="muted" style="padding:16px">No failed calls in the window.</div>`;
+  }
+  return head + failures.map((failure) => {
+    const when = new Date(failure.ts);
+    return `<div class="feed-row" title="${attr(failure.error || "")}">
+      <span class="t">${when.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>
+      <span class="model truncate">${esc(failure.model || "—")}</span>
+      <span class="truncate">${esc(failure.provider || "—")}</span>
+      <span class="right">${failure.status ? integer(failure.status) : "—"}</span>
+      <span class="right">${failure.latency_ms != null ? `${integer(failure.latency_ms)} ms` : "—"}</span>
+      <span class="reason truncate">${esc(failure.error || "—")}</span>
+    </div>`;
+  }).join("");
+}
+
+function latencyTablesHtml(latency) {
+  const providers = latency.providers || [];
+  const models = latency.models || [];
+  const providerTable = table({
+    columns: [{ label: "Provider" }, { label: "Calls", num: true }, { label: "Failed", num: true },
+      { label: "Avg", num: true }, { label: "p95", num: true }],
+    rows: providers.map((item) => [
+      `<span class="truncate">${esc(item.name || "—")}</span>`,
+      `<span class="num">${integer(item.calls)}</span>`,
+      `<span class="num">${integer(item.failures)}</span>`,
+      `<span class="num">${item.avg_latency_ms != null ? `${integer(item.avg_latency_ms)} ms` : "—"}</span>`,
+      `<span class="num">${item.p95_latency_ms != null ? `${integer(item.p95_latency_ms)} ms` : "—"}</span>`,
+    ]),
+    compact: true,
+    empty: empty({ title: "No provider samples" }),
+  }).html;
+  const modelTable = table({
+    columns: [{ label: "Model" }, { label: "Provider" }, { label: "Calls", num: true },
+      { label: "Failed", num: true }, { label: "Avg", num: true }, { label: "p95", num: true }],
+    rows: models.map((item) => [
+      `<span class="mono truncate">${esc(item.name || "—")}</span>`,
+      `<span class="truncate">${esc(item.provider || "—")}</span>`,
+      `<span class="num">${integer(item.calls)}</span>`,
+      `<span class="num">${integer(item.failures)}</span>`,
+      `<span class="num">${item.avg_latency_ms != null ? `${integer(item.avg_latency_ms)} ms` : "—"}</span>`,
+      `<span class="num">${item.p95_latency_ms != null ? `${integer(item.p95_latency_ms)} ms` : "—"}</span>`,
+    ]),
+    compact: true,
+    empty: empty({ title: "No model samples" }),
+  }).html;
+  const label = `<div class="muted" style="margin:0 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:.06em">`;
+  return `<div class="stack" style="gap:14px">
+    <div>${label}By provider</div>${providerTable}</div>
+    <div>${label}By model</div>${modelTable}</div>
+  </div>`;
+}
+
 function requestInspector(event, { onAssigned } = {}) {
   openInspector({
     title: event.model || "Request",
@@ -122,6 +177,9 @@ export async function render(host) {
   const totals = windowData.totals || {};
   const live = presence.presence || [];
   const events = windowData.recent || [];
+  const failures = windowData.failures || [];
+  const latency = windowData.latency || { models: [], providers: [] };
+  const failedCalls = Number(totals.failures || 0);
   const sessionRows = sessions.map((session) => [
     `<span class="mono">${esc((session.session_id || "—").slice(0, 12))}</span>`,
     `<span class="truncate">${esc(session.project || "—")}</span>`,
@@ -150,6 +208,7 @@ export async function render(host) {
   <div class="stat-grid">
     ${stat({ label: "Last hour", value: usd(totals.cost), sub: `${integer(totals.requests)} requests · ${compact(totals.tokens)} tokens` })}
     ${stat({ label: "Errors", value: integer(totals.errors), sub: totals.errors ? "check the request outcomes" : "all requests succeeded" })}
+    ${stat({ label: "Failed attempts", value: integer(failedCalls), sub: failedCalls ? "upstream failures · reasons below" : "no upstream failures" })}
     ${stat({ label: "Active sessions", value: integer(live.length), sub: live.length ? `last ${ago(live[0].last_seen)}` : "idle" })}
     ${stat({ label: "Today", value: usd((presence.today || {}).cost || 0), sub: `${integer((presence.today || {}).requests || 0)} requests` })}
     ${stat({ label: "Burn rate", value: `${usd(totals.cost)}/h`, sub: "based on the last hour" })}
@@ -174,6 +233,13 @@ export async function render(host) {
         date: bucket.t, cost: bucket.cost, requests: bucket.requests, tokens: bucket.tokens,
       })), { xFormat: (value) => new Date(value).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) }) })}
     </div>
+  </div>
+
+  <div class="grid g2" style="margin-top:16px">
+    ${card({ title: "Failed calls", meta: `${failures.length} most recent upstream attempts · last ${esc(windowData.minutes)} minutes`,
+      body: `<div class="feed failure-feed" id="failure-feed">${failureRowsHtml(failures)}</div>` })}
+    ${card({ title: "Average latency", meta: `router samples · last ${esc(windowData.minutes)} minutes`,
+      body: `<div id="latency-panel">${latencyTablesHtml(latency)}</div>` })}
   </div>
 
   <div style="margin-top:16px">
@@ -227,18 +293,23 @@ export async function render(host) {
     try {
       const next = await api.get("/window?minutes=60&bucket_minutes=1");
       const feed = host.querySelector("#event-feed");
-      if (!feed) return;
-      const rows = (next.recent || []).map((event) =>
-        `<div class="feed-row" data-id="${attr(event.id)}">${eventRow(event).join("")}</div>`).join("");
-      feed.querySelectorAll(".feed-row[data-id]").forEach((row) => row.remove());
-      feed.insertAdjacentHTML("beforeend", rows);
-      [...feed.querySelectorAll(".feed-row[data-id]")].slice(8).forEach((row) => row.remove());
-      feed.querySelectorAll(".feed-row[data-id]").forEach((row) => {
-        row.addEventListener("click", () => {
-          const event = (next.recent || []).find((item) => item.id === row.dataset.id);
-          if (event) requestInspector(event, { onAssigned });
+      if (feed) {
+        const rows = (next.recent || []).map((event) =>
+          `<div class="feed-row" data-id="${attr(event.id)}">${eventRow(event).join("")}</div>`).join("");
+        feed.querySelectorAll(".feed-row[data-id]").forEach((row) => row.remove());
+        feed.insertAdjacentHTML("beforeend", rows);
+        [...feed.querySelectorAll(".feed-row[data-id]")].slice(8).forEach((row) => row.remove());
+        feed.querySelectorAll(".feed-row[data-id]").forEach((row) => {
+          row.addEventListener("click", () => {
+            const event = (next.recent || []).find((item) => item.id === row.dataset.id);
+            if (event) requestInspector(event, { onAssigned });
+          });
         });
-      });
+      }
+      const failureFeed = host.querySelector("#failure-feed");
+      if (failureFeed) failureFeed.innerHTML = failureRowsHtml(next.failures || []);
+      const latencyPanel = host.querySelector("#latency-panel");
+      if (latencyPanel) latencyPanel.innerHTML = latencyTablesHtml(next.latency || {});
     } catch { /* transient */ }
   };
   timer = window.setInterval(refresh, 6000);

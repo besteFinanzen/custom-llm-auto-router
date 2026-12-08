@@ -368,6 +368,13 @@ table.tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size
 .feed-row .right { text-align: right; font-variant-numeric: tabular-nums; }
 .feed-head { background: var(--bg-elev); color: var(--faint); font-size: 10.5px; text-transform: uppercase; letter-spacing: .06em; cursor: default; }
 .feed-head:hover { background: var(--bg-elev); }
+/* Failed-call feed: wider model/provider/reason columns than the request feed. */
+.failure-feed .feed-row {
+  grid-template-columns: 68px minmax(0, 1.4fr) minmax(0, 1fr) 56px 70px minmax(0, 2fr);
+  cursor: default;
+}
+.failure-feed .feed-row .reason { color: var(--bad); font-size: 11px; }
+.failure-feed .feed-row .right { text-align: right; }
 
 /* lists */
 .list { display: flex; flex-direction: column; }
@@ -547,6 +554,11 @@ body.share-mode .view { max-width: none; padding: 0; }
   .topbar .account .who { display: none; }
   .feed-row { grid-template-columns: 56px minmax(0, 1fr) 70px 58px; }
   .feed-row .branch, .feed-row .model { display: none; }
+  .failure-feed .feed-row {
+    grid-template-columns: 52px minmax(0, 1.3fr) 48px 62px minmax(0, 1.5fr);
+  }
+  .failure-feed .feed-row > span:nth-child(3) { display: none; }
+  .failure-feed .feed-row .model { display: block; }
   .feed-head { display: none; }
   .card-head { padding: 11px 13px; }
   .card-body { padding: 12px 13px; }

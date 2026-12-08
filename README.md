@@ -191,7 +191,12 @@ picker from it (see `integrations/opencode/README.md`).
    explicit `candidates` order. Canonical candidates sort by cost.
 6. Try in order; on 429/5xx/timeout → cooldown (honors `Retry-After`) → next model.
    Models/providers already excluded by failure tracking are skipped without
-   consuming a failover attempt.
+   consuming a failover attempt. A 429 that only reports busy **parallel slots**
+   is transient: the router learns the advertised cap (`Current limit: N`), queues
+   excess requests instead of racing into more 429s, and retries the same model
+   before failing over. When every attempted candidate fails, the gateway returns
+   `503` with the last status/reason (Cloudflare masks `502` bodies but passes
+   `503` through).
 7. Every decision is appended to `state/decisions.jsonl`:
    `{ts, kind, requested, preset, rejected[], tried[], chosen, latency_ms, usage}`.
    `rejected[]` is capped at 40 entries (`rejected_total` keeps the full count);
@@ -455,7 +460,7 @@ source.
 
 | Provider | Mechanism |
 |---|---|
-| e-Infra | no known API → local daily token budget (`budget.daily_tokens`) |
+| e-Infra | no known API → local daily token budget (`budget.daily_tokens`). Its free key also caps **parallel** requests (currently 4); the router learns the cap from the 429 body and queues excess work instead of cooling the model down. |
 | OpenCode | local daily request cap (`rate_only.daily_requests`); key required even for free models. Free models also have an undisclosed upstream quota (`Retry-After` on 429); paid models use the per-model prices published by `/models`. |
 | OpenRouter | `GET /auth/key` credits check (+ price data from models.dev) |
 | DeepSeek | `GET /user/balance` real balance check (`min_balance`) |
@@ -471,7 +476,10 @@ failures (default 3) or `failures.provider_threshold` provider failures
 (default 5), the model/provider is excluded from routing. A success resets both
 counters. `failures.*_window_seconds` forgives stale failures (default 1800 s;
 `0` means permanent), so a provider can recover after a transient outage or a
-fixed key. To re-enable everything immediately without touching usage/balance
+fixed key. Parallel-slot throttles are the exception: they do not increment the
+failure counters and ignore the advertised `Retry-After`, because LiteLLM-based
+free tiers report the whole quota window (e.g. 18000 s) for a slot that frees in
+seconds. To re-enable everything immediately without touching usage/balance
 accounting:
 
 ```bash
