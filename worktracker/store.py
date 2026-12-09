@@ -20,6 +20,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from . import skills
 from .config import Settings
 
 
@@ -510,6 +511,62 @@ class TrackerStore:
             "ALTER TABLE router_model_stats ADD COLUMN IF NOT EXISTS status integer",
             "CREATE INDEX IF NOT EXISTS router_model_stats_model_ts_idx ON router_model_stats (model, ts DESC)",
             "CREATE INDEX IF NOT EXISTS router_model_stats_ts_idx ON router_model_stats (ts DESC)",
+            """CREATE TABLE IF NOT EXISTS skills (
+                   id text PRIMARY KEY,
+                   display_name text NOT NULL DEFAULT '',
+                   description text NOT NULL DEFAULT '',
+                   status text NOT NULL DEFAULT 'draft',
+                   active_version text,
+                   bootstrap boolean NOT NULL DEFAULT false,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   updated_at timestamptz NOT NULL DEFAULT now(),
+                   created_by text)""",
+            """CREATE TABLE IF NOT EXISTS skill_versions (
+                   skill_id text NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+                   version text NOT NULL,
+                   status text NOT NULL DEFAULT 'pending',
+                   scan_status text NOT NULL DEFAULT 'pending',
+                   scan_report jsonb NOT NULL DEFAULT '{}'::jsonb,
+                   scan_engine text,
+                   scan_error text,
+                   file_count integer NOT NULL DEFAULT 0,
+                   size_bytes bigint NOT NULL DEFAULT 0,
+                   meta jsonb NOT NULL DEFAULT '{}'::jsonb,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   created_by text,
+                   PRIMARY KEY (skill_id, version))""",
+            "CREATE INDEX IF NOT EXISTS skill_versions_skill_created_idx "
+            "ON skill_versions (skill_id, created_at DESC)",
+            """CREATE TABLE IF NOT EXISTS skill_files (
+                   skill_id text NOT NULL,
+                   version text NOT NULL,
+                   path text NOT NULL,
+                   content text NOT NULL,
+                   sha256 text NOT NULL,
+                   size_bytes integer NOT NULL DEFAULT 0,
+                   PRIMARY KEY (skill_id, version, path),
+                   FOREIGN KEY (skill_id, version)
+                     REFERENCES skill_versions(skill_id, version) ON DELETE CASCADE)""",
+            """CREATE TABLE IF NOT EXISTS skill_audit (
+                   id bigserial PRIMARY KEY,
+                   ts timestamptz NOT NULL DEFAULT now(),
+                   actor text,
+                   action text NOT NULL,
+                   skill_id text,
+                   version text,
+                   detail jsonb NOT NULL DEFAULT '{}'::jsonb)""",
+            "CREATE INDEX IF NOT EXISTS skill_audit_skill_ts_idx "
+            "ON skill_audit (skill_id, ts DESC)",
+            """CREATE TABLE IF NOT EXISTS skill_catalog_tokens (
+                   id uuid PRIMARY KEY,
+                   label text NOT NULL DEFAULT '',
+                   token_hash text NOT NULL UNIQUE,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   created_by text,
+                   last_used_at timestamptz,
+                   revoked_at timestamptz)""",
+            "CREATE INDEX IF NOT EXISTS skill_catalog_tokens_revoked_idx "
+            "ON skill_catalog_tokens (revoked_at)",
             """CREATE TABLE IF NOT EXISTS tracker_api_keys (
                    id uuid PRIMARY KEY,
                    name text NOT NULL,
@@ -3248,6 +3305,280 @@ class TrackerStore:
                       (SELECT count(*) FROM tracker_job_profiles) jobs"""))
         return {"enabled": True, **{k: int(v) for k, v in counts.items()}}
 
+    # ------------------------------------------------------------------ skills
+    @staticmethod
+    def _skill_iso(row: dict[str, Any]) -> dict[str, Any]:
+        for key in ("created_at", "updated_at", "last_used_at", "revoked_at"):
+            if key in row:
+                row[key] = _iso(row[key])
+        return row
+
+    def _skill_audit(self, actor: str, action: str, skill_id: str | None,
+                     version: str | None = None, detail: Mapping | None = None) -> None:
+        self._execute(
+            """INSERT INTO skill_audit (actor, action, skill_id, version, detail)
+               VALUES (%s, %s, %s, %s, %s)""",
+            (actor or "", action, skill_id, version, Jsonb(dict(detail or {}))))
+
+    def skill_audit_list(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT * FROM skill_audit ORDER BY ts DESC LIMIT %s", (max(1, min(500, limit)),))
+        for row in rows:
+            row["ts"] = _iso(row["ts"])
+        return rows
+
+    def skill_list(self, include_archived: bool = False) -> list[dict[str, Any]]:
+        where = "" if include_archived else "WHERE s.status <> 'archived'"
+        rows = self._fetchall(
+            f"""SELECT s.*,
+                       (SELECT count(*) FROM skill_versions v
+                         WHERE v.skill_id = s.id) AS version_count,
+                       av.status AS active_status,
+                       av.scan_status AS active_scan_status,
+                       av.created_at AS active_created_at
+                  FROM skills s
+                  LEFT JOIN skill_versions av
+                    ON av.skill_id = s.id AND av.version = s.active_version
+                 {where}
+                 ORDER BY s.created_at DESC""")
+        for row in rows:
+            self._skill_iso(row)
+            row["active_created_at"] = _iso(row.get("active_created_at"))
+        return rows
+
+    def skill_get(self, skill_id: str) -> dict[str, Any] | None:
+        row = self._fetchone("SELECT * FROM skills WHERE id = %s", (skill_id,))
+        if not row:
+            return None
+        self._skill_iso(row)
+        row["versions"] = self.skill_versions(skill_id)
+        return row
+
+    def skill_versions(self, skill_id: str) -> list[dict[str, Any]]:
+        rows = self._fetchall(
+            """SELECT skill_id, version, status, scan_status, scan_engine, scan_error,
+                      file_count, size_bytes, meta, created_at, created_by
+                 FROM skill_versions WHERE skill_id = %s
+                ORDER BY created_at DESC""", (skill_id,))
+        for row in rows:
+            row["created_at"] = _iso(row["created_at"])
+        return rows
+
+    def skill_version(self, skill_id: str, version: str) -> dict[str, Any] | None:
+        row = self._fetchone(
+            "SELECT * FROM skill_versions WHERE skill_id = %s AND version = %s",
+            (skill_id, version))
+        if row:
+            row["created_at"] = _iso(row["created_at"])
+        return row
+
+    def skill_files(self, skill_id: str, version: str) -> list[dict[str, Any]]:
+        return self._fetchall(
+            """SELECT path, sha256, size_bytes FROM skill_files
+                WHERE skill_id = %s AND version = %s ORDER BY path""",
+            (skill_id, version))
+
+    def skill_file(self, skill_id: str, version: str, path: str) -> dict[str, Any] | None:
+        return self._fetchone(
+            """SELECT path, content, sha256, size_bytes FROM skill_files
+                WHERE skill_id = %s AND version = %s AND path = %s""",
+            (skill_id, version, path))
+
+    def skill_file_contents(self, skill_id: str, version: str) -> dict[str, str]:
+        rows = self._fetchall(
+            """SELECT path, content FROM skill_files
+                WHERE skill_id = %s AND version = %s ORDER BY path""",
+            (skill_id, version))
+        return {str(row["path"]): str(row["content"]) for row in rows}
+
+    def skill_create_version(self, skill_id: str, files: dict[str, str],
+                             display_name: str = "", actor: str = "") -> dict[str, Any]:
+        meta = skills.entry_meta(files, skill_id)
+        version = skills.content_hash(files)
+        size_bytes = sum(len(text.encode("utf-8")) for text in files.values())
+        with self._lock, self._conn.transaction():
+            existing = self._fetchone(
+                "SELECT * FROM skill_versions WHERE skill_id = %s AND version = %s",
+                (skill_id, version))
+            if existing:
+                return self.skill_version(skill_id, version) or existing
+            self._execute(
+                """INSERT INTO skills (id, display_name, description, status, created_by)
+                   VALUES (%s, %s, %s, 'draft', %s)
+                   ON CONFLICT (id) DO UPDATE
+                     SET updated_at = now(),
+                         display_name = CASE WHEN %s <> '' THEN %s
+                                             ELSE skills.display_name END,
+                         description = EXCLUDED.description,
+                         status = CASE WHEN skills.status = 'archived' THEN 'draft'
+                                       ELSE skills.status END""",
+                (skill_id, display_name or meta["name"], meta["description"], actor,
+                 display_name, display_name))
+            self._execute(
+                """INSERT INTO skill_versions
+                   (skill_id, version, status, scan_status, file_count, size_bytes,
+                    meta, created_by)
+                   VALUES (%s, %s, 'pending', 'pending', %s, %s, %s, %s)""",
+                (skill_id, version, len(files), size_bytes, Jsonb(meta), actor))
+            for path in sorted(files):
+                text = files[path]
+                self._execute(
+                    """INSERT INTO skill_files
+                       (skill_id, version, path, content, sha256, size_bytes)
+                       VALUES (%s, %s, %s, %s, %s, %s)""",
+                    (skill_id, version, path, text,
+                     hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                     len(text.encode("utf-8"))))
+            self._skill_audit(actor, "version.create", skill_id, version,
+                              {"files": len(files), "bytes": size_bytes})
+        return self.skill_version(skill_id, version) or {}
+
+    def skill_set_scan(self, skill_id: str, version: str, report: dict[str, Any],
+                       *, error: str = "", actor: str = "") -> dict[str, Any]:
+        normalized = skills.normalize_scan(report) if report else {
+            "engine": "", "scanner_version": "", "complete": False,
+            "risk_score": 0, "severity": "none", "safe_to_install": False,
+            "issues": [],
+        }
+        status = skills.verdict(normalized)
+        self._execute(
+            """UPDATE skill_versions
+                  SET status = %s, scan_status = %s, scan_report = %s,
+                      scan_engine = %s, scan_error = %s
+                WHERE skill_id = %s AND version = %s""",
+            (status, status, Jsonb(normalized), normalized.get("engine"),
+             (error or "")[:1000] or None, skill_id, version))
+        self._skill_audit(actor, "version.scan", skill_id, version,
+                          {"status": status, "engine": normalized.get("engine"),
+                           "score": normalized.get("risk_score"),
+                           "error": (error or "")[:200]})
+        return self.skill_version(skill_id, version) or {}
+
+    def skill_activate(self, skill_id: str, version: str, *, actor: str = "",
+                       reason: str = "") -> dict[str, Any]:
+        row = self.skill_version(skill_id, version)
+        if row is None:
+            raise KeyError(f"version {version!r} not found for skill {skill_id!r}")
+        status = str(row.get("status") or "pending")
+        if (status not in skills.ACTIVATABLE
+                and not (status in skills.OVERRIDABLE and reason.strip())):
+            raise skills.SkillError(
+                f"version {version[:12]} is {status}; only clean versions can be "
+                "activated (quarantined needs an explicit override reason)")
+        self._execute(
+            """UPDATE skills SET active_version = %s, status = 'active', updated_at = now()
+                WHERE id = %s""", (version, skill_id))
+        self._skill_audit(actor, "skill.activate", skill_id, version,
+                          {"override": status != "clean", "reason": reason[:500]})
+        return self.skill_get(skill_id) or {}
+
+    def skill_archive(self, skill_id: str, *, actor: str = "") -> bool:
+        changed = self._execute_count(
+            """UPDATE skills SET status = 'archived', active_version = NULL,
+                      bootstrap = false, updated_at = now()
+                WHERE id = %s AND status <> 'archived'""", (skill_id,))
+        if changed:
+            self._skill_audit(actor, "skill.archive", skill_id)
+        return bool(changed)
+
+    def skill_set_bootstrap(self, skill_id: str, enabled: bool, *, actor: str = "") -> bool:
+        if enabled:
+            row = self.skill_get(skill_id)
+            if row is None:
+                raise KeyError(skill_id)
+            if not row.get("active_version"):
+                raise skills.SkillError("activate a version before making it the bootstrap")
+            self._execute("UPDATE skills SET bootstrap = false WHERE bootstrap")
+        changed = self._execute_count(
+            "UPDATE skills SET bootstrap = %s, updated_at = now() WHERE id = %s",
+            (bool(enabled), skill_id))
+        if changed:
+            self._skill_audit(actor, "skill.bootstrap", skill_id,
+                              detail={"enabled": bool(enabled)})
+        return bool(changed)
+
+    def skill_public_index(self) -> list[dict[str, Any]]:
+        rows = self._fetchall(
+            """SELECT id, description, active_version AS version
+                 FROM skills
+                WHERE status = 'active' AND active_version IS NOT NULL
+                ORDER BY id""")
+        for row in rows:
+            row["files"] = [item["path"] for item in
+                            self.skill_files(str(row["id"]), str(row["version"]))]
+        return rows
+
+    def skill_public_file(self, skill_id: str, path: str) -> dict[str, Any] | None:
+        return self._fetchone(
+            """SELECT f.content, f.sha256, f.size_bytes, v.version
+                 FROM skills s
+                 JOIN skill_files f
+                   ON f.skill_id = s.id AND f.version = s.active_version
+                 JOIN skill_versions v
+                   ON v.skill_id = f.skill_id AND v.version = f.version
+                WHERE s.id = %s AND s.status = 'active'
+                  AND s.active_version IS NOT NULL AND f.path = %s""",
+            (skill_id, path))
+
+    def skill_bootstrap_active(self) -> dict[str, Any] | None:
+        row = self._fetchone(
+            """SELECT s.id, s.active_version AS version, f.content
+                 FROM skills s
+                 JOIN skill_files f
+                   ON f.skill_id = s.id AND f.version = s.active_version
+                WHERE s.bootstrap AND s.status = 'active'
+                  AND s.active_version IS NOT NULL AND f.path = %s
+                LIMIT 1""", (skills.ENTRY,))
+        return row
+
+    def create_catalog_token(self, label: str, created_by: str) -> tuple[str, str]:
+        """Return ``(raw_token, token_id)``; only the hash is stored."""
+        raw = "skc_" + secrets.token_urlsafe(32)
+        token_id = str(uuid.uuid4())
+        self._execute(
+            """INSERT INTO skill_catalog_tokens (id, label, token_hash, created_by)
+               VALUES (%s, %s, %s, %s)""",
+            (token_id, label[:120], hashlib.sha256(raw.encode()).hexdigest(), created_by))
+        self._skill_audit(created_by, "catalog_token.create", None,
+                          detail={"id": token_id, "label": label[:120]})
+        return raw, token_id
+
+    def list_catalog_tokens(self) -> list[dict[str, Any]]:
+        rows = self._fetchall(
+            """SELECT id, label, created_at, created_by, last_used_at, revoked_at
+                 FROM skill_catalog_tokens ORDER BY created_at DESC""")
+        for row in rows:
+            self._skill_iso(row)
+        return rows
+
+    def revoke_catalog_token(self, token_id: str) -> bool:
+        try:
+            uuid.UUID(str(token_id))
+        except (TypeError, ValueError):
+            return False
+        changed = self._execute_count(
+            """UPDATE skill_catalog_tokens SET revoked_at = now()
+                WHERE id = %s AND revoked_at IS NULL""", (token_id,))
+        if changed:
+            self._skill_audit("", "catalog_token.revoke", None, detail={"id": token_id})
+        return bool(changed)
+
+    def resolve_catalog_token(self, raw: str) -> dict[str, Any] | None:
+        if not raw:
+            return None
+        token_hash = hashlib.sha256(raw.encode()).hexdigest()
+        row = self._fetchone(
+            """SELECT id, label, last_used_at FROM skill_catalog_tokens
+                WHERE token_hash = %s AND revoked_at IS NULL""", (token_hash,))
+        if not row:
+            return None
+        stale = (row.get("last_used_at") is None or
+                 (utcnow() - parse_ts(row["last_used_at"])).total_seconds() > 60)
+        if stale:
+            self._execute("UPDATE skill_catalog_tokens SET last_used_at = now() WHERE id = %s",
+                          (row["id"],))
+        return row
+
     def clear(self) -> None:
         with self._lock, self._conn.transaction():
             self._conn.execute(
@@ -3258,5 +3589,6 @@ class TrackerStore:
                 "tracker_rejected_requests, tracker_refresh_runs, tracker_api_keys, "
                 "tracker_owner, tracker_web_sessions, tracker_features, "
                 "tracker_feature_links, tracker_share_links, tracker_alert_log, "
+                "skills, skill_versions, skill_files, skill_audit, skill_catalog_tokens, "
                 "router_model_stats "
                 "RESTART IDENTITY CASCADE")

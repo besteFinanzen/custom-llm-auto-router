@@ -56,6 +56,15 @@ backup.
 - Public share links use high-entropy tokens and expose a strict allowlist:
   display name, totals, calendar and aggregated features. They never expose raw
   project keys, filesystem paths, git remotes, aliases or session identities.
+- Skill catalog tokens (`skc_…`) are path secrets: OpenCode's catalog fetcher
+  sends no authorization header. Treat the catalog URL like a password, rotate it
+  from **Admin → Skills**, and keep it off public mirrors. Only the SHA-256 hash
+  is stored and the token segment is masked in uvicorn access logs.
+- Uploaded skills are stored as text and are **never executed** by the app. They
+  are instructions for the client, so a clean scan is not a guarantee of safe
+  behaviour; review the rendered files before activating. The setup injection
+  contains only the public router URL — never a catalog token, API key or
+  database credential.
 
 ## Deployment hardening
 
@@ -70,3 +79,11 @@ backup.
   master-key file outside the state volume.
 - Keep `/v1` key-protected and set a request rate/body policy in `catalog.yaml` if
   the gateway is reachable by less-trusted clients.
+- Run skill scanning in the separate `deploy/scanner` container: non-root,
+  read-only root filesystem, `/tmp` tmpfs, `cap_drop: [ALL]`, no published port
+  and no network beyond the internal scanner network. It receives uploaded file
+  contents, so keep it patched and pinned. With no egress, SkillSpector's live
+  OSV lookups cannot run; grant internet access deliberately if you need those
+  supply-chain checks, and never mount the Docker socket or the app's data
+  volume into it. A configured scanner fails closed, so an outage blocks new
+  activations rather than degrading to the built-in rules.

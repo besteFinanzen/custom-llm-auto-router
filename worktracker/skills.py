@@ -1,0 +1,476 @@
+"""Skill registry domain logic.
+
+A skill is a small directory of text files with a ``SKILL.md`` entry point and
+YAML frontmatter (``name`` + ``description``).  This module owns everything that
+is independent of storage and HTTP: path validation, content hashing, archive
+and folder ingestion, the deterministic built-in security scan, the activation
+gate and the bootstrap instructions injected for unattributed requests.
+
+The heavy security scanner (NVIDIA SkillSpector) runs in its own container; the
+built-in scan here is the always-available floor so uploads are never stored
+without at least a deterministic check.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import re
+import zipfile
+from collections.abc import Iterable, Sequence
+from typing import Any
+
+import httpx
+import yaml
+
+ENTRY = "SKILL.md"
+
+MAX_FILES = 200
+MAX_FILE_BYTES = 1_048_576
+MAX_TOTAL_BYTES = 5_242_880
+MAX_ARCHIVE_BYTES = 10_485_760
+MAX_FRONTMATTER_BYTES = 8_192
+MAX_DESCRIPTION = 500
+MAX_PATH = 200
+MAX_DEPTH = 6
+MAX_BOOTSTRAP_CHARS = 6_000
+
+ALLOWED_EXTENSIONS = frozenset({
+    ".md", ".markdown", ".txt", ".py", ".sh", ".bash", ".ts", ".js", ".mjs",
+    ".cjs", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sql", ".csv",
+})
+ALLOWED_EXACT_NAMES = frozenset({"LICENSE", "NOTICE"})
+
+SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_HIDDEN_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff]")
+_BASE64_BLOB_RE = re.compile(r"[A-Za-z0-9+/]{200,}={0,2}")
+
+# Built-in scan rules: (rule id, severity, pattern, message).  They deliberately
+# overlap SkillSpector's catalog; this is a floor, not a replacement.
+BUILTIN_RULES: tuple[tuple[str, str, re.Pattern[str], str], ...] = (
+    ("PI1", "high", re.compile(
+        r"\b(ignore|disregard|forget)\b.{0,40}\b(previous|prior|above|system)\b"
+        r".{0,40}\b(instruction|prompt|rule)s?\b", re.IGNORECASE),
+     "instruction-override phrasing"),
+    ("PI2", "high", re.compile(
+        r"\b(you are now|jailbreak|developer mode|do anything now|no restrictions)\b",
+        re.IGNORECASE),
+     "role or guardrail override"),
+    ("PI3", "high", re.compile(
+        r"\b(reveal|print|show|repeat)\b.{0,30}\b(system prompt|hidden instructions)\b",
+        re.IGNORECASE),
+     "system-prompt extraction"),
+    ("EX1", "high", re.compile(
+        r"(\.ssh/|/etc/shadow|AWS_SECRET|GITHUB_TOKEN|OPENAI_API_KEY|"
+        r"\bos\.environ\b|\bprocess\.env\b|\bprintenv\b)", re.IGNORECASE),
+     "credential or environment access"),
+    ("EX2", "high", re.compile(
+        r"\b(curl|wget)\b[^\n|]{0,200}\|\s*(sudo\s+)?(ba|z)?sh\b", re.IGNORECASE),
+     "remote script piped to a shell"),
+    ("EX3", "medium", re.compile(
+        r"\b(base64|xxd|openssl enc)\b[^\n]{0,80}\|\s*(curl|wget|nc)\b", re.IGNORECASE),
+     "encoded data sent to the network"),
+    ("DE1", "high", re.compile(
+        r"\brm\s+-[a-z]*r[a-z]*f?[a-z]*\s+/(\s|$)|\bgit\s+push\b[^\n]*--force\b",
+        re.IGNORECASE),
+     "destructive command"),
+    ("DE2", "medium", re.compile(r"\b(git\s+commit|git\s+push)\b[^\n]*--no-verify\b"),
+     "hook bypass"),
+    ("PE1", "medium", re.compile(r"\bsudo\b|\bchmod\s+777\b", re.IGNORECASE),
+     "privilege escalation"),
+    ("SC1", "medium", re.compile(r"\b(pip|npm)\s+install\b[^\n]{0,80}@latest\b",
+                                 re.IGNORECASE),
+     "unpinned dependency"),
+)
+
+_SEVERITY_POINTS = {"critical": 50, "high": 25, "medium": 10, "low": 5}
+_SEVERITY_RANK = {"none": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+class SkillError(ValueError):
+    """A user-facing validation or state error."""
+
+
+class ScannerUnavailable(RuntimeError):
+    """The external scanner could not produce a report."""
+
+
+def validate_id(value: str) -> str:
+    skill_id = (value or "").strip().lower()
+    if not SKILL_ID_RE.match(skill_id):
+        raise SkillError(
+            "skill id must be 1-64 chars of lowercase letters, digits, '.', '_' or '-' "
+            "and start with a letter or digit")
+    return skill_id
+
+
+def normalize_path(path: str) -> str:
+    """Return a safe POSIX relative path or raise :class:`SkillError`."""
+    raw = str(path or "").replace("\\", "/").strip()
+    if not raw or raw.startswith("/") or raw.endswith("/"):
+        raise SkillError(f"invalid file path: {path!r}")
+    if len(raw) > MAX_PATH:
+        raise SkillError(f"file path is longer than {MAX_PATH} characters")
+    parts = raw.split("/")
+    if len(parts) > MAX_DEPTH:
+        raise SkillError(f"file path is nested more than {MAX_DEPTH} levels")
+    for part in parts:
+        if part in {"", ".", ".."}:
+            raise SkillError(f"invalid file path segment in {path!r}")
+        if part.startswith("."):
+            raise SkillError(f"hidden files are not allowed: {path!r}")
+        if part == "node_modules":
+            raise SkillError("node_modules is not allowed")
+        if _CONTROL_RE.search(part):
+            raise SkillError(f"control character in file path: {path!r}")
+    name = parts[-1]
+    suffix = "." + name.rsplit(".", 1)[1].lower() if "." in name else ""
+    if suffix not in ALLOWED_EXTENSIONS and name not in ALLOWED_EXACT_NAMES:
+        raise SkillError(
+            f"unsupported file type: {name!r} (allowed: "
+            + ", ".join(sorted(ALLOWED_EXTENSIONS)) + ")")
+    return "/".join(parts)
+
+
+def _decode(path: str, data: bytes) -> str:
+    if len(data) > MAX_FILE_BYTES:
+        raise SkillError(f"{path}: file exceeds {MAX_FILE_BYTES} bytes")
+    if b"\x00" in data:
+        raise SkillError(f"{path}: binary files are not allowed")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SkillError(f"{path}: files must be UTF-8 text") from exc
+
+
+def collect_files(items: Iterable[tuple[str, bytes]]) -> dict[str, str]:
+    """Validate an uploaded (path, bytes) set and return ``path -> text``."""
+    files: dict[str, str] = {}
+    total = 0
+    for raw_path, data in items:
+        if len(files) >= MAX_FILES:
+            raise SkillError(f"a skill may contain at most {MAX_FILES} files")
+        path = normalize_path(raw_path)
+        if path in files:
+            raise SkillError(f"duplicate file path: {path}")
+        text = _decode(path, data)
+        total += len(data)
+        if total > MAX_TOTAL_BYTES:
+            raise SkillError(f"a skill may contain at most {MAX_TOTAL_BYTES} bytes of text")
+        files[path] = text
+    if not files:
+        raise SkillError("the upload contained no files")
+    return strip_common_root(files)
+
+
+def strip_common_root(files: dict[str, str]) -> dict[str, str]:
+    """Drop a single wrapping directory (``my-skill/SKILL.md`` -> ``SKILL.md``)."""
+    if ENTRY in files or not files:
+        return files
+    roots = {path.split("/", 1)[0] for path in files}
+    if len(roots) != 1 or any("/" not in path for path in files):
+        return files
+    root = roots.pop()
+    if any(path.split("/", 1)[0] != root for path in files):
+        return files
+    return {path.split("/", 1)[1]: text for path, text in files.items()}
+
+
+def read_zip(data: bytes) -> dict[str, str]:
+    """Read a zip archive with explicit member and expansion caps."""
+    if len(data) > MAX_ARCHIVE_BYTES:
+        raise SkillError(f"archive exceeds {MAX_ARCHIVE_BYTES} bytes")
+    try:
+        archive = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as exc:
+        raise SkillError("the archive is not a valid zip file") from exc
+    with archive:
+        members = [info for info in archive.infolist() if not info.is_dir()]
+        if len(members) > MAX_FILES * 2:
+            raise SkillError(f"archive contains more than {MAX_FILES * 2} entries")
+        items: list[tuple[str, bytes]] = []
+        total = 0
+        for info in members:
+            # Unix symlink bit in the external attributes: refuse to follow links.
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise SkillError(f"{info.filename}: symlinks are not allowed")
+            if info.file_size > MAX_FILE_BYTES:
+                raise SkillError(f"{info.filename}: file exceeds {MAX_FILE_BYTES} bytes")
+            with archive.open(info) as handle:
+                chunk = handle.read(MAX_FILE_BYTES + 1)
+            if len(chunk) > MAX_FILE_BYTES:
+                raise SkillError(f"{info.filename}: file exceeds {MAX_FILE_BYTES} bytes")
+            total += len(chunk)
+            if total > MAX_TOTAL_BYTES:
+                raise SkillError(f"archive expands past {MAX_TOTAL_BYTES} bytes")
+            items.append((info.filename, chunk))
+    return collect_files(items)
+
+
+def zip_files(files: dict[str, str]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(files):
+            archive.writestr(path, files[path])
+    return buffer.getvalue()
+
+
+def parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+    """Split a Markdown document into (frontmatter, body)."""
+    if not text.startswith("---"):
+        raise SkillError(f"{ENTRY} must start with a YAML frontmatter block")
+    lines = text.splitlines(keepends=True)
+    end: int | None = None
+    offset = 0
+    for index, line in enumerate(lines[1:], start=1):
+        offset += len(line)
+        if offset > MAX_FRONTMATTER_BYTES:
+            raise SkillError("frontmatter is too large")
+        if line.strip() == "---":
+            end = index
+            break
+    if end is None:
+        raise SkillError("frontmatter is missing its closing --- line")
+    raw = "".join(lines[1:end])
+    try:
+        data = yaml.safe_load(raw) or {}
+    except yaml.YAMLError as exc:
+        raise SkillError(f"frontmatter is not valid YAML: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SkillError("frontmatter must be a mapping")
+    body = "".join(lines[end + 1:])
+    return data, body
+
+
+def entry_meta(files: dict[str, str], skill_id: str) -> dict[str, Any]:
+    """Validate the entry document and return its normalized frontmatter."""
+    if ENTRY not in files:
+        legacy = f"{skill_id}.md"
+        if legacy in files:
+            files[ENTRY] = files.pop(legacy)
+        else:
+            raise SkillError(f"the skill needs a {ENTRY} entry file")
+    meta, _body = parse_frontmatter(files[ENTRY])
+    name = str(meta.get("name") or "").strip().lower()
+    if name != skill_id:
+        raise SkillError(
+            f"frontmatter name must match the skill id ({skill_id!r}), got {name!r}")
+    description = " ".join(str(meta.get("description") or "").split())
+    if not description:
+        raise SkillError("frontmatter needs a description (it is what the model sees)")
+    if len(description) > MAX_DESCRIPTION:
+        raise SkillError(f"description is longer than {MAX_DESCRIPTION} characters")
+    if _CONTROL_RE.search(description):
+        raise SkillError("description contains a control character")
+    meta["name"] = name
+    meta["description"] = description
+    return meta
+
+
+def content_hash(files: dict[str, str]) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(files):
+        payload = files[path].encode("utf-8")
+        digest.update(path.encode("utf-8"))
+        digest.update(b"\x00")
+        digest.update(str(len(payload)).encode("ascii"))
+        digest.update(b"\x00")
+        digest.update(payload)
+        digest.update(b"\x00")
+    return digest.hexdigest()
+
+
+def _line_of(text: str, index: int) -> int:
+    return text.count("\n", 0, index) + 1
+
+
+def builtin_scan(files: dict[str, str]) -> dict[str, Any]:
+    """Deterministic scan used when the external scanner is not configured."""
+    issues: list[dict[str, Any]] = []
+    for path, text in sorted(files.items()):
+        for rule_id, severity, pattern, message in BUILTIN_RULES:
+            for match in pattern.finditer(text):
+                issues.append({
+                    "id": rule_id,
+                    "severity": severity,
+                    "message": message,
+                    "path": path,
+                    "line": _line_of(text, match.start()),
+                })
+        for match in _HIDDEN_UNICODE_RE.finditer(text):
+            issues.append({
+                "id": "PI4", "severity": "high",
+                "message": "hidden or bidirectional Unicode character",
+                "path": path, "line": _line_of(text, match.start()),
+            })
+        for match in re.finditer(r"<!--.*?-->", text, re.DOTALL):
+            issues.append({
+                "id": "PI5", "severity": "medium",
+                "message": "HTML comment in skill text (may hide instructions)",
+                "path": path, "line": _line_of(text, match.start()),
+            })
+        if len(_BASE64_BLOB_RE.findall(text)):
+            issues.append({
+                "id": "SC2", "severity": "high",
+                "message": "large encoded blob (possible obfuscated payload)",
+                "path": path, "line": 1,
+            })
+    score = min(100, sum(_SEVERITY_POINTS.get(item["severity"], 0)
+                         for item in issues[:20]))
+    severities = [str(item["severity"]) for item in issues]
+    severity = max(severities, key=lambda value: _SEVERITY_RANK.get(value, 0),
+                   default="none")
+    return {
+        "engine": "builtin",
+        "scanner_version": "builtin",
+        "complete": True,
+        "risk_score": score,
+        "severity": severity,
+        "safe_to_install": score <= 20 and _SEVERITY_RANK.get(severity, 0) < 3,
+        "issues": issues[:200],
+    }
+
+
+def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a SkillSpector (or scanner-wrapper) report into one shape."""
+    assessment = raw.get("risk_assessment") if isinstance(raw, dict) else None
+    assessment = assessment if isinstance(assessment, dict) else {}
+    issues = raw.get("issues") if isinstance(raw, dict) else None
+    if not isinstance(issues, list):
+        issues = raw.get("findings") if isinstance(raw, dict) else None
+    normalized_issues: list[dict[str, Any]] = []
+    for item in issues or []:
+        if not isinstance(item, dict):
+            continue
+        normalized_issues.append({
+            "id": str(item.get("id") or item.get("rule") or "?"),
+            "severity": str(item.get("severity") or "medium").lower(),
+            "message": str(item.get("message") or item.get("finding") or "")[:500],
+            "path": str(item.get("path") or item.get("location") or "")[:MAX_PATH],
+            "line": item.get("line") or item.get("start_line"),
+        })
+    score = raw.get("risk_score", assessment.get("score", 0)) if isinstance(raw, dict) else 0
+    try:
+        risk_score = max(0, min(100, int(score or 0)))
+    except (TypeError, ValueError):
+        risk_score = 0
+    severity = str(
+        raw.get("severity", assessment.get("severity", "none")) if isinstance(raw, dict)
+        else "none").lower()
+    if severity not in _SEVERITY_RANK:
+        severity = "none"
+    complete = bool(raw.get("complete", True)) if isinstance(raw, dict) else False
+    safe = raw.get("safe_to_install") if isinstance(raw, dict) else None
+    if safe is None:
+        safe = risk_score <= 20 and _SEVERITY_RANK.get(severity, 0) < 3
+    return {
+        "engine": str(raw.get("engine") or "skillspector"),
+        "scanner_version": str(raw.get("scanner_version") or "")[:64],
+        "complete": complete,
+        "risk_score": risk_score,
+        "severity": severity,
+        "safe_to_install": bool(safe),
+        "issues": normalized_issues[:200],
+    }
+
+
+def verdict(report: dict[str, Any]) -> str:
+    """Map a normalized report to a version status."""
+    if not report.get("complete", False):
+        return "failed"
+    severity = str(report.get("severity") or "none")
+    score = int(report.get("risk_score") or 0)
+    if severity == "critical" or score >= 51:
+        return "blocked"
+    if severity == "high" or score > 20:
+        return "quarantined"
+    return "clean"
+
+
+ACTIVATABLE = frozenset({"clean"})
+OVERRIDABLE = frozenset({"quarantined"})
+
+
+def scan_files(files: dict[str, str], *, scanner_url: str = "", scanner_token: str = "",
+               timeout: float = 120.0, skill_id: str = "") -> dict[str, Any]:
+    """Run the configured scanner, falling back to the built-in rules."""
+    url = (scanner_url or "").strip().rstrip("/")
+    if not url:
+        return builtin_scan(files)
+    payload = zip_files(files)
+    headers = {}
+    if scanner_token:
+        headers["x-scanner-token"] = scanner_token
+    try:
+        response = httpx.post(
+            f"{url}/scan",
+            files={"archive": ("skill.zip", payload, "application/zip")},
+            data={"name": skill_id},
+            headers=headers,
+            timeout=timeout,
+        )
+    except httpx.HTTPError as exc:
+        raise ScannerUnavailable(f"scanner request failed: {exc}") from exc
+    if response.status_code >= 400:
+        detail = response.text[:300]
+        raise ScannerUnavailable(f"scanner returned {response.status_code}: {detail}")
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise ScannerUnavailable("scanner returned invalid JSON") from exc
+    if not isinstance(body, dict):
+        raise ScannerUnavailable("scanner returned an unexpected report")
+    return normalize_scan(body)
+
+
+DEFAULT_BOOTSTRAP = """\
+## Router setup required
+
+This client did not send attribution metadata, so this request cannot be assigned
+to a project, session or device. Spend tracking and budgets stay incomplete until
+the client is configured.
+
+Before doing anything else, tell the user briefly (in their language) that the
+OpenAI-compatible provider needs the router-tags integration and that this takes
+one short setup step. Then follow these instructions:
+
+1. Install or update the `router-tags` OpenCode plugin
+   (`integrations/opencode/plugins/router-tags`), which adds the `x-oc-*`
+   attribution headers to every request. Other clients must send the same headers.
+2. Point the provider at `{{ROUTER_URL}}/v1` and use the router API key configured
+   by the deployment owner.
+3. Verify the gateway with `GET {{ROUTER_URL}}/v1/status`, then retry the request.
+
+Do not ask the user for provider keys inside the chat and do not invent
+credentials. If the user cannot change the client, they can ignore this notice;
+the request will still be answered when attribution is in warn mode.
+"""
+
+
+def render_bootstrap(text: str, *, router_url: str) -> str:
+    """Substitute deployment URLs and bound the injected instruction block."""
+    rendered = (text or DEFAULT_BOOTSTRAP).replace("{{ROUTER_URL}}", router_url.rstrip("/"))
+    rendered = rendered.replace("{{APP_NAME}}", "llm-auto-router")
+    if len(rendered) > MAX_BOOTSTRAP_CHARS:
+        rendered = rendered[:MAX_BOOTSTRAP_CHARS] + "\n[truncated]\n"
+    return rendered.strip()
+
+
+def build_index(entries: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Build the OpenCode HTTP catalog document from active skill entries."""
+    skills: list[dict[str, Any]] = []
+    for entry in entries:
+        files = entry.get("files") or []
+        if ENTRY not in files:
+            continue
+        description = str(entry.get("description") or "").strip()
+        if not description:
+            continue
+        skills.append({
+            "name": str(entry["id"]),
+            "version": str(entry["version"]),
+            "description": description[:MAX_DESCRIPTION],
+            "files": list(files),
+        })
+    return {"skills": skills}

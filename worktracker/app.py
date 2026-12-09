@@ -15,6 +15,8 @@ from .budgets import BudgetGate
 from .config import Settings
 from .refresh_scheduler import start_alerts
 from .security_headers import install_security_headers
+from .skills_api import router as skills_router
+from .skills_catalog import router as skills_catalog
 from .store import TrackerStore
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -56,10 +58,13 @@ def create_tracker_app(settings: Settings | None = None,
     app.state.wt_state_dir = state_dir
     app.state.wt_runtime = None
     app.state.wt_app_mode = os.environ.get("APP_MODE", "tracker")
+    app.state.wt_remote_url = ""
 
     app.include_router(page)
     app.include_router(router, prefix="/worktracker/api")
+    app.include_router(skills_router, prefix="/worktracker/api")
     app.include_router(waka, prefix="/api/v1")
+    app.include_router(skills_catalog)
 
     @app.get("/healthz")
     async def healthz():

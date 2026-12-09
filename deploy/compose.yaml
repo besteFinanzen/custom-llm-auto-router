@@ -1,0 +1,86 @@
+# Two-service deployment: the app (router + tracker) and an isolated scanner.
+# Copy this file next to a .env file and set POSTGRES_PASSWORD,
+# ROUTER_API_KEY and SKILLS_SCANNER_TOKEN (openssl rand -hex 32).
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "4141:4141"
+    environment:
+      APP_MODE: all
+      ROUTER_HOST: 0.0.0.0
+      ROUTER_STATE_DIR: /data
+      DATABASE_URL: postgresql://router:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/router
+      TRACKER_DATABASE_URL: postgresql://router:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/router
+      ROUTER_API_KEY: ${ROUTER_API_KEY:?set ROUTER_API_KEY}
+      TRACKER_PUBLIC_URL: ${TRACKER_PUBLIC_URL:-http://localhost:4141}
+      SKILLS_SCANNER_URL: http://scanner:8080
+      SKILLS_SCANNER_TOKEN: ${SKILLS_SCANNER_TOKEN:?set SKILLS_SCANNER_TOKEN}
+      SKILLS_SCANNER_TIMEOUT: "120"
+    volumes:
+      - app-data:/data
+    depends_on:
+      db:
+        condition: service_healthy
+      scanner:
+        condition: service_healthy
+    networks:
+      - default
+      - scanner
+    security_opt:
+      - no-new-privileges:true
+
+  scanner:
+    build:
+      context: ./scanner
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      SCANNER_TOKEN: ${SKILLS_SCANNER_TOKEN:?set SKILLS_SCANNER_TOKEN}
+      SKILLSPECTOR_VERSION: "2.13.8"
+      SCAN_TIMEOUT_SECONDS: "110"
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 1.0
+    pids_limit: 256
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    networks:
+      - scanner
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: router
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: router
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U router -d router"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  app-data:
+  db-data:
+
+networks:
+  default:
+  scanner:
+    internal: true

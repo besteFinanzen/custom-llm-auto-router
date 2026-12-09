@@ -41,6 +41,14 @@ class Settings:
     allowed_hosts: str = ""
     trusted_proxies: str = ""
     router_allow_open: bool = False
+    # Skills registry.  The scanner runs in its own container; when no URL is
+    # configured the app uses its deterministic built-in rules.  Bootstrap
+    # instructions are injected for unattributed primary requests.
+    skills_scanner_url: str = ""
+    skills_scanner_token: str = ""
+    skills_scanner_timeout: int = 120
+    skills_bootstrap_enabled: bool = True
+    skills_bootstrap_throttle_s: int = 3600
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -76,6 +84,12 @@ class Settings:
             allowed_hosts=os.environ.get("TRACKER_ALLOWED_HOSTS", ""),
             trusted_proxies=os.environ.get("TRACKER_TRUSTED_PROXIES", ""),
             router_allow_open=_bool("ROUTER_ALLOW_OPEN", False),
+            skills_scanner_url=(os.environ.get("SKILLS_SCANNER_URL") or "").strip(),
+            skills_scanner_token=os.environ.get("SKILLS_SCANNER_TOKEN", ""),
+            skills_scanner_timeout=int(os.environ.get("SKILLS_SCANNER_TIMEOUT", 120)),
+            skills_bootstrap_enabled=_bool("SKILLS_BOOTSTRAP", True),
+            skills_bootstrap_throttle_s=int(
+                os.environ.get("SKILLS_BOOTSTRAP_THROTTLE_SECONDS", 3600)),
         )
 
     @property

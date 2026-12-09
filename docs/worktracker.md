@@ -390,6 +390,53 @@ charges can set `trust_reported_cost: false` (e-Infra runs LiteLLM, which
 stamps a price from its own model map on streaming responses). The router then
 bills the catalog price — zero for e-Infra — instead of the reported one.
 
+## Skills registry
+
+Skills are operational user data, not repository content. **Admin → Skills**
+accepts a folder (`webkitdirectory`), a zip archive, or a single Markdown
+document; all three paths run through the same inventory validator. Limits are
+200 files, 1 MiB per file, 5 MiB of text and 10 MiB per archive. Paths must be
+relative, non-hidden, at most six levels deep and use a text extension.
+
+Each upload is stored as an immutable, content-hashed version in `skills`,
+`skill_versions`, `skill_files` and `skill_audit`. The version hash is the
+catalog `version` and the file `ETag`; re-uploading identical bytes is
+idempotent. Catalog tokens live in `skill_catalog_tokens`; only the SHA-256 hash
+is stored, they are prefixed `skc_`, shown once, revocable, and masked in uvicorn
+access logs.
+
+Scanning happens inline before a version can be activated:
+
+| Verdict | Meaning | Activation |
+| --- | --- | --- |
+| `clean` | complete, score ≤ 20, no high/critical | allowed |
+| `quarantined` | 21–50 or any high finding | allowed only with an audited reason |
+| `blocked` | ≥ 51, critical, or a hard rule | never |
+| `failed` | scanner unreachable, timeout, incomplete | never |
+
+`SKILLS_SCANNER_URL` selects the external container in `deploy/scanner`
+(pinned `skillspector`, static `--no-llm` scan, token-authenticated, internal
+network only). A configured scanner is authoritative: if it is down, the version
+is `failed`; the built-in deterministic rules are used only when no scanner is
+configured. Every new hash is scanned again.
+
+The public catalog is active-versions-only:
+
+- `GET /skills/<token>/index.json` → `{"skills":[{"name","version","description","files"}]}`
+- `GET /skills/<token>/<id>/<path>` → `text/plain`
+
+`Cache-Control: no-cache` plus a content-hash `ETag` lets OpenCode keep a cached
+copy until the version changes. Invalid tokens and non-active versions return
+`404`. In `APP_MODE=router` the catalog proxies to `TRACKER_REMOTE_URL`.
+
+When attribution fields are missing and the mode is `warn`, the gateway appends
+the active bootstrap skill (or built-in text) once per session/device/IP per
+`SKILLS_BOOTSTRAP_THROTTLE_SECONDS` for primary requests, adds
+`x-worktracker-setup: required` and `x-worktracker-bootstrap: <id>@<hash>`, and
+records `bootstrap_injected` in the routing log. `enforce` instead returns the
+same text in the `400` body as `setup`. Scanner traffic and
+`x-oc-no-bootstrap: 1` are exempt.
+
 ## API surface
 
 Tracker management routes are under `/worktracker/api` (scopes: `admin` >
@@ -406,6 +453,12 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
 - Settings: `GET/PUT /settings/catalog` (compatibility; provider secrets are
   redacted), `GET/PUT /settings/alerts`, `POST /settings/alerts/test`,
   `POST /settings/alerts/send`, `GET /benchmarks`
+- Skills: `GET/POST /skills`, `GET /skills/{id}`, `POST /skills/{id}/versions`,
+  `GET /skills/{id}/versions/{version}`, `GET .../file?path=`,
+  `POST .../scan`, `POST /skills/{id}/activate`, `POST /skills/{id}/archive`,
+  `POST /skills/{id}/bootstrap`, `GET /skills/audit`,
+  `GET /skills/bootstrap/preview`, `GET /skills/catalog`,
+  `POST/DELETE /skills/catalog/tokens[/{id}]` (all admin-only)
 - Router control plane (`APP_MODE=all`): `GET /settings/router` (overview),
   `GET /settings/router/models`, `PUT /settings/router/settings` (presets,
   policy, blocklist, model overrides; with a tracker store the sections are

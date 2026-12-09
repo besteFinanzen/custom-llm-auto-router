@@ -15,6 +15,9 @@ detailed map.
 | Gateway endpoints, tracker mount | `gateway.py`, `sse.py` |
 | Usage recording / live state | `tracker.py`, `state.py` |
 | Tracker API routes | `worktracker/api.py`, `worktracker/app.py` |
+| Skill validation, scan gate, bootstrap text | `worktracker/skills.py` |
+| Skill admin API & public catalog | `worktracker/skills_api.py`, `worktracker/skills_catalog.py` |
+| Skill scanner container | `deploy/scanner/`, `deploy/compose.yaml` |
 | Tracker storage & schema | `worktracker/store.py`, `worktracker/cli.py` |
 | Attribution contract | `worktracker/attribution.py` |
 | Budgets & remote budget checks | `worktracker/budgets.py` |
@@ -37,6 +40,9 @@ detailed map.
 4. Commit hooks and WakaTime heartbeats attach git state, tool/file events and
    presence, giving per-project / per-branch / per-commit accounting.
 5. `budgets.py` gates the next request; `jobs.py` + `benchmarks.py` score models.
+6. Skill uploads are validated, hashed and scanned before activation; the active
+   versions are published at `/skills/<token>/…` and a missing-attribution
+   request may receive the setup skill once per session/device/IP.
 
 ## Contracts that must not drift
 
@@ -50,6 +56,10 @@ detailed map.
 - **Split mode**: `APP_MODE=router` mirrors usage to
   `<TRACKER_REMOTE_URL>/worktracker/api/usage` and checks
   `<TRACKER_REMOTE_URL>/worktracker/api/budget/check`.
+- **Skill gate**: `clean` activates, `quarantined` needs an audited reason,
+  `blocked` and `failed` never activate. The catalog `version` is the content
+  hash and must change whenever bytes change. A configured scanner is
+  authoritative and fails closed; never fall back silently.
 
 ## Project agent roster
 

@@ -33,11 +33,15 @@ async function request(path, options = {}) {
     headers: { Accept: "application/json", ...headers },
   };
   if (body !== undefined) {
-    const raw = typeof body === "string"
+    const form = typeof FormData !== "undefined" && body instanceof FormData;
+    const raw = form
+      || typeof body === "string"
       || (typeof Blob !== "undefined" && body instanceof Blob)
       || (typeof ArrayBuffer !== "undefined"
         && (body instanceof ArrayBuffer || ArrayBuffer.isView(body)));
-    if (!init.headers["Content-Type"]) init.headers["Content-Type"] = "application/json";
+    if (!form && !init.headers["Content-Type"]) {
+      init.headers["Content-Type"] = "application/json";
+    }
     init.body = raw ? body : JSON.stringify(body);
   }
   const response = await fetch(`${BASE}${path}`, init);
@@ -63,6 +67,7 @@ export const api = {
   del: (path, options = {}) => request(path, { ...options, method: "DELETE" }),
   upload: (path, body, contentType = "application/octet-stream") =>
     request(path, { method: "POST", body, headers: { "Content-Type": contentType } }),
+  uploadForm: (path, form, method = "POST") => request(path, { method, body: form }),
   request,
 };
 

@@ -367,6 +367,46 @@ that validates the token before writing, never blocks a commit and queues
 reports during outages. VS Code uses the WakaTime-compatible API at
 `https://<host>/api/v1`.
 
+### Skills catalog
+
+Upload skill packs in **Admin → Skills** as a folder, a zip archive, or a single
+`SKILL.md`. Every upload becomes an immutable content-hashed version and is
+scanned before it can be activated:
+
+| Scan result | Action |
+| --- | --- |
+| `clean` (complete, score ≤ 20, no high/critical) | one click to activate |
+| `quarantined` (21–50 or any high) | activate with a typed, audited reason |
+| `blocked` (≥ 51, critical, or a hard rule) | never activatable |
+| `failed` (scanner down, timeout, incomplete) | not activatable |
+
+Point each device at the read-only catalog in `opencode.json`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "skills": ["https://router.example.com/skills/skc_…/"]
+}
+```
+
+Generate and rotate catalog tokens in the UI; only the SHA-256 hash is stored and
+tokens are masked in access logs. The catalog serves active versions only at
+`/skills/<token>/index.json` and `/skills/<token>/<id>/<file>`, with the content
+hash as `ETag` so OpenCode refreshes changed skills.
+
+Scanning uses the built-in deterministic rules unless `SKILLS_SCANNER_URL` is
+set. The optional isolated container lives in `deploy/scanner` and is wired into
+`deploy/compose.yaml`; it runs pinned `skillspector` with `--no-llm`, has no
+published port and no network beyond the internal scanner network. A configured
+scanner is authoritative: if it is down, uploads are stored as `failed` rather
+than silently falling back.
+
+When attribution is missing and `TRACKER_ATTRIBUTION_MODE=warn`, the gateway
+injects a compact setup skill once per session/device/IP per hour and adds
+`x-worktracker-setup: required`. In `enforce` mode the same text is included in
+the `400` payload under `setup`. Clients can opt out with
+`x-oc-no-bootstrap: 1`.
+
 - Full reference: `docs/worktracker.md`
 - Dokploy single-app and split deployments: `deploy/DOKPLOY.md`
 - Live verification of a running deployment: `scripts/e2e_worktracker.py`

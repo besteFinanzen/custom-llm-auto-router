@@ -54,6 +54,7 @@ from titles import TitleCache
 from tracker import PostgresUsage
 from worktracker import attribution
 from worktracker import jobs as job_profiles
+from worktracker import skills as skill_registry
 from worktracker.api import page as worktracker_page
 from worktracker.api import router as worktracker_router
 from worktracker.api import waka as worktracker_waka
@@ -64,6 +65,8 @@ from worktracker.config import Settings as WorktrackerSettings
 from worktracker.refresh_scheduler import start_alerts, start_scheduler
 from worktracker.secrets import SecretStore
 from worktracker.security_headers import install_security_headers
+from worktracker.skills_api import router as skills_router
+from worktracker.skills_catalog import router as skills_catalog
 from worktracker.store import TrackerStore
 
 FAILOVER_STATUSES = {401, 403, 408, 409, 429, 500, 502, 503, 504}
@@ -365,6 +368,8 @@ class Runtime:
         self.models: dict[str, Model] = {}
         self.model_index = ModelIndex(self.models, self.catalog.presets, self.ranks)
         self.rate_events: dict[str, tuple[int, float]] = {}
+        self.bootstrap_cache: tuple[float, str, str, str] | None = None
+        self.bootstrap_sent: dict[str, float] = {}
         self.tracker_error: str | None = None
         self.worktracker_error: str | None = None
         self.worktracker: TrackerStore | None = None
@@ -625,6 +630,66 @@ class Runtime:
                 rec.get("latency_ms"), rec.get("ttft_ms"), error[:500], status)
         except Exception as exc:
             self.worktracker_error = f"{type(exc).__name__}: {exc}"
+
+
+_BOOTSTRAP_CACHE_SECONDS = 60.0
+
+
+def _bootstrap_sources(rt: Runtime) -> tuple[str, str, str]:
+    """Return ``(skill_id, version, text)`` for the setup instructions."""
+    now = time.time()
+    cached = rt.bootstrap_cache
+    if cached and cached[0] > now:
+        return cached[1], cached[2], cached[3]
+    skill_id, version, text = "router-setup", "builtin", skill_registry.DEFAULT_BOOTSTRAP
+    if rt.worktracker is not None:
+        try:
+            row = rt.worktracker.skill_bootstrap_active()
+        except Exception:
+            row = None
+        if row:
+            skill_id = str(row["id"])
+            version = str(row["version"])
+            text = str(row["content"])
+    rt.bootstrap_cache = (now + _BOOTSTRAP_CACHE_SECONDS, skill_id, version, text)
+    return skill_id, version, text
+
+
+def _bootstrap_key(request: Request, meta: dict[str, Any]) -> str:
+    for name in ("session", "device"):
+        value = str(meta.get(name) or "")
+        if value:
+            return f"{name}:{value[:128]}"
+    host = request.client.host if request.client else "unknown"
+    return f"ip:{host}"
+
+
+def _claim_bootstrap(rt: Runtime, request: Request, meta: dict[str, Any]) -> bool:
+    throttle = max(0.0, float(rt.wt_settings.skills_bootstrap_throttle_s))
+    key = _bootstrap_key(request, meta)
+    now = time.time()
+    last = rt.bootstrap_sent.get(key)
+    if last is not None and throttle and now - last < throttle:
+        return False
+    rt.bootstrap_sent[key] = now
+    if len(rt.bootstrap_sent) > 5_000:
+        cutoff = now - max(throttle, 3_600.0)
+        rt.bootstrap_sent = {name: seen for name, seen in rt.bootstrap_sent.items()
+                             if seen >= cutoff}
+    return True
+
+
+def _append_bootstrap(body: dict[str, Any], text: str) -> bool:
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return False
+    marker = "Router setup required"
+    for message in messages:
+        if (isinstance(message, dict) and message.get("role") == "system"
+                and marker in str(message.get("content") or "")):
+            return False
+    messages.append({"role": "system", "content": text})
+    return True
 
 
 def err(status: int, msg: str, typ: str = "router_error") -> JSONResponse:
@@ -1226,10 +1291,16 @@ def create_app(config_dir: pathlib.Path | None = None,
     app.state.wt_state_dir = state_dir
     app.state.wt_runtime = rt
     app.state.wt_app_mode = mode
+    app.state.wt_remote_url = rt.remote_url
     if mode == "all":
         app.include_router(worktracker_page)
         app.include_router(worktracker_router, prefix="/worktracker/api")
         app.include_router(worktracker_waka, prefix="/api/v1")
+    if rt.worktracker is not None:
+        app.include_router(skills_router, prefix="/worktracker/api")
+    # The read-only catalog is mounted in every mode; a router-only deployment
+    # proxies it to TRACKER_REMOTE_URL instead of holding a local database.
+    app.include_router(skills_catalog)
 
     @app.post("/v1/chat/completions", dependencies=[Depends(v1_auth("chat"))])
     async def chat(request: Request):
@@ -1267,6 +1338,28 @@ def create_app(config_dir: pathlib.Path | None = None,
         attribution.apply(rec, meta)
         rec.update(kind=kind, session=session, project_id=project_id,
                    project_root=project_root, worktree=worktree)
+        setup_headers: dict[str, str] = {}
+        setup_payload: dict[str, Any] | None = None
+        if problems and rt.wt_settings.attribution_mode != "off":
+            skill_id, skill_version, template = await asyncio.to_thread(
+                _bootstrap_sources, rt)
+            router_url = (rt.wt_settings.public_url
+                          or str(request.base_url)).rstrip("/")
+            rendered = skill_registry.render_bootstrap(template, router_url=router_url)
+            label = f"{skill_id}@{skill_version[:12]}"
+            setup_headers = {"x-worktracker-setup": "required",
+                             "x-worktracker-bootstrap": label}
+            setup_payload = {"skill": skill_id, "version": skill_version,
+                             "text": rendered}
+            rec["bootstrap"] = label
+            if (rt.wt_settings.skills_bootstrap_enabled
+                    and rt.wt_settings.attribution_mode != "enforce"
+                    and kind == "primary"
+                    and not request.headers.get("x-oc-no-bootstrap")
+                    and not request.headers.get("x-oc-scanner")
+                    and _claim_bootstrap(rt, request, meta)
+                    and _append_bootstrap(body, rendered)):
+                rec["bootstrap_injected"] = True
         if problems:
             rec["attribution_warnings"] = problems
             if rt.worktracker:
@@ -1281,9 +1374,12 @@ def create_app(config_dir: pathlib.Path | None = None,
             if rt.wt_settings.attribution_mode == "enforce":
                 rec["error"] = "missing attribution"
                 rt.log_decision(rec)
-                return JSONResponse(
-                    status_code=400,
-                    content=attribution.error_payload(problems, path="/v1/chat/completions"))
+                payload = attribution.error_payload(
+                    problems, path="/v1/chat/completions")
+                if setup_payload:
+                    payload["setup"] = setup_payload
+                return JSONResponse(status_code=400, content=payload,
+                                    headers=setup_headers)
         stream = bool(body.get("stream"))
         max_age = float(rt.policy.get("balance_cache_seconds", 3600))
         budget: dict[str, Any] = {}
@@ -1521,7 +1617,10 @@ def create_app(config_dir: pathlib.Path | None = None,
             b2 = dict(body)
             b2["model"] = m.upstream
             try:
-                return await proxy_call(rt, m, b2, stream, rec)
+                response = await proxy_call(rt, m, b2, stream, rec)
+                if setup_headers:
+                    response.headers.update(setup_headers)
+                return response
             except UpstreamFail as f:
                 rec["tried"].append({"id": m.id, "status": f.status, "error": f.detail[:200]})
                 # Timing must reach track_failure so p95 latency and success

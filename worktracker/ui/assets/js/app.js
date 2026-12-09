@@ -11,6 +11,7 @@ import * as projects from "./views/projects.js";
 import * as project from "./views/project.js";
 import * as models from "./views/models.js";
 import * as settings from "./views/settings.js";
+import * as skills from "./views/skills.js";
 import * as share from "./views/share.js";
 
 const ICONS = {
@@ -20,6 +21,7 @@ const ICONS = {
   projects: '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h3l1.6 2H16a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 16 16H4.5A1.5 1.5 0 0 1 3 14.5v-8Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
   models: '<rect x="5" y="5" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 2.5v2M12 2.5v2M8 15.5v2M12 15.5v2M2.5 8h2M2.5 12h2M15.5 8h2M15.5 12h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
   settings: '<circle cx="10" cy="10" r="2.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10 2.8v2M10 15.2v2M2.8 10h2M15.2 10h2M4.9 4.9l1.4 1.4M13.7 13.7l1.4 1.4M15.1 4.9l-1.4 1.4M6.3 13.7l-1.4 1.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
+  skills: '<path d="M4 3.5h5.5v5H4zM10.5 3.5H16v5h-5.5zM4 11.5h5.5v5H4z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M13.2 11.4v5M10.7 13.9h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
 };
 
 const NAV = [
@@ -33,6 +35,7 @@ const NAV = [
     { key: "models", label: "Models", href: "/models", icon: "models" },
   ] },
   { label: "Admin", items: [
+    { key: "skills", label: "Skills", href: "/skills", icon: "skills" },
     { key: "settings", label: "Settings", href: "/settings", icon: "settings" },
   ] },
 ];
@@ -70,6 +73,7 @@ function resolve(location) {
   if (path === "/projects") return { view: "projects", key: "projects" };
   if (path === "/p") return { view: "project", key: "project" };
   if (path === "/models") return { view: "models", key: "models" };
+  if (path === "/skills") return { view: "skills", key: "skills" };
   if (path === "/settings") return { view: "settings", key: "settings" };
   if (path.startsWith("/share/")) {
     return { view: "share", key: "share", token: decodeURIComponent(path.slice(7)) };
@@ -77,7 +81,7 @@ function resolve(location) {
   return { view: "home", key: "home", redirect: true };
 }
 
-const VIEWS = { home, live, spend, projects, project, models, settings, share };
+const VIEWS = { home, live, spend, projects, project, models, skills, settings, share };
 
 // ------------------------------------------------------------------ chrome
 function renderNav(path) {
@@ -110,13 +114,15 @@ function renderCrumbs(route, params) {
   if (route.key === "models") title = params.model
     ? `Models <span class="sep">/</span> <strong>${esc(params.model)}</strong>`
     : "Models";
+  if (route.key === "skills") title = "Skills";
   if (route.key === "settings") title = "Settings";
   crumbs.innerHTML = route.key === "home" ? `<strong>Home</strong>` : `${path}${title}`;
 }
 
 function renderRange(route, ctx) {
   const host = document.getElementById("range-host");
-  if (route.key === "home" || route.key === "settings" || route.key === "share") {
+  if (route.key === "home" || route.key === "skills" || route.key === "settings"
+      || route.key === "share") {
     host.innerHTML = "";
     return;
   }

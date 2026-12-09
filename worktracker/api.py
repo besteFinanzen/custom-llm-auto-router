@@ -67,6 +67,8 @@ _SECRET_QUERY_KEYS = frozenset(
 _SECRET_QUERY_RE = re.compile(
     r"(?i)([?&](?:" + "|".join(sorted(map(re.escape, _SECRET_QUERY_KEYS)))
     + r")=)[^&#]*")
+#: Catalog tokens are part of the path, so mask them before access logging.
+_SECRET_PATH_RE = re.compile(r"(/skills/)skc_[A-Za-z0-9_-]+")
 
 
 def _query_auth_allowed(request: Request) -> bool:
@@ -96,8 +98,8 @@ def _token(request: Request) -> str:
 
 
 def _redact_url(value: str) -> str:
-    """Mask credential-bearing query parameters before a URL is logged."""
-    return _SECRET_QUERY_RE.sub(r"\1redacted", value)
+    """Mask credential-bearing query values and paths before a URL is logged."""
+    return _SECRET_PATH_RE.sub(r"\1redacted", _SECRET_QUERY_RE.sub(r"\1redacted", value))
 
 
 class _AccessLogRedactor(logging.Filter):
