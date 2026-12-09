@@ -345,6 +345,12 @@ presets:
     on_no_match: fallback  # or error
 ```
 
+A request that carries `tools` is only routed to a model that can call them,
+even when the preset does not set `require_tools` (that flag makes tool support
+mandatory instead of request-dependent). If no tool-capable model is eligible,
+the call is still served and the decision log records `tools_relaxed: true`
+rather than failing with an upstream "no endpoints support tool use" 404.
+
 **Models → Models** edits concrete aliases (costs, context/output limits,
 canonical group, rank, tools/image/alias-only and enabled state); canonical rows
 open their provider aliases. **Mark free** writes `cost_override: 0`, so the

@@ -98,6 +98,24 @@ def test_sync_discovered_uses_provider_pricing_and_limits(tmp_path, stub):
     assert unknown["output"] == 4096
 
 
+def test_sync_discovered_reads_openrouter_parameter_list(tmp_path, stub):
+    stub.httpd.state["models"] = [
+        {"id": "params-tools", "supported_parameters": ["tools", "temperature"]},
+        {"id": "params-music", "supported_parameters": ["max_tokens", "seed"]},
+        {"id": "no-params"},
+    ]
+    (tmp_path / "state").mkdir()
+    catalog = Catalog.load(_write(tmp_path, DISCOVERY_YAML.format(url=stub.base_url)))
+    with httpx.Client() as c:
+        out = sync_discovered(catalog, tmp_path / "state", c)
+
+    # OpenRouter publishes callable parameters, not a capability flag: a music
+    # model must not inherit the optimistic tool-calling default.
+    assert out["models"]["fake/params-tools"]["tools"] is True
+    assert out["models"]["fake/params-music"]["tools"] is False
+    assert out["models"]["fake/no-params"]["tools"] is True
+
+
 def test_load_discovered_skips_curated_duplicates(tmp_path):
     catalog = Catalog.load(_write(tmp_path, DISCOVERY_YAML.format(
         url="http://127.0.0.1:9/v1")))

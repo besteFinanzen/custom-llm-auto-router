@@ -83,6 +83,15 @@ def _metadata(item: dict, dconf: dict) -> dict:
     if not isinstance(tools, bool):
         tools = item.get("tool_call") if isinstance(item.get("tool_call"), bool) else item.get("tools")
     if not isinstance(tools, bool):
+        # OpenRouter lists callable parameters instead of a capability flag. An
+        # absent "tools" entry is authoritative, not missing data: without this
+        # the optimistic default lets a music/audio model into tool-using
+        # routing, where the upstream then answers 404 "no endpoints support
+        # tool use".
+        params = item.get("supported_parameters")
+        if isinstance(params, list):
+            tools = "tools" in {str(p).lower() for p in params}
+    if not isinstance(tools, bool):
         tools = None
 
     modalities = _dig(item, "modalities", "input")

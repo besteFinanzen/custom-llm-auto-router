@@ -1373,6 +1373,8 @@ def create_app(config_dir: pathlib.Path | None = None,
                 candidates = ranked["candidates"]
                 rec["rejected"] = ranked["rejected"]
                 rec["context"] = ranked["context"]
+                if ranked.get("tools_relaxed"):
+                    rec["tools_relaxed"] = True
                 if ranked.get("escalated"):
                     rec["preset"] = ranked["preset"]
                     rec["escalated"] = True
@@ -1384,6 +1386,8 @@ def create_app(config_dir: pathlib.Path | None = None,
                     rec["rejected"] = relaxed["rejected"]
                     rec["context"] = relaxed["context"]
                     rec["job_fallback"] = job.get("on_no_match")
+                    if relaxed.get("tools_relaxed"):
+                        rec["tools_relaxed"] = True
                     if candidates and job.get("on_no_match") == "cheapest":
                         # Cheapest for *this request*, not the per-1M headline.
                         ctx = relaxed["context"] or {}
@@ -1421,6 +1425,8 @@ def create_app(config_dir: pathlib.Path | None = None,
                         rt.state, rt.models, body)
                     rec["rejected"].extend(fallback["rejected"])
                     candidates = _merge_candidates(candidates, fallback["candidates"])
+                    if fallback.get("tools_relaxed"):
+                        rec["tools_relaxed"] = True
 
         if (rt.budget and candidates
                 and (project_id or rt.wt_settings.attribution_mode != "off")):

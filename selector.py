@@ -341,14 +341,18 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                     required_context: int | None = None,
                     job: Mapping | None = None,
                     metrics: Mapping[str, Mapping] | None = None,
+                    require_tools: bool | None = None,
                     ignore_order: bool = False):
     """Returns (ordered candidates, rejected list) for decision logging.
 
     `models` is the candidate universe (curated catalog + discovered); defaults to
     catalog models.  `job` adds per-job score floors, weights and latency/success
     constraints.  `required_context` is the estimated prompt + output reserve.
+    `require_tools` comes from the request itself: a preset that merely tolerates
+    tool calling must still not pick a model that cannot serve it.
     """
     preset = _preset_for_job(catalog.presets[preset_name], job)
+    need_tools = bool(preset.get("require_tools")) or bool(require_tools)
     source = models if models is not None else catalog.models
     floors = {str(k): float(v) for k, v in (job or {}).get("min_scores", {}).items()}
     max_latency = (job or {}).get("max_latency_p95_ms")
@@ -367,7 +371,7 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
             m, ranks, state, catalog.providers, catalog.policy, catalog.blocklist,
             cost_ceiling=preset.get("max_cost"),
             context_floor=context_floor,
-            require_tools=bool(preset.get("require_tools")),
+            require_tools=need_tools,
             job_floors=floors or None,
             max_latency=max_latency,
             min_success=min_success,
@@ -443,13 +447,28 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
     in ascending cost order (never falling back to a smaller context window).
     """
     requirement = context_requirement(catalog.presets[preset_name], catalog.policy, body)
+    # Tool calling is a property of the request, not only of the preset: a preset
+    # that tolerates tools must still not answer a tool-bearing call with a model
+    # that cannot call them (OpenRouter answers 404 "no endpoints support tool
+    # use").  When no tool-capable model is eligible the call is still served
+    # without tools and the decision records the relaxation.
+    need_tools = bool((body or {}).get("tools"))
     candidates, rejected = rank_candidates(
         catalog, preset_name, ranks, state, models,
-        required_context=requirement["required_context"], job=job, metrics=metrics)
+        required_context=requirement["required_context"], job=job, metrics=metrics,
+        require_tools=need_tools)
+    tools_relaxed = False
+    if not candidates and need_tools:
+        candidates, rejected = rank_candidates(
+            catalog, preset_name, ranks, state, models,
+            required_context=requirement["required_context"], job=job, metrics=metrics,
+            require_tools=False)
+        tools_relaxed = bool(candidates)
     result = {
         "preset": preset_name,
         "requested_preset": preset_name,
         "escalated": False,
+        "tools_relaxed": tools_relaxed,
         "candidates": candidates,
         "rejected": rejected,
         "context": requirement,
@@ -477,7 +496,8 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
     for name in order:
         alt, alt_rejected = rank_candidates(
             catalog, name, ranks, state, models,
-            required_context=requirement["required_context"], job=job, metrics=metrics)
+            required_context=requirement["required_context"], job=job, metrics=metrics,
+            require_tools=need_tools)
         if alt:
             result.update(preset=name, escalated=True, candidates=alt, rejected=alt_rejected)
             return result
@@ -518,7 +538,8 @@ def preview_job(catalog: Catalog, ranks: Ranks, state: State,
     requirement = context_requirement(catalog.presets[preset_name], catalog.policy, body)
     candidates, rejected = rank_candidates(
         catalog, preset_name, ranks, state, models,
-        required_context=requirement["required_context"], job=job, metrics=metrics)
+        required_context=requirement["required_context"], job=job, metrics=metrics,
+        require_tools=bool((body or {}).get("tools")))
     eligible = []
     for model in candidates[:25]:
         cost_in, cost_out, context, tools = effective(model, ranks)

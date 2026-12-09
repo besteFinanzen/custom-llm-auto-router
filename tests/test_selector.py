@@ -13,6 +13,7 @@ from selector import (
     context_requirement,
     effective,
     rank_candidates,
+    rank_for_request,
     score,
 )
 from state import State
@@ -111,6 +112,37 @@ def test_require_tools(cat, st, rk):
     cat.presets["low"]["require_tools"] = True
     cands, _ = rank_candidates(cat, "low", rk, st)
     assert [m.id for m in cands] == ["p1/free"]
+
+
+TOOLS_BODY = {"messages": [{"role": "user", "content": "hi"}],
+              "tools": [{"type": "function", "function": {"name": "read"}}]}
+
+
+def test_tool_request_skips_models_that_cannot_call_tools(cat, st, rk):
+    # `low` tolerates tools but does not demand them; the request does.
+    ranked = rank_for_request(cat, "low", rk, st, None, TOOLS_BODY)
+    assert "p2/small" not in [m.id for m in ranked["candidates"]]
+    assert ranked["tools_relaxed"] is False
+    assert any(r["id"] == "p2/small" and "no tool calling" in r["reason"]
+               for r in ranked["rejected"])
+
+
+def test_tool_request_relaxes_when_no_model_can_call_tools(cat, st, rk):
+    for model in cat.models.values():
+        model.tools = False
+    ranked = rank_for_request(cat, "low", rk, st, None, TOOLS_BODY)
+    # Serving the call without tools beats failing it outright.
+    assert ranked["tools_relaxed"] is True
+    assert {m.id for m in ranked["candidates"]} == {"p1/free", "p2/small"}
+
+
+def test_explicit_tool_preset_never_relaxes(cat, st, rk):
+    cat.presets["low"]["require_tools"] = True
+    for model in cat.models.values():
+        model.tools = False
+    ranked = rank_for_request(cat, "low", rk, st, None, TOOLS_BODY)
+    assert ranked["candidates"] == []
+    assert ranked["tools_relaxed"] is False
 
 
 def test_cooldown_excluded(cat, st, rk):
