@@ -411,7 +411,11 @@ def scan_files(files: dict[str, str], *, scanner_url: str = "", scanner_token: s
             timeout=timeout,
         )
     except httpx.HTTPError as exc:
-        raise ScannerUnavailable(f"scanner request failed: {exc}") from exc
+        hint = ""
+        if isinstance(exc, httpx.ConnectError):
+            hint = (" (check SKILLS_SCANNER_URL and that the scanner shares a "
+                    "Docker network with this app)")
+        raise ScannerUnavailable(f"scanner request failed: {exc}{hint}") from exc
     if response.status_code >= 400:
         detail = response.text[:300]
         raise ScannerUnavailable(f"scanner returned {response.status_code}: {detail}")

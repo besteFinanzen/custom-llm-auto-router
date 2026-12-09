@@ -3514,9 +3514,15 @@ class TrackerStore:
                VALUES (%s, %s, %s, %s, %s)""",
             (actor or "", action, skill_id, version, Jsonb(dict(detail or {}))))
 
-    def skill_audit_list(self, limit: int = 100) -> list[dict[str, Any]]:
-        rows = self._fetchall(
-            "SELECT * FROM skill_audit ORDER BY ts DESC LIMIT %s", (max(1, min(500, limit)),))
+    def skill_audit_list(self, limit: int = 100, skill_id: str = "") -> list[dict[str, Any]]:
+        limit = max(1, min(500, limit))
+        if skill_id:
+            rows = self._fetchall(
+                """SELECT * FROM skill_audit WHERE skill_id = %s
+                    ORDER BY ts DESC LIMIT %s""", (skill_id, limit))
+        else:
+            rows = self._fetchall(
+                "SELECT * FROM skill_audit ORDER BY ts DESC LIMIT %s", (limit,))
         for row in rows:
             row["ts"] = _iso(row["ts"])
         return rows
@@ -3551,7 +3557,7 @@ class TrackerStore:
     def skill_versions(self, skill_id: str) -> list[dict[str, Any]]:
         rows = self._fetchall(
             """SELECT skill_id, version, status, scan_status, scan_engine, scan_error,
-                      file_count, size_bytes, meta, created_at, created_by
+                      scan_report, file_count, size_bytes, meta, created_at, created_by
                  FROM skill_versions WHERE skill_id = %s
                 ORDER BY created_at DESC""", (skill_id,))
         for row in rows:

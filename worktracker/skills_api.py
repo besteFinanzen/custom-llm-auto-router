@@ -237,7 +237,7 @@ async def get_skill(request: Request, skill_id: str):
     row = await _run(_store(request).skill_get, skill_id)
     if row is None:
         raise HTTPException(status_code=404, detail="skill not found")
-    row["audit"] = await _run(_store(request).skill_audit_list, 50)
+    row["audit"] = await _run(_store(request).skill_audit_list, 50, skill_id)
     return row
 
 

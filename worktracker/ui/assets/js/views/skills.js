@@ -69,9 +69,10 @@ function openUpload(ctx, data) {
           const archive = dialog.querySelector("#skill-archive");
           const markdown = dialog.querySelector("#skill-markdown").value || "";
           if (!id) { toast("Skill ID is required", "bad"); return false; }
+          let result = null;
           try {
             if (!folder.files.length && !archive.files.length && markdown.trim()) {
-              await api.post("/skills", { id, display_name: displayName, markdown });
+              result = await api.post("/skills", { id, display_name: displayName, markdown });
             } else {
               const form = new FormData();
               form.append("id", id);
@@ -86,11 +87,12 @@ function openUpload(ctx, data) {
                 toast("Choose a folder, a zip, or paste SKILL.md", "bad");
                 return false;
               }
-              await api.uploadForm("/skills", form);
+              result = await api.uploadForm("/skills", form);
             }
             toast("Uploaded — review the scan before activating", "good");
             close();
-            ctx.reload();
+            await ctx.reload();
+            if (result && result.version) openReport(result.version);
           } catch (error) {
             toast(error.message || "Upload failed", "bad");
             return false;
@@ -422,10 +424,11 @@ async function sendActivate(id, version, reason, ctx) {
 
 async function rescan(id, version, ctx) {
   try {
-    await api.post(
+    const result = await api.post(
       `/skills/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}/scan`, {});
     toast("Rescanned", "good");
-    ctx.reload();
+    await ctx.reload();
+    if (result && result.version) openReport(result.version);
   } catch (error) {
     toast(error.message || "Rescan failed", "bad");
   }

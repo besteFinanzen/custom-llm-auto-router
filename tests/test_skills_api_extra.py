@@ -56,6 +56,8 @@ def test_archive_upload_and_file_browsing(api):
     detail = api.get("/worktracker/api/skills/demo-skill", headers=ADMIN)
     assert detail.status_code == 200
     assert detail.json()["versions"][0]["version"] == version
+    report = detail.json()["versions"][0]["scan_report"]
+    assert report["engine"] == "builtin" and report["complete"] is True
 
     listing = api.get(f"/worktracker/api/skills/demo-skill/versions/{version}",
                       headers=ADMIN).json()
@@ -78,6 +80,10 @@ def test_rescan_and_bootstrap_requires_active(api):
         f"/worktracker/api/skills/demo-skill/versions/{version}/scan", headers=ADMIN)
     assert rescanned.status_code == 200
     assert rescanned.json()["version"]["status"] == "clean"
+    assert rescanned.json()["version"]["scan_report"]["engine"] == "builtin"
+    detail = api.get("/worktracker/api/skills/demo-skill", headers=ADMIN).json()
+    assert detail["versions"][0]["scan_status"] == "clean"
+    assert detail["versions"][0]["scan_report"]["engine"] == "builtin"
     denied = api.post("/worktracker/api/skills/demo-skill/bootstrap",
                       json={"enabled": True}, headers=ADMIN)
     assert denied.status_code == 400
@@ -111,8 +117,11 @@ def test_version_endpoint_requires_matching_id(api):
 
 def test_audit_catalog_settings_and_archive_flow(api):
     version = _folder(api).json()["version"]["version"]
+    _folder(api, "other-skill")
     assert api.post("/worktracker/api/skills/demo-skill/activate",
                     json={"version": version}, headers=ADMIN).status_code == 200
+    detail = api.get("/worktracker/api/skills/demo-skill", headers=ADMIN).json()
+    assert detail["audit"] and {event["skill_id"] for event in detail["audit"]} == {"demo-skill"}
     audit = api.get("/worktracker/api/skills/audit", headers=ADMIN)
     assert audit.status_code == 200
     actions = {event["action"] for event in audit.json()["events"]}
