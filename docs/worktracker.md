@@ -489,7 +489,9 @@ Scanning happens inline before a version can be activated:
 
 `SKILLS_SCANNER_URL` selects the external container in `deploy/scanner`
 (pinned `skillspector`, static `--no-llm` scan, token-authenticated, internal
-network only). A configured scanner is authoritative: if it is down, the version
+network only). Point it at a stable DNS alias — a Compose service name, or a
+Dokploy Swarm network alias — never at a container ID, because names change on
+every deploy. A configured scanner is authoritative: if it is down, the version
 is `failed`; the built-in deterministic rules are used only when no scanner is
 configured. Every new hash is scanned again.
 

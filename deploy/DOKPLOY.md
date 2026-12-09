@@ -223,7 +223,14 @@ domain and no published port.
    `Dockerfile Path = deploy/scanner/Dockerfile` and
    `Docker Context Path = deploy/scanner` — the Dockerfile copies
    `requirements.txt` and `app.py` from that context. No build stage.
-3. **Scanner environment:**
+3. **Pin a stable DNS alias.** Generated container and Swarm task names change
+   with every release, so never point the app at a container ID or at whatever
+   name `docker ps` happens to show. On the scanner application open
+   **Advanced → Swarm Settings → Network** and add an entry with
+   `Target = skills-internal` and `Aliases = skills-scanner`. The alias is part
+   of the service definition, so Dokploy re-applies it on every deploy and
+   `http://skills-scanner:8080` stays valid across rebuilds.
+4. **Scanner environment:**
 
    ```dotenv
    SCANNER_TOKEN=<openssl rand -hex 32>
@@ -236,26 +243,31 @@ domain and no published port.
    your Dokploy version exposes resource limits, cap memory at 1 GB / 1 CPU;
    the image runs as uid 10001 and only writes under `/tmp`, so mount a small
    volume at `/tmp` if you want the rest read-only.
-4. **Deploy the scanner** and confirm clean `uvicorn` startup in its logs.
-5. **Wire the app.** On the router/tracker application set:
+5. **Deploy the scanner** and confirm clean `uvicorn` startup in its logs.
+6. **Wire the app.** On the router/tracker application set:
 
    ```dotenv
-   SKILLS_SCANNER_URL=http://<scanner-app-name>:8080
+   SKILLS_SCANNER_URL=http://skills-scanner:8080
    SKILLS_SCANNER_TOKEN=<same value as SCANNER_TOKEN>
    SKILLS_SCANNER_TIMEOUT=120
    ```
 
-   `<scanner-app-name>` is the Dokploy application name from step 2 — use it,
-   never `localhost` (loopback points at the app container itself). Attach that
-   application to `skills-internal` too and keep it on `dokploy-network` for its
-   public domain, then redeploy.
+   `skills-scanner` is the alias from step 3, not an application or container
+   name, and never `localhost` (loopback points at the app container itself).
+   Attach that application to `skills-internal` too and keep it on
+   `dokploy-network` for its public domain, then redeploy.
 6. **Verify.** From the app container terminal:
-   `curl -s http://<scanner-app-name>:8080/healthz` must return
+   `curl -s http://skills-scanner:8080/healthz` must return
    `{"ok":true,"engine":"skillspector",...}`. Upload a test skill and check that
    its scan report shows engine `skillspector`. A configured scanner is
    authoritative: if it is down, uploads are stored as `failed` and cannot be
    activated; the app does not silently fall back to the built-in rules, and
    already-active skills keep serving.
+
+If name resolution still breaks after a redeploy, check the alias rather than
+changing `SKILLS_SCANNER_URL`: `docker service inspect <service>` should list
+`skills-scanner` under `Networks → Aliases`, and the app logs show
+`scanner request failed: ... Name or service not known` when it is missing.
 
 The two-application setup above is the production shape. `deploy/compose.yaml` is
 an optional single-node reference for local or plain-Docker hosts (app, scanner,
