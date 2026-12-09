@@ -55,7 +55,17 @@ minimum 10 characters). Sign-in creates a random session token stored hashed in
 `niktrack_session` cookie (`Secure` behind HTTPS, `__Host-` prefix when secure).
 Cookie-authenticated writes must be same-origin; set `TRACKER_PUBLIC_URL` so the
 CSRF origin check is stable behind a proxy. Settings → Security can change the
-password and revoke sessions. Passkeys and GitHub OAuth are planned follow-ups.
+password, revoke sessions, and register passkeys.
+
+Passkeys (WebAuthn) are a passwordless second way to prove the owner identity.
+Settings → Security adds a passkey for the current device (Touch ID, Windows
+Hello, or a phone); the browser keeps the private key and only the public key is
+stored in `tracker_passkeys`. Sign-in offers “Sign in with a passkey” once one is
+registered. Ceremonies require HTTPS (or localhost) and a relying-party ID that
+matches the page host, so set `TRACKER_PUBLIC_URL` (for example
+`https://tracker.example.com`) behind a TLS proxy. Challenges are one-shot rows
+in `tracker_passkey_challenges`, so options and verify may be served by
+different workers. GitHub OAuth is still a planned follow-up.
 
 Administrative writes are fail-closed until an owner password or token exists.
 Remote first boot requires a one-time `TRACKER_SETUP_TOKEN` (or
@@ -68,8 +78,8 @@ token can ingest hook events but cannot read analytics. Tokens are accepted from
 is accepted only on the legacy WakaTime `/api/v1` prefix. Access logs redact
 query credentials. When behind a reverse proxy, list it in
 `TRACKER_TRUSTED_PROXIES`; forwarding headers from other peers are ignored.
-`GET /worktracker/api/auth/status` reports `setup_required`, `open`, `method` and
-`app_mode` for client bootstrapping.
+`GET /worktracker/api/auth/status` reports `setup_required`, `open`, `method`,
+`passkey_count` and `app_mode` for client bootstrapping.
 
 ## Attribution
 
@@ -281,14 +291,16 @@ instead of looking like zero activity.
 
 - `tracker_owner` — the single owner password hash.
 - `tracker_web_sessions` — hashed browser session tokens with expiry/last seen.
+- `tracker_passkeys` — registered WebAuthn public keys (never private keys).
+- `tracker_passkey_challenges` — one-shot registration/sign-in challenges.
 - `tracker_settings` — JSONB settings (SMTP, thresholds, feature flags).
 - `tracker_features` / `tracker_feature_links` — features and their links.
 - `tracker_share_links` — hashed public share tokens and view timestamps.
 - `tracker_alert_log` — delivered/failed alerts for dedupe and audit.
 
-`TrackerStore.clear()` truncates usage and tracker data, including the owner and
-sessions; it deliberately leaves `tracker_settings` (SMTP/threshold config) in
-place.
+`TrackerStore.clear()` truncates usage and tracker data, including the owner,
+sessions and passkeys; it deliberately leaves `tracker_settings`
+(SMTP/threshold config) in place.
 
 ## Budgets
 
@@ -437,7 +449,9 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   calendar / day / model / window / matrix / attention
 - Browser auth: `GET /auth/status`, `POST /auth/setup`, `POST /auth/login`,
   `POST /auth/logout`, `POST /auth/password`, `GET /auth/sessions`,
-  `DELETE /auth/sessions/{id}`
+  `DELETE /auth/sessions/{id}`, `GET /auth/passkeys`,
+  `POST /auth/passkeys/register/options|verify`,
+  `POST /auth/passkeys/login/options|verify`, `DELETE /auth/passkeys/{id}`
 - Features: list, suggest, create, detail, update, delete, link/unlink
 - Sharing: `GET/POST /settings/shares`, `DELETE /settings/shares/{id}`, public
   `GET /share/{token}`

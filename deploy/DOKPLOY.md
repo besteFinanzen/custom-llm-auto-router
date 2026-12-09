@@ -159,7 +159,9 @@ at creation. Use a `router`-scoped key as the OpenCode plugin's
 
 - Dashboard: `https://<domain>/` — the first visit asks you to create the single
   owner password; after that the UI uses an HttpOnly session cookie. API tokens
-  still work for scripts and can be minted under **Settings → API keys**
+  still work for scripts and can be minted under **Settings → API keys**.
+  Passkeys can be added under **Settings → Security**; WebAuthn needs HTTPS and
+  a `TRACKER_PUBLIC_URL` that matches the public host
 - Public project summaries: `https://<domain>/share/<token>` (revocable)
 - Health (includes tracker status): `https://<domain>/healthz`
 - WakaTime-compatible API for the official VS Code extension: `https://<domain>/api/v1`

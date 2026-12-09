@@ -539,6 +539,32 @@ class TrackerStore:
                    user_agent text,
                    ip text)""",
             "CREATE INDEX IF NOT EXISTS tracker_web_sessions_expiry_idx ON tracker_web_sessions (expires_at)",
+            """CREATE TABLE IF NOT EXISTS tracker_passkeys (
+                   id uuid PRIMARY KEY,
+                   credential_id text NOT NULL UNIQUE,
+                   public_key text NOT NULL,
+                   sign_count bigint NOT NULL DEFAULT 0,
+                   aaguid text,
+                   fmt text,
+                   label text,
+                   transports text,
+                   device_type text,
+                   backed_up boolean NOT NULL DEFAULT false,
+                   user_verified boolean NOT NULL DEFAULT false,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   last_used_at timestamptz,
+                   ip text,
+                   user_agent text)""",
+            "CREATE INDEX IF NOT EXISTS tracker_passkeys_created_idx "
+            "ON tracker_passkeys (created_at)",
+            """CREATE TABLE IF NOT EXISTS tracker_passkey_challenges (
+                   id uuid PRIMARY KEY,
+                   challenge text NOT NULL,
+                   kind text NOT NULL,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   expires_at timestamptz NOT NULL)""",
+            "CREATE INDEX IF NOT EXISTS tracker_passkey_challenges_expiry_idx "
+            "ON tracker_passkey_challenges (expires_at)",
             """CREATE TABLE IF NOT EXISTS tracker_features (
                    id uuid PRIMARY KEY,
                    project_key text NOT NULL,
@@ -2960,6 +2986,83 @@ class TrackerStore:
                 "DELETE FROM tracker_web_sessions WHERE id <> %s", (keep_id,))
             return cur.rowcount
 
+    # ------------------------------------------------------------------ passkeys
+    def create_passkey_challenge(self, challenge: str, kind: str,
+                                 ttl_s: int = 300) -> str:
+        challenge_id = uuid.uuid4()
+        self._execute(
+            """INSERT INTO tracker_passkey_challenges (id, challenge, kind, expires_at)
+               VALUES (%s,%s,%s, now() + (%s * interval '1 second'))""",
+            (challenge_id, challenge, kind, max(1, int(ttl_s))))
+        self._execute(
+            "DELETE FROM tracker_passkey_challenges WHERE expires_at < now()")
+        return str(challenge_id)
+
+    def consume_passkey_challenge(self, challenge_id: str, kind: str) -> str | None:
+        """Delete and return a challenge, so every challenge is used at most once."""
+        try:
+            uid = uuid.UUID(str(challenge_id))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        row = self._fetchone(
+            """DELETE FROM tracker_passkey_challenges
+               WHERE id = %s AND kind = %s AND expires_at > now()
+               RETURNING challenge""", (uid, kind))
+        return str(row["challenge"]) if row else None
+
+    def list_passkeys(self) -> list[dict]:
+        rows = self._fetchall(
+            """SELECT id, credential_id, label, transports, aaguid, fmt, device_type,
+                      backed_up, user_verified, sign_count, created_at, last_used_at
+               FROM tracker_passkeys ORDER BY created_at""")
+        return [{**row, "id": str(row["id"]),
+                 "created_at": _iso(row["created_at"]),
+                 "last_used_at": _iso(row["last_used_at"])}
+                for row in rows]
+
+    def add_passkey(self, record: dict, label: str, ip: str | None = None,
+                    user_agent: str | None = None) -> dict:
+        passkey_id = uuid.uuid4()
+        row = require(self._fetchone(
+            """INSERT INTO tracker_passkeys
+               (id, credential_id, public_key, sign_count, aaguid, fmt, label,
+                transports, device_type, backed_up, user_verified, ip, user_agent)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+            (passkey_id, record["credential_id"], record["public_key"],
+             int(record.get("sign_count") or 0), record.get("aaguid"),
+             record.get("fmt"), (label or "Passkey")[:80], record.get("transports"),
+             record.get("device_type"), bool(record.get("backed_up")),
+             bool(record.get("user_verified")), ip,
+             (user_agent or "")[:400] or None)))
+        return {**row, "id": str(row["id"]),
+                "created_at": _iso(row["created_at"]),
+                "last_used_at": _iso(row["last_used_at"])}
+
+    def passkey_by_credential_id(self, credential_id: str) -> dict | None:
+        row = self._fetchone(
+            "SELECT * FROM tracker_passkeys WHERE credential_id = %s",
+            (credential_id,))
+        return {**row, "id": str(row["id"])} if row else None
+
+    def update_passkey_use(self, passkey_id: str, sign_count: int,
+                           ip: str | None = None,
+                           user_agent: str | None = None) -> None:
+        self._execute(
+            """UPDATE tracker_passkeys
+               SET sign_count = %s, last_used_at = now(), ip = %s, user_agent = %s
+               WHERE id = %s""",
+            (int(sign_count), ip, (user_agent or "")[:400] or None, passkey_id))
+
+    def delete_passkey(self, passkey_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tracker_passkeys WHERE id = %s", (passkey_id,))
+            return cur.rowcount > 0
+
+    def has_passkey(self) -> bool:
+        row = self._fetchone("SELECT 1 FROM tracker_passkeys LIMIT 1")
+        return row is not None
+
     # ------------------------------------------------------------------ settings
     def get_setting(self, key: str, default: Any = None) -> Any:
         row = self._fetchone("SELECT value FROM tracker_settings WHERE key = %s", (key,))
@@ -3347,7 +3450,8 @@ class TrackerStore:
                 "tracker_commits, tracker_commit_files, tracker_commit_usage, "
                 "tracker_budgets, tracker_presence, tracker_job_profiles, "
                 "tracker_rejected_requests, tracker_refresh_runs, tracker_api_keys, "
-                "tracker_owner, tracker_web_sessions, tracker_features, "
+                "tracker_owner, tracker_web_sessions, tracker_passkeys, "
+                "tracker_passkey_challenges, tracker_features, "
                 "tracker_feature_links, tracker_share_links, tracker_alert_log, "
                 "router_model_stats "
                 "RESTART IDENTITY CASCADE")

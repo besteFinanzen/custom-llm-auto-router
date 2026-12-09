@@ -8,6 +8,7 @@ import {
   projectPath, rangeDays, sharePath, dur,
 } from "../lib.js";
 import { navigate } from "../router.js";
+import * as passkeys from "../passkeys.js";
 
 const BACKUP_CHUNK_BYTES = 512 * 1024;
 const MAX_BACKUP_BYTES = 100 * 1024 * 1024;
@@ -78,10 +79,13 @@ function miniCard(title, body) {
 }
 
 async function renderSecurity(host) {
-  const [sessions] = await Promise.all([
+  const [sessions, , passkeyData] = await Promise.all([
     api.get("/auth/sessions").catch(() => ({ sessions: [] })),
     api.get("/auth/status").catch(() => ({})),
+    api.get("/auth/passkeys").catch(() => ({ passkeys: [] })),
   ]);
+  const registered = passkeyData.passkeys || [];
+  const supportsPasskeys = passkeys.supported();
   const rows = (sessions.sessions || []).map((session) => [
     session.current
       ? `${pill("this device", "good")} <span class="mono">${esc(session.ip || "")}</span>`
@@ -98,6 +102,13 @@ async function renderSecurity(host) {
     rows, compact: true,
     empty: empty({ title: "No active sessions" }),
   });
+  const passkeyItems = registered.map((item) => `<div class="list-item" style="padding:10px 0">
+    <div class="li-main">
+      <div class="li-title">${esc(item.label || "Passkey")} ${item.backed_up ? pill("synced", "good") : ""}</div>
+      <div class="li-sub">${esc(passkeySummary(item))}</div>
+    </div>
+    <button class="btn sm danger" data-passkey-del="${attr(item.id)}">Remove</button>
+  </div>`).join("");
   host.innerHTML = `
   <div class="grid g2">
     ${card({ title: "Password", body: `<div class="stack" style="gap:10px">
@@ -107,10 +118,21 @@ async function renderSecurity(host) {
       <div class="row"><button class="btn primary" id="pw-save">Change password</button>
         <span class="muted" style="font-size:11px">Changing it signs out every other device.</span></div>
     </div>` })}
-    ${card({ title: "Stronger sign-in", body: `<div class="stack" style="gap:12px">
-      ${stagedMethod("Passkeys", "WebAuthn with Touch ID / Windows Hello. Stored per device, no shared secret.", "Stage 2")}
-      ${stagedMethod("GitHub", "Link one GitHub account. Useful when you lose the password.", "Stage 3")}
-      <div class="muted" style="font-size:11.5px">Password + cookie is active today. The two cards above are the agreed next stages, not silent placeholders.</div>
+    ${card({ title: "Stronger sign-in", body: `<div class="stack" style="gap:14px">
+      <div class="stack" style="gap:8px">
+        <div class="li-title">Passkeys <span class="muted" style="font-weight:400">· ${registered.length} registered</span></div>
+        <div class="muted" style="font-size:12px">Touch ID, Windows Hello, or a phone. The private key stays on the device; only the public key is stored.</div>
+        ${registered.length ? `<div>${passkeyItems}</div>`
+          : `<div class="muted" style="font-size:12px">No passkeys yet — add one to sign in without the password.</div>`}
+        ${supportsPasskeys ? `<div class="row" style="gap:8px;align-items:flex-end">
+          <div class="field" style="flex:1;margin:0"><label>Device name</label>
+            <input id="passkey-label" maxlength="80" placeholder="Laptop"></div>
+          <button class="btn primary" id="passkey-add">Add passkey</button></div>`
+          : `<div class="muted" style="font-size:12px">This browser cannot use passkeys. Open the site over HTTPS in a browser with WebAuthn support.</div>`}
+      </div>
+      <div style="border-top:1px solid var(--line);padding-top:10px">
+        ${stagedMethod("GitHub", "Link one GitHub account. Useful when you lose the password.", "Stage 3")}
+      </div>
     </div>` })}
   </div>
   <div style="margin-top:16px">${card({ title: "Active sessions", meta: `${rows.length} device${rows.length === 1 ? "" : "s"}`,
@@ -120,6 +142,31 @@ async function renderSecurity(host) {
     button.addEventListener("click", async () => {
       if (!(await confirmDialog({ title: "Revoke this session?", body: "That device has to sign in again.", confirmLabel: "Revoke", danger: true }))) return;
       try { await api.del(`/auth/sessions/${button.dataset.revoke}`); toast("Session revoked"); window.dispatchEvent(new CustomEvent("niktrack:reload")); }
+      catch (error) { toast(error.message, "err"); }
+    });
+  });
+  const addPasskey = host.querySelector("#passkey-add");
+  if (addPasskey) addPasskey.addEventListener("click", async () => {
+    const label = host.querySelector("#passkey-label").value.trim() || "Passkey";
+    addPasskey.disabled = true;
+    try {
+      const started = await api.post("/auth/passkeys/register/options", {});
+      const credential = await passkeys.create(started.options);
+      await api.post("/auth/passkeys/register/verify", {
+        credential, challenge_id: started.challenge_id, label,
+      });
+      toast("Passkey added", "good");
+      window.dispatchEvent(new CustomEvent("niktrack:reload"));
+    } catch (error) {
+      toast(error && error.name && error.name !== "ApiError"
+        ? passkeys.errorText(error) : (error.message || "Could not add the passkey."), "err");
+      addPasskey.disabled = false;
+    }
+  });
+  host.querySelectorAll("[data-passkey-del]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (!(await confirmDialog({ title: "Remove this passkey?", body: "That device can no longer sign in with it.", confirmLabel: "Remove", danger: true }))) return;
+      try { await api.del(`/auth/passkeys/${button.dataset.passkeyDel}`); toast("Passkey removed"); window.dispatchEvent(new CustomEvent("niktrack:reload")); }
       catch (error) { toast(error.message, "err"); }
     });
   });
@@ -134,6 +181,18 @@ async function renderSecurity(host) {
       host.querySelectorAll("input[type=password]").forEach((input) => { input.value = ""; });
     } catch (error) { toast(error.message, "err"); }
   });
+}
+
+function passkeySummary(item) {
+  const bits = [];
+  if (item.device_type) {
+    bits.push(item.device_type === "multi_device"
+      ? "multi-device" : String(item.device_type).replace(/_/g, " "));
+  }
+  if (item.transports) bits.push(String(item.transports).split(",").filter(Boolean).join(" / "));
+  bits.push(`added ${dateShort(item.created_at)}`);
+  bits.push(item.last_used_at ? `last used ${ago(item.last_used_at)}` : "never used");
+  return bits.join(" · ");
 }
 
 function stagedMethod(title, body, stage) {

@@ -310,7 +310,8 @@ token/latency/session details.
 The time range is a control, not a page (`?range=live|today|7d|30d|90d|all`), so
 links keep their context. The first visit asks you to create the single owner
 password; after that the UI uses an HttpOnly session cookie (send a cookie-safe
-`Origin` on writes). Passkeys and GitHub sign-in are planned follow-ups. API
+`Origin` on writes). Passkeys can be added under **Settings → Security** and
+then used from the sign-in screen; GitHub sign-in is a planned follow-up. API
 tokens still work unchanged for the router, hooks and scripts, and can be minted
 under **Settings → API keys**; use `TRACKER_ADMIN_TOKEN` for full control or
 `TRACKER_READ_TOKEN` for viewing.

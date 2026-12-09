@@ -13,6 +13,7 @@ import * as project from "./views/project.js";
 import * as models from "./views/models.js";
 import * as settings from "./views/settings.js";
 import * as share from "./views/share.js";
+import * as passkeys from "./passkeys.js";
 
 const ICONS = {
   home: '<path d="M3 9.5 10 3l7 6.5V17a1 1 0 0 1-1 1h-4v-5H8v5H4a1 1 0 0 1-1-1V9.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
@@ -50,6 +51,7 @@ let authState = null;
 let activeView = null;
 let currentKey = "";
 let sidebarTimer = null;
+let passkeyCount = 0;
 
 // ------------------------------------------------------------------ theme
 function themeValue() {
@@ -204,6 +206,7 @@ async function loadSidebar() {
 function showAuth(mode, message = "") {
   document.getElementById("shell").hidden = true;
   const setup = mode === "setup";
+  const canPasskey = !setup && passkeyCount > 0 && passkeys.supported();
   let root = document.getElementById("auth-root");
   if (!root) {
     root = document.createElement("div");
@@ -246,8 +249,10 @@ function showAuth(mode, message = "") {
           <button class="btn primary" type="submit" style="height:38px">${setup ? "Create owner account" : "Sign in"}</button>
         </form>
         ${setup ? "" : `<div class="auth-methods">
-          <button class="btn" disabled>Passkeys (stage 2)</button>
+          ${canPasskey ? `<button class="btn" type="button" id="auth-passkey">Sign in with a passkey</button>` : ""}
           <button class="btn" disabled>GitHub (stage 3)</button></div>`}
+        ${!setup && passkeyCount > 0 && !canPasskey
+          ? `<div class="auth-note">This browser cannot use passkeys; enter the owner password instead.</div>` : ""}
         <div class="auth-note">${setup
           ? "At least 10 characters. The password cannot be recovered from the database."
           : "Forgot it? Reset with <span class=\"mono\">python -m worktracker password</span> on the host."}</div>
@@ -277,6 +282,28 @@ function showAuth(mode, message = "") {
       button.disabled = false;
     }
   });
+  const passkeyButton = root.querySelector("#auth-passkey");
+  if (passkeyButton) {
+    passkeyButton.addEventListener("click", async () => {
+      const error = root.querySelector("#auth-error");
+      error.textContent = "";
+      passkeyButton.disabled = true;
+      try {
+        const started = await api.post("/auth/passkeys/login/options", {});
+        const credential = await passkeys.get(started.options);
+        await api.post("/auth/passkeys/login/verify", {
+          credential,
+          challenge_id: started.challenge_id,
+          remember: root.querySelector("#auth-remember").checked,
+        });
+        window.location.reload();
+      } catch (failure) {
+        error.textContent = failure && failure.name && failure.name !== "ApiError"
+          ? passkeys.errorText(failure) : (failure.message || "Passkey sign-in failed.");
+        passkeyButton.disabled = false;
+      }
+    });
+  }
   root.querySelector("#auth-password").focus();
 }
 
@@ -389,6 +416,7 @@ async function boot() {
     return;
   }
   if (status.setup_required) { showAuth("setup"); return; }
+  passkeyCount = Number(status.passkey_count || 0);
   if (!status.authenticated && !status.open) { showAuth("login"); return; }
   try { authState = { me: await api.get("/whoami"), status }; }
   catch { showAuth("login", "Sign in to continue."); return; }
