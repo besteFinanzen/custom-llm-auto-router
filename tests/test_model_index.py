@@ -50,13 +50,27 @@ def test_groups_same_last_segment_across_providers(tmp_path):
 
 
 def test_preset_name_collision_uses_vendor_prefix(tmp_path):
-    model = _model("e-infra/coder", "e_infra", "coder")
+    first = _model("e-infra/coder", "e_infra", "coder")
+    second = _model("f/coder", "f", "coder")
 
-    index = _index(tmp_path, [model], presets={"coder": PRESETS["medium"]})
+    index = _index(tmp_path, [first, second], presets={"coder": PRESETS["medium"]})
 
     assert "coder" not in index.canonical_groups
     assert "e_infra--coder" in index.canonical_groups
     assert index.resolve("coder")["kind"] == "preset"
+
+
+def test_single_provider_model_has_no_canonical_slug(tmp_path):
+    only = _model("openrouter/gpt-5", "openrouter", "openai/gpt-5")
+
+    index = _index(tmp_path, [only])
+
+    # Canonical routing only pays off when another provider serves the same
+    # upstream model; otherwise the alias is the one and only reachable id.
+    assert index.canonical_groups == {}
+    assert index.canonical_by_model == {}
+    assert index.resolve("openrouter/gpt-5")["kind"] == "alias"
+    assert index.resolve("gpt-5") is None
 
 
 def test_explicit_canonical_groups_and_encodes_path(tmp_path):
@@ -140,19 +154,21 @@ def test_candidates_apply_context_and_tools(tmp_path):
 
 def test_list_models_orders_and_exposes_router_metadata(tmp_path):
     paid = _model("pa/flash", "pa", "vendor/flash", cost_in=1, cost_out=1)
+    pricey = _model("pb/flash", "pb", "other/flash", cost_in=2, cost_out=2)
     free = _model("openrouter/free", "openrouter", "openrouter/free", alias_only=True)
-    index = _index(tmp_path, [paid, free])
+    index = _index(tmp_path, [paid, pricey, free])
     estimates = {
         "low": {"candidates": 0, "top_model": None},
         "medium": {"candidates": 1, "top_model": "pa/flash",
-                   "approx_cost_per_1m": 1.0, "max_cost": 10.0},
+                   "approx_cost_per_1m": 1.0, "max_cost": 10.0,
+                   "context": 131072},
     }
 
     data = index.list_models(State(tmp_path / "state"),
                              preset_estimates=estimates, created=7)
 
     ids = [entry["id"] for entry in data]
-    assert ids == ["low", "medium", "flash", "openrouter/free", "pa/flash"]
+    assert ids == ["low", "medium", "flash", "openrouter/free", "pa/flash", "pb/flash"]
     assert len(ids) == len(set(ids))
     by_id = {entry["id"]: entry for entry in data}
     for entry in data:
@@ -163,6 +179,7 @@ def test_list_models_orders_and_exposes_router_metadata(tmp_path):
     assert by_id["low"]["router"]["kind"] == "preset"
     assert by_id["low"]["router"]["available"] is False
     assert by_id["medium"]["router"]["preset_estimate"]["max_cost"] == 10.0
+    assert by_id["medium"]["router"]["context"] == 131072
 
     canonical = by_id["flash"]["router"]
     assert canonical["kind"] == "canonical"
@@ -177,6 +194,35 @@ def test_list_models_orders_and_exposes_router_metadata(tmp_path):
     assert alias["kind"] == "alias"
     assert alias["canonical"] is None
     assert alias["provider"] == "openrouter"
+
+
+def test_preset_entries_keep_a_cooling_router_available(tmp_path):
+    index = _index(tmp_path, [_model("pa/flash", "pa", "vendor/flash")])
+    estimates = {
+        "low": {"candidates": 0, "available": True, "cooling": True},
+        "medium": {"candidates": 0, "available": False, "cooling": False},
+    }
+
+    data = index.list_models(State(tmp_path / "state"), preset_estimates=estimates)
+    by_id = {entry["id"]: entry["router"] for entry in data}
+
+    # Cooldowns are temporary: the client keeps the router selectable and the
+    # models tab can label it instead of disabling it.
+    assert by_id["low"]["available"] is True and by_id["low"]["cooling"] is True
+    # A preset whose candidates do not fit stays unavailable.
+    assert by_id["medium"]["available"] is False and by_id["medium"]["cooling"] is False
+
+
+def test_model_entries_expose_reasoning_efforts(tmp_path):
+    model = _model("pa/flash", "pa", "vendor/flash", alias_only=True,
+                   efforts=["low", "max"])
+    index = _index(tmp_path, [model], presets={
+        "low": {**PRESETS["low"], "effort": "xhigh"},
+        "medium": PRESETS["medium"],
+    })
+    by_id = {e["id"]: e for e in index.list_models(State(tmp_path / "state"))}
+    assert by_id["pa/flash"]["router"]["efforts"] == ["low", "xhigh"]
+    assert by_id["low"]["router"]["effort"] == "xhigh"
 
 
 def test_model_entries_expose_the_provider_data_policy(tmp_path):
@@ -225,23 +271,29 @@ def test_resolve_precedence_and_unknown(tmp_path):
     assert index.resolve("nope") is None
 
 
-def test_real_catalog_slugs_never_contain_slash_or_shadow_presets():
+def test_real_catalog_leaves_the_model_pool_to_discovery():
     import tempfile
 
     from catalog import Catalog
 
     root = pathlib.Path(__file__).resolve().parents[1]
     catalog = Catalog.load(root / "catalog.yaml")
+    # Discovery supplies every model; catalog entries are deliberate exceptions
+    # (pinned id, forced price, rank veto). Adding one should be a conscious
+    # decision, so this assertion is meant to fail loudly.
+    assert not catalog.models
+    assert catalog.presets
+
     index = ModelIndex(catalog.models, catalog.presets, Ranks(pathlib.Path(tempfile.mkdtemp())),
                        providers=catalog.providers, policy=catalog.policy,
                        blocklist=catalog.blocklist)
-
-    assert index.canonical_groups
-    assert not (set(index.canonical_groups) & set(catalog.presets))
-    assert all("/" not in slug for slug in index.canonical_groups)
-    # openrouter/free is explicitly alias-only in catalog.yaml.
-    assert "openrouter/free" in index.aliases
-    assert "free" not in index.canonical_groups
+    assert index.aliases == {} and index.canonical_groups == {}
+    # Canonical slugs would only exist for upstreams served by several
+    # providers; every such group must still avoid slashes/preset names.
+    for slug, group in index.canonical_groups.items():
+        assert "/" not in slug
+        assert slug not in catalog.presets
+        assert len({model.provider for model in group}) >= 2
 
 
 def test_ordered_preset_exposes_pinned_candidates(tmp_path):

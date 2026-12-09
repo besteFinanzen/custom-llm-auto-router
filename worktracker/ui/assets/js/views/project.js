@@ -300,7 +300,7 @@ function renderFeatures(project, features, suggestions, days, bucket = "day", ra
   const total = features.reduce((sum, feature) => sum + Number((feature.totals || {}).cost || 0), 0);
   const built = table({
     columns: [{ label: "Feature" }, { label: "Branches", num: true }, { label: "Requests", num: true },
-      { label: "Spend", num: true }, { label: "Share", num: true }],
+      { label: "Spend", num: true }, { label: "Share", num: true }, { label: "" }],
     rows: features.map((feature) => ({
       href: projectPath(project.project.key, { tab: "features", range, bucket: bucket === "day" ? undefined : bucket, feature: feature.slug }),
       cells: [
@@ -311,6 +311,8 @@ function renderFeatures(project, features, suggestions, days, bucket = "day", ra
         `<span class="num">${usd((feature.totals || {}).cost || 0)}</span>`,
         `<div class="row" style="justify-content:flex-end"><span class="num">${pct(total ? ((feature.totals || {}).cost / total) * 100 : 0)}</span>
           <div class="bar" style="width:56px"><i style="width:${Math.max(2, total ? ((feature.totals || {}).cost / total) * 100 : 0)}%"></i></div></div>`,
+        `<button class="btn sm danger" data-delete-feature="${attr(feature.id)}"
+          aria-label="Delete ${attr(feature.name)}">Delete</button>`,
       ],
     })),
     empty: empty({ title: "No features yet", sub: "Create one below, or accept a suggestion built from your branch names." }),
@@ -341,6 +343,7 @@ function renderFeatures(project, features, suggestions, days, bucket = "day", ra
 
 function renderBudgets(project, check, features, days) {
   const budgets = check.budgets || [];
+  const featureNames = new Map(features.map((feature) => [feature.id, feature.name]));
   const now = Date.now();
   const projectedOf = (budget) => {
     if (Number.isFinite(Number(budget.projected_pct))) return Number(budget.projected_pct);
@@ -355,7 +358,9 @@ function renderBudgets(project, check, features, days) {
       { label: "Limit", num: true }, { label: "Burn", num: true }, { label: "Projected", num: true },
       { label: "Enforcement" }, { label: "" }],
     rows: budgets.map((budget) => [
-      budget.branch ? `<span class="mono">${esc(budget.branch)}</span>` : `<span class="muted">project-wide</span>`,
+      budget.feature_id
+        ? pill(featureNames.get(budget.feature_id) || "feature scope", "good")
+        : budget.branch ? `<span class="mono">${esc(budget.branch)}</span>` : `<span class="muted">project-wide</span>`,
       esc(budget.metric), esc(budget.period),
       `<span class="num">${budget.metric === "cost" ? usd(budget.used) : integer(budget.used)}</span>`,
       `<span class="num">${budget.metric === "cost" ? usd(budget.limit) : integer(budget.limit)}</span>`,
@@ -637,6 +642,29 @@ export async function render(host, ctx) {
       const feature = features[index];
       if (!feature) return;
       row.addEventListener("click", () => openFeature(feature.id, days, bucket));
+    });
+    host.querySelectorAll("[data-delete-feature]").forEach((button) => {
+      button.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        const feature = features.find((item) => item.id === button.dataset.deleteFeature);
+        if (!feature) return;
+        const confirmed = await confirmDialog({
+          title: `Delete ${feature.name}?`,
+          body: "Its branch, commit and session links go with it, and so do budgets scoped to this feature. Usage history stays intact — requests simply stop being grouped under it.",
+          confirmLabel: "Delete",
+          danger: true,
+        });
+        if (!confirmed) return;
+        button.disabled = true;
+        try {
+          await api.del(`/features/${encodeURIComponent(feature.id)}`);
+          toast(`Deleted ${feature.name}`, "good");
+          ctx.reload();
+        } catch (error) {
+          toast(error.message, "err");
+          button.disabled = false;
+        }
+      });
     });
     const newButton = host.querySelector("#new-feature");
     if (newButton) newButton.addEventListener("click", () => {

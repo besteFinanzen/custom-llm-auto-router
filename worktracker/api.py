@@ -34,6 +34,7 @@ from starlette.requests import ClientDisconnect
 from . import attention, benchmarks, notify
 from . import auth as web_auth
 from . import jobs as job_profiles
+from . import passkeys as web_passkeys
 from .config import Settings
 from .store import TrackerStore, _iso, parse_ts, redact_paths, utcnow
 
@@ -572,6 +573,57 @@ def _clear_session_cookies(response: Response) -> None:
         response.delete_cookie(name, path="/")
 
 
+def _passkey_host(value: str) -> str:
+    parsed = urlsplit(value if "://" in value else f"//{value}")
+    return (parsed.hostname or "").lower()
+
+
+def _passkey_rp_id(request: Request) -> str:
+    """Relying-party ID: the public host the browser loaded the page from."""
+    settings = _settings(request)
+    if settings.public_url:
+        host = _passkey_host(settings.public_url)
+        if host:
+            return host
+    host = _passkey_host(request.headers.get("host") or request.url.netloc)
+    if not host:
+        raise HTTPException(status_code=400, detail="passkeys need a valid host")
+    return host
+
+
+def _passkey_origins(request: Request) -> list[str]:
+    """Origins a ceremony may legitimately come from (proxy-aware)."""
+    settings = _settings(request)
+    values: list[str] = []
+    if settings.public_url:
+        values.append(settings.public_url.rstrip("/"))
+    values.append(str(request.base_url).rstrip("/"))
+    forwarded = _forwarded_proto(request)
+    if forwarded in {"http", "https"}:
+        host = request.headers.get("host") or request.url.netloc
+        values.append(f"{forwarded}://{host}".rstrip("/"))
+    origins: list[str] = []
+    for value in values:
+        if value and value not in origins and _origin_tuple(value):
+            origins.append(value)
+    if not origins:
+        raise HTTPException(status_code=400, detail="passkeys need a valid origin")
+    return origins
+
+
+def _passkey_view(row: Mapping) -> dict:
+    """Public passkey metadata (the stored public key stays server-side)."""
+    return {key: value for key, value in row.items()
+            if key not in {"public_key", "credential_id"}}
+
+
+def _passkey_credential(body: Mapping) -> Mapping:
+    credential = body.get("credential")
+    if not isinstance(credential, Mapping):
+        raise HTTPException(status_code=400, detail="credential is required")
+    return credential
+
+
 def _login_response(request: Request, store: TrackerStore, remember: bool) -> Response:
     token = web_auth.new_session_token()
     expires = utcnow() + dt.timedelta(days=web_auth.SESSION_DAYS if remember else 1)
@@ -592,6 +644,10 @@ async def auth_status(request: Request):
     store = getattr(request.app.state, "wt_store", None)
     has_owner = await _run(store.has_owner) if store is not None else False
     has_db = await _run(store.has_active_api_keys) if store is not None else False
+    try:
+        passkey_count = len(await _run(store.list_passkeys)) if store is not None else 0
+    except Exception:
+        passkey_count = 0
     session = await _session(request) if store is not None else None
     token = _token(request)
     method = "none"
@@ -613,6 +669,8 @@ async def auth_status(request: Request):
         "method": method,
         "database": store is not None,
         "owner": has_owner,
+        "passkeys": passkey_count > 0,
+        "passkey_count": passkey_count,
         "app_mode": getattr(request.app.state, "wt_app_mode", "all"),
         "name": "NikTrack",
     }
@@ -712,6 +770,121 @@ async def auth_revoke_session(session_id: str, request: Request):
     store = _store(request)
     if not await _run(store.revoke_web_session, session_id):
         raise HTTPException(status_code=404, detail="unknown session")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- passkeys
+@router.get("/auth/passkeys",
+            dependencies=[Depends(Auth("admin", require_configured=True))])
+async def auth_passkeys(request: Request):
+    store = _store(request)
+    rows = await _run(store.list_passkeys)
+    return {"passkeys": [_passkey_view(row) for row in rows]}
+
+
+@router.post("/auth/passkeys/register/options",
+             dependencies=[Depends(Auth("admin", require_configured=True))])
+async def auth_passkey_register_options(request: Request):
+    """Start passkey registration for the signed-in owner."""
+    store = _store(request)
+    existing = await _run(store.list_passkeys)
+    challenge, options = web_passkeys.registration_options(
+        _passkey_rp_id(request), existing)
+    challenge_id = await _run(
+        store.create_passkey_challenge,
+        web_passkeys.encode_challenge(challenge), "register",
+        web_passkeys.CHALLENGE_TTL_S)
+    return {"options": options, "challenge_id": challenge_id}
+
+
+@router.post("/auth/passkeys/register/verify",
+             dependencies=[Depends(Auth("admin", require_configured=True))])
+async def auth_passkey_register_verify(request: Request):
+    """Verify the browser's registration response and store the public key."""
+    store = _store(request)
+    body = await _json(request)
+    if not isinstance(body, Mapping):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    credential = _passkey_credential(body)
+    raw = await _run(store.consume_passkey_challenge,
+                     str(body.get("challenge_id") or ""), "register")
+    if not raw:
+        raise HTTPException(status_code=400,
+                            detail="this passkey challenge expired; try again")
+    try:
+        verified = web_passkeys.verify_registration(
+            credential, web_passkeys.decode_challenge(raw),
+            _passkey_rp_id(request), _passkey_origins(request))
+    except web_passkeys.PasskeyError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    label = str(body.get("label") or "").strip()[:80] or "Passkey"
+    row = await _run(store.add_passkey,
+                     web_passkeys.registration_record(
+                         verified, web_passkeys.credential_transports(credential)),
+                     label, _client_ip(request), request.headers.get("user-agent"))
+    return {"ok": True, "passkey": _passkey_view(row)}
+
+
+@router.post("/auth/passkeys/login/options")
+async def auth_passkey_login_options(request: Request):
+    """Offer the registered credentials to the browser for a sign-in."""
+    store = _store(request)
+    existing = await _run(store.list_passkeys)
+    if not existing:
+        raise HTTPException(status_code=409, detail="no passkeys are registered")
+    challenge, options = web_passkeys.authentication_options(
+        _passkey_rp_id(request), existing)
+    challenge_id = await _run(
+        store.create_passkey_challenge,
+        web_passkeys.encode_challenge(challenge), "login",
+        web_passkeys.CHALLENGE_TTL_S)
+    return {"options": options, "challenge_id": challenge_id}
+
+
+@router.post("/auth/passkeys/login/verify")
+async def auth_passkey_login_verify(request: Request):
+    """Verify an assertion and exchange it for the normal owner session."""
+    store = _store(request)
+    ip = _client_ip(request)
+    _check_rate(ip)
+    body = await _json(request)
+    if not isinstance(body, Mapping):
+        raise HTTPException(status_code=400, detail="body must be an object")
+    credential = _passkey_credential(body)
+    credential_id = str(credential.get("id") or credential.get("rawId") or "")
+    if not credential_id or len(credential_id) > 2048:
+        _record_failure(ip)
+        raise HTTPException(status_code=401, detail="unknown passkey")
+    row = await _run(store.passkey_by_credential_id, credential_id)
+    if not row:
+        _record_failure(ip)
+        raise HTTPException(status_code=401, detail="unknown passkey")
+    raw = await _run(store.consume_passkey_challenge,
+                     str(body.get("challenge_id") or ""), "login")
+    if not raw:
+        raise HTTPException(status_code=400,
+                            detail="this passkey challenge expired; try again")
+    try:
+        verified = web_passkeys.verify_authentication(
+            credential, web_passkeys.decode_challenge(raw),
+            _passkey_rp_id(request), _passkey_origins(request),
+            str(row["public_key"]), int(row["sign_count"] or 0))
+    except web_passkeys.PasskeyError as exc:
+        _record_failure(ip)
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    await _run(store.update_passkey_use, str(row["id"]),
+               int(verified.new_sign_count), ip,
+               request.headers.get("user-agent"))
+    _FAILED_LOGINS.pop(ip, None)
+    return _login_response(request, store, bool(body.get("remember", True)))
+
+
+@router.delete("/auth/passkeys/{passkey_id}",
+               dependencies=[Depends(Auth("admin", require_configured=True))])
+async def auth_delete_passkey(passkey_id: str, request: Request):
+    store = _store(request)
+    if not await _run(store.delete_passkey, passkey_id):
+        raise HTTPException(status_code=404, detail="unknown passkey")
     return {"ok": True}
 
 
@@ -1377,7 +1550,7 @@ async def delete_budget(budget_id: str, request: Request):
 
 @router.get("/budget/check", dependencies=[Depends(Auth("read"))])
 async def budget_check(request: Request, project_key: str, branch: str | None = None,
-                       include_branches: bool = False):
+                       include_branches: bool = False, session: str | None = None):
     gate = getattr(request.app.state, "wt_budget_gate", None)
     try:
         if include_branches:
@@ -1385,7 +1558,7 @@ async def budget_check(request: Request, project_key: str, branch: str | None = 
                                 None, True)
         else:
             result = await _run(gate.check if gate else _store(request).budget_check,
-                                project_key, branch)
+                                project_key, branch, session=session)
     except Exception as exc:
         raise _bad(exc) from exc
     return result

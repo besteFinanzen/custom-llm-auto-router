@@ -596,6 +596,32 @@ class TrackerStore:
                    user_agent text,
                    ip text)""",
             "CREATE INDEX IF NOT EXISTS tracker_web_sessions_expiry_idx ON tracker_web_sessions (expires_at)",
+            """CREATE TABLE IF NOT EXISTS tracker_passkeys (
+                   id uuid PRIMARY KEY,
+                   credential_id text NOT NULL UNIQUE,
+                   public_key text NOT NULL,
+                   sign_count bigint NOT NULL DEFAULT 0,
+                   aaguid text,
+                   fmt text,
+                   label text,
+                   transports text,
+                   device_type text,
+                   backed_up boolean NOT NULL DEFAULT false,
+                   user_verified boolean NOT NULL DEFAULT false,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   last_used_at timestamptz,
+                   ip text,
+                   user_agent text)""",
+            "CREATE INDEX IF NOT EXISTS tracker_passkeys_created_idx "
+            "ON tracker_passkeys (created_at)",
+            """CREATE TABLE IF NOT EXISTS tracker_passkey_challenges (
+                   id uuid PRIMARY KEY,
+                   challenge text NOT NULL,
+                   kind text NOT NULL,
+                   created_at timestamptz NOT NULL DEFAULT now(),
+                   expires_at timestamptz NOT NULL)""",
+            "CREATE INDEX IF NOT EXISTS tracker_passkey_challenges_expiry_idx "
+            "ON tracker_passkey_challenges (expires_at)",
             """CREATE TABLE IF NOT EXISTS tracker_features (
                    id uuid PRIMARY KEY,
                    project_key text NOT NULL,
@@ -1606,20 +1632,71 @@ class TrackerStore:
         return self._redact({"project_key": project_key, "branches": out})
 
     # ------------------------------------------------------------------ budgets
-    def _usage_value(self, project_key: str, branch: str | None, metric: str,
-                     start: dt.datetime, end: dt.datetime) -> float:
+    @staticmethod
+    def _metric_column(metric: str) -> str:
         metric = {"cost_usd": "cost"}.get(metric, metric)
         column = {"cost": "COALESCE(sum(cost_usd),0)",
                   "tokens": "COALESCE(sum(tokens_in+tokens_out),0)",
                   "requests": "count(*)"}.get(metric)
         if not column:
             raise ValueError("budget metric must be cost, tokens or requests")
+        return column
+
+    def _usage_value(self, project_key: str, branch: str | None, metric: str,
+                     start: dt.datetime, end: dt.datetime) -> float:
+        column = self._metric_column(metric)
         branch_clause = " AND branch = %s" if branch else ""
         params: list[Any] = [project_key, start, end] + ([branch] if branch else [])
         row = require(self._fetchone(
             f"""SELECT {column} AS value FROM usage_events
                 WHERE project_id = %s AND ts >= %s AND ts < %s{branch_clause}""", params))
         return float(row["value"] or 0)
+
+    def _feature_usage_value(self, project_key: str, feature_id: str, metric: str,
+                             start: dt.datetime, end: dt.datetime) -> float:
+        """Usage a feature actually accounts for, using the same precedence as
+        ``feature_totals``: a commit link wins over a session link, which wins
+        over a branch link.  A feature budget must not see the whole project.
+        """
+        column = self._metric_column(metric)
+        row = require(self._fetchone(
+            f"""WITH resolved AS (
+                  SELECT u.id, u.tokens_in + u.tokens_out AS tokens, u.cost_usd,
+                    COALESCE(
+                      (SELECT l.feature_id FROM tracker_feature_links l
+                        WHERE l.kind = 'commit' AND l.value = u.git_head LIMIT 1),
+                      (SELECT l.feature_id FROM tracker_feature_links l
+                        WHERE l.kind = 'session' AND l.value = u.session_id LIMIT 1),
+                      (SELECT l.feature_id FROM tracker_feature_links l
+                        WHERE l.kind = 'branch' AND l.value = u.branch LIMIT 1)
+                    ) AS feature_id
+                  FROM usage_events u
+                  WHERE u.project_id = %s AND u.ts >= %s AND u.ts < %s
+                )
+                SELECT {column} AS value FROM resolved WHERE feature_id = %s""",
+            (project_key, start, end, feature_id)))
+        return float(row["value"] or 0)
+
+    def _feature_for_request(self, project_key: str, session: str | None,
+                             branch: str | None) -> str | None:
+        """Which feature a request belongs to before it is answered.
+
+        A budget scoped to a feature may only block work that feature will
+        account for, so the check needs the same session > branch lookup that
+        feature attribution uses when it resolves a stored request.
+        """
+        if not session and not branch:
+            return None
+        row = self._fetchone(
+            """SELECT l.feature_id FROM tracker_feature_links l
+               JOIN tracker_features f ON f.id = l.feature_id
+               WHERE f.project_key = %s
+                 AND ((l.kind = 'session' AND l.value = %s)
+                   OR (l.kind = 'branch' AND l.value = %s))
+               ORDER BY CASE l.kind WHEN 'session' THEN 0 ELSE 1 END
+               LIMIT 1""",
+            (project_key, session or "", branch or ""))
+        return str(row["feature_id"]) if row else None
 
     @staticmethod
     def _period_bounds(period: str, now: dt.datetime, tz) -> tuple[dt.datetime, dt.datetime]:
@@ -1646,7 +1723,8 @@ class TrackerStore:
 
     def budget_check(self, project_key: str, branch: str | None = None,
                      now: dt.datetime | None = None,
-                     include_branches: bool = False) -> dict:
+                     include_branches: bool = False,
+                     session: str | None = None) -> dict:
         now = now or utcnow()
         # Attribution can arrive with an old key, root path or remote while the
         # budget and UI use the project's canonical key. Resolve read-only so a
@@ -1662,16 +1740,32 @@ class TrackerStore:
                 budgets = [b for b in budgets if b["branch"] in (None, branch)]
             else:
                 budgets = [b for b in budgets if b["branch"] is None]
+        # A feature budget only describes requests the feature accounts for.
+        # Resolve that once, and only when a feature cap is actually in play, so
+        # ordinary project and branch budgets pay no extra query.
+        if include_branches or not any(b.get("feature_id") for b in budgets):
+            request_feature: str | None = None
+        else:
+            request_feature = self._feature_for_request(project_key, session, branch)
         warnings: list[dict] = []
         blocked: list[dict] = []
         evaluated: list[dict] = []
         for b in budgets:
+            feature_id = str(b["feature_id"]) if b.get("feature_id") else None
+            if feature_id and not include_branches and feature_id != request_feature:
+                # This request belongs to another feature (or to none). Blocking
+                # it would exceed the cap for work the budget does not cover.
+                continue
             start, end = self._period_bounds(b["period"], now, self.settings.tz)
             if b.get("starts_at") and b["starts_at"] > start:
                 start = b["starts_at"]
             if b.get("ends_at") and b["ends_at"] < end:
                 end = b["ends_at"]
-            used = self._usage_value(project_key, b["branch"], b["metric"], start, end)
+            if feature_id:
+                used = self._feature_usage_value(project_key, feature_id,
+                                                 b["metric"], start, end)
+            else:
+                used = self._usage_value(project_key, b["branch"], b["metric"], start, end)
             limit = float(b["limit_value"])
             # A zero-dollar cost budget is a policy, not an exhausted cap: the
             # project may keep using free models, but paid models are filtered
@@ -1685,6 +1779,7 @@ class TrackerStore:
             projected = used if b["period"] == "total" else used / fraction
             item = {
                 "id": b["id"], "project_key": b["project_key"], "branch": b["branch"],
+                "feature_id": str(b["feature_id"]) if b.get("feature_id") else None,
                 "metric": b["metric"], "period": b["period"], "limit": limit,
                 "used": round(used, 10), "pct": round(pct, 2),
                 "fraction": round(fraction, 4), "projected": round(projected, 10),
@@ -1720,6 +1815,7 @@ class TrackerStore:
             row["created_at"] = _iso(row["created_at"])
             row["starts_at"] = _iso(row.get("starts_at"))
             row["ends_at"] = _iso(row.get("ends_at"))
+            row["feature_id"] = str(row["feature_id"]) if row.get("feature_id") else None
         return rows
 
     def upsert_budget(self, payload: Mapping) -> dict:
@@ -1739,26 +1835,36 @@ class TrackerStore:
         if not project_key:
             raise ValueError("project_key is required")
         self.resolve_project(project_key)
+        feature_id = payload.get("feature_id") or None
+        if feature_id:
+            feature = self._fetchone(
+                "SELECT id FROM tracker_features WHERE id = %s AND project_key = %s",
+                (feature_id, project_key))
+            if not feature:
+                raise ValueError("unknown feature for this project")
+            feature_id = feature["id"]
         row = require(self._fetchone(
             """INSERT INTO tracker_budgets
                (id, project_key, branch, metric, period, limit_value, warn_pct, hard_block,
-                starts_at, ends_at, enabled)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                starts_at, ends_at, enabled, feature_id)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                ON CONFLICT (id) DO UPDATE SET
                  project_key = EXCLUDED.project_key, branch = EXCLUDED.branch,
                  metric = EXCLUDED.metric, period = EXCLUDED.period,
                  limit_value = EXCLUDED.limit_value, warn_pct = EXCLUDED.warn_pct,
                  hard_block = EXCLUDED.hard_block, starts_at = EXCLUDED.starts_at,
-                 ends_at = EXCLUDED.ends_at, enabled = EXCLUDED.enabled
+                 ends_at = EXCLUDED.ends_at, enabled = EXCLUDED.enabled,
+                 feature_id = EXCLUDED.feature_id
                RETURNING *""",
             (bid, project_key, payload.get("branch") or None, metric, period, limit,
              int(payload.get("warn_pct") or 80), bool(payload.get("hard_block", True)),
              payload.get("starts_at"), payload.get("ends_at"),
-             bool(payload.get("enabled", True)))))
+             bool(payload.get("enabled", True)), feature_id)))
         row["limit_value"] = float(row["limit_value"])
         row["created_at"] = _iso(row["created_at"])
         row["starts_at"] = _iso(row.get("starts_at"))
         row["ends_at"] = _iso(row.get("ends_at"))
+        row["feature_id"] = str(row["feature_id"]) if row.get("feature_id") else None
         return row
 
     def delete_budget(self, budget_id: str) -> bool:
@@ -2937,6 +3043,83 @@ class TrackerStore:
                 "DELETE FROM tracker_web_sessions WHERE id <> %s", (keep_id,))
             return cur.rowcount
 
+    # ------------------------------------------------------------------ passkeys
+    def create_passkey_challenge(self, challenge: str, kind: str,
+                                 ttl_s: int = 300) -> str:
+        challenge_id = uuid.uuid4()
+        self._execute(
+            """INSERT INTO tracker_passkey_challenges (id, challenge, kind, expires_at)
+               VALUES (%s,%s,%s, now() + (%s * interval '1 second'))""",
+            (challenge_id, challenge, kind, max(1, int(ttl_s))))
+        self._execute(
+            "DELETE FROM tracker_passkey_challenges WHERE expires_at < now()")
+        return str(challenge_id)
+
+    def consume_passkey_challenge(self, challenge_id: str, kind: str) -> str | None:
+        """Delete and return a challenge, so every challenge is used at most once."""
+        try:
+            uid = uuid.UUID(str(challenge_id))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        row = self._fetchone(
+            """DELETE FROM tracker_passkey_challenges
+               WHERE id = %s AND kind = %s AND expires_at > now()
+               RETURNING challenge""", (uid, kind))
+        return str(row["challenge"]) if row else None
+
+    def list_passkeys(self) -> list[dict]:
+        rows = self._fetchall(
+            """SELECT id, credential_id, label, transports, aaguid, fmt, device_type,
+                      backed_up, user_verified, sign_count, created_at, last_used_at
+               FROM tracker_passkeys ORDER BY created_at""")
+        return [{**row, "id": str(row["id"]),
+                 "created_at": _iso(row["created_at"]),
+                 "last_used_at": _iso(row["last_used_at"])}
+                for row in rows]
+
+    def add_passkey(self, record: dict, label: str, ip: str | None = None,
+                    user_agent: str | None = None) -> dict:
+        passkey_id = uuid.uuid4()
+        row = require(self._fetchone(
+            """INSERT INTO tracker_passkeys
+               (id, credential_id, public_key, sign_count, aaguid, fmt, label,
+                transports, device_type, backed_up, user_verified, ip, user_agent)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+            (passkey_id, record["credential_id"], record["public_key"],
+             int(record.get("sign_count") or 0), record.get("aaguid"),
+             record.get("fmt"), (label or "Passkey")[:80], record.get("transports"),
+             record.get("device_type"), bool(record.get("backed_up")),
+             bool(record.get("user_verified")), ip,
+             (user_agent or "")[:400] or None)))
+        return {**row, "id": str(row["id"]),
+                "created_at": _iso(row["created_at"]),
+                "last_used_at": _iso(row["last_used_at"])}
+
+    def passkey_by_credential_id(self, credential_id: str) -> dict | None:
+        row = self._fetchone(
+            "SELECT * FROM tracker_passkeys WHERE credential_id = %s",
+            (credential_id,))
+        return {**row, "id": str(row["id"])} if row else None
+
+    def update_passkey_use(self, passkey_id: str, sign_count: int,
+                           ip: str | None = None,
+                           user_agent: str | None = None) -> None:
+        self._execute(
+            """UPDATE tracker_passkeys
+               SET sign_count = %s, last_used_at = now(), ip = %s, user_agent = %s
+               WHERE id = %s""",
+            (int(sign_count), ip, (user_agent or "")[:400] or None, passkey_id))
+
+    def delete_passkey(self, passkey_id: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tracker_passkeys WHERE id = %s", (passkey_id,))
+            return cur.rowcount > 0
+
+    def has_passkey(self) -> bool:
+        row = self._fetchone("SELECT 1 FROM tracker_passkeys LIMIT 1")
+        return row is not None
+
     # ------------------------------------------------------------------ settings
     def get_setting(self, key: str, default: Any = None) -> Any:
         row = self._fetchone("SELECT value FROM tracker_settings WHERE key = %s", (key,))
@@ -3047,10 +3230,21 @@ class TrackerStore:
         return self._feature(updated, self._feature_links(feature_id=feature_id))
 
     def delete_feature(self, feature_id: str) -> bool:
+        """Drop a feature and the grouping it created.
+
+        Branch, commit and session links cascade with the row.  Budgets scoped
+        to the feature are removed with it: a scope that no longer exists must
+        not linger as an enforcement rule nobody can see.  Stored usage is
+        untouched -- requests lose their feature grouping, never their history.
+        """
         with self._lock:
             cur = self._conn.execute(
                 "DELETE FROM tracker_features WHERE id = %s", (feature_id,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                self._conn.execute(
+                    "DELETE FROM tracker_budgets WHERE feature_id = %s", (feature_id,))
+            return deleted
 
     def link_feature(self, feature_id: str, kind: str, value: str,
                      source: str = "manual") -> dict:
@@ -3587,7 +3781,8 @@ class TrackerStore:
                 "tracker_commits, tracker_commit_files, tracker_commit_usage, "
                 "tracker_budgets, tracker_presence, tracker_job_profiles, "
                 "tracker_rejected_requests, tracker_refresh_runs, tracker_api_keys, "
-                "tracker_owner, tracker_web_sessions, tracker_features, "
+                "tracker_owner, tracker_web_sessions, tracker_passkeys, "
+                "tracker_passkey_challenges, tracker_features, "
                 "tracker_feature_links, tracker_share_links, tracker_alert_log, "
                 "skills, skill_versions, skill_files, skill_audit, skill_catalog_tokens, "
                 "router_model_stats "

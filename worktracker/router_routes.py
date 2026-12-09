@@ -9,13 +9,23 @@ inventory and reloads.
 from __future__ import annotations
 
 import asyncio
+import datetime
+import json
 import pathlib
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from selector import effective, rank_candidates, score
+from balance import capacity_reason
+from selector import (
+    effective,
+    efforts_for,
+    eligibility_reason,
+    preset_estimate,
+    rank_candidates,
+    score,
+)
 from worktracker import modelsdev
 from worktracker.catalog_admin import CatalogAdmin, CatalogAdminError, catalog_digest
 from worktracker.netguard import OutboundURLError
@@ -235,6 +245,155 @@ async def router_models(request: Request, q: str = "", provider: str | None = No
         out.append(enriched)
     return {"models": out, "count": len(out),
             "benchmarks": runtime.ranks.benchmark_names()}
+
+
+def _recent_errors(runtime, limit: int) -> list[dict[str, Any]]:
+    """Tail the decision log for failures, newest first.
+
+    The log is the router's own record of why a call failed, so the health page
+    can show the same reasons the routing loop saw without a separate database.
+    """
+    path = pathlib.Path(getattr(runtime, "decisions_file", None)
+                        or runtime.state.path / "decisions.jsonl")
+    if not path.exists():
+        return []
+    from collections import deque
+
+    lines: deque[str] = deque(maxlen=max(limit * 10, limit))
+    try:
+        with path.open(errors="replace") as handle:
+            for line in handle:
+                lines.append(line)
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for line in reversed(lines):
+        try:
+            record = json.loads(line)
+        except Exception:
+            continue
+        if not (record.get("error") or record.get("outcome") == "error"):
+            continue
+        out.append({
+            "ts": record.get("ts"),
+            "request_id": record.get("request_id"),
+            "requested": record.get("requested"),
+            "preset": record.get("preset"),
+            "chosen": record.get("chosen"),
+            "error": record.get("error") or record.get("outcome"),
+            "tried": (record.get("tried") or [])[-3:],
+            "rejected": (record.get("rejected") or [])[:3],
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+@router.get("/settings/router/health", dependencies=[Depends(_auth("read"))])
+async def router_health(request: Request, limit: int = 20):
+    """Per-model, per-provider and per-router availability for the dashboard.
+
+    A model can be missing from routing for several independent reasons; this
+    endpoint reports the first one the selector would use, plus the raw cooldown
+    and failure counters so an operator can tell a short cooldown from a broken
+    provider.
+    """
+    runtime = _runtime(request)
+    state = runtime.state
+    catalog = runtime.catalog
+    providers = catalog.providers
+    policy = catalog.policy or {}
+    blocklist = set(catalog.blocklist or [])
+    failures_policy = policy.get("failures") or {}
+
+    models_out: list[dict[str, Any]] = []
+    for model_id, model in runtime.models.items():
+        cost_in, cost_out, context, tools = effective(model, runtime.ranks)
+        reason = eligibility_reason(model, runtime.ranks, state, providers,
+                                    policy, blocklist)
+        cooldown = state.cooldown_remaining(model_id)
+        if reason is None:
+            status = "available"
+        elif cooldown > 0 or "cooling down" in reason:
+            status = "cooling"
+        elif "blocklist" in reason:
+            status = "blocked"
+        elif "disabled" in reason:
+            status = "disabled"
+        else:
+            status = "unavailable"
+        failure = state.get_model_failures(model_id)
+        models_out.append({
+            "id": model_id,
+            "provider": model.provider,
+            "upstream": model.upstream,
+            "status": status,
+            "reason": reason,
+            "enabled": bool(model.enabled),
+            "cooldown_remaining": round(cooldown, 1),
+            "failures": failure["count"],
+            "last_error": failure["last_error"],
+            "cost_in": cost_in,
+            "cost_out": cost_out,
+            "context": context,
+            "tools": tools,
+            "efforts": efforts_for(model, runtime.ranks),
+        })
+
+    providers_out: list[dict[str, Any]] = []
+    for provider_id, provider in providers.items():
+        reason = None
+        if not provider.enabled:
+            reason = (f"missing {provider.api_key_env}"
+                      if provider.api_key_env and not provider.api_key
+                      else "disabled in catalog")
+        else:
+            reason = capacity_reason(provider, state)
+            if (reason is None and failures_policy.get("enabled", True)
+                    and state.is_provider_failed(provider_id, failures_policy)):
+                reason = "excluded after consecutive failures"
+        failure = state.get_provider_failures(provider_id)
+        providers_out.append({
+            "id": provider_id,
+            "enabled": bool(provider.enabled),
+            "status": "available" if reason is None else "unavailable",
+            "reason": reason,
+            "balance": provider.balance,
+            "failures": failure["count"],
+            "last_error": failure["last_error"],
+            "models": sum(1 for model in runtime.models.values()
+                          if model.provider == provider_id),
+        })
+
+    routers_out: list[dict[str, Any]] = []
+    for name, preset in catalog.presets.items():
+        estimate = preset_estimate(catalog, name, runtime.ranks, state, runtime.models)
+        routers_out.append({
+            "id": name,
+            "max_cost": preset.get("max_cost"),
+            "min_context": preset.get("min_context"),
+            "require_tools": bool(preset.get("require_tools")),
+            "effort": preset.get("effort") or None,
+            "candidates": estimate["candidates"],
+            "available": estimate["available"],
+            "cooling": estimate["cooling"],
+            "top_model": estimate.get("top_model"),
+            "approx_cost_per_1m": estimate.get("approx_cost_per_1m"),
+            "reason": None if estimate["available"] else "no eligible candidate",
+        })
+
+    limit = max(1, min(int(limit), 100))
+    counts: dict[str, int] = {}
+    for item in models_out:
+        counts[item["status"]] = counts.get(item["status"], 0) + 1
+    return {
+        "checked_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "models": models_out,
+        "providers": providers_out,
+        "routers": routers_out,
+        "errors": _recent_errors(runtime, limit),
+        "counts": counts,
+    }
 
 
 @router.get("/settings/router/presets/{name}/candidates",

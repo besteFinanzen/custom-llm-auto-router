@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from balance import capacity_reason
-from catalog import Catalog, Model, Provider
+from catalog import EFFORT_LEVELS, Catalog, Model, Provider, normalize_efforts
 from state import State
 
 
@@ -172,6 +172,35 @@ def effective(model: Model, ranks: Ranks) -> tuple[float, float, int, bool]:
     )
 
 
+def efforts_for(model: Model, ranks: Ranks) -> list[str] | None:
+    """Effort levels the model accepts, or None when nothing is known.
+
+    Provider discovery/catalog data wins; the models.dev snapshot in ranks.json
+    only fills models whose provider did not report effort support.
+    """
+    raw = getattr(model, "efforts", None)
+    if raw is None:
+        d = ranks.components(model.id).get("data") or {}
+        raw = d.get("efforts")
+    return normalize_efforts(raw)
+
+
+def nearest_effort(requested: str, supported: list[str] | tuple[str, ...]) -> str | None:
+    """Closest supported level to the requested one; ties pick the cheaper level.
+
+    Ordering is EFFORT_LEVELS (minimal < low < medium < high < xhigh), so a
+    router asking for a level the model lacks still gets a sensible depth
+    instead of a rejected request.
+    """
+    req = normalize_efforts(requested)
+    sup = normalize_efforts(supported)
+    if not req or not sup:
+        return None
+    target = EFFORT_LEVELS.index(req[0])
+    return min(sup, key=lambda level: (abs(EFFORT_LEVELS.index(level) - target),
+                                       EFFORT_LEVELS.index(level)))
+
+
 def cache_input_cost(model: Model, ranks: Ranks) -> float:
     """USD per 1M cached prompt tokens, falling back to the normal input price."""
     d = ranks.components(model.id).get("data") or {}
@@ -244,7 +273,9 @@ def eligibility_reason(
         return (f"success rate {float(observed['rt_success_rate']):.1f}% "
                 f"< {float(min_success) * 100:.1f}%")
     if (rem := state.cooldown_remaining(model.id)) > 0:
-        return f"cooling down ({rem:.0f}s left)"
+        reason = state.cooldown_reason(model.id)
+        return (f"{reason} ({rem:.0f}s left)" if reason
+                else f"cooling down ({rem:.0f}s left)")
     failures = policy.get("failures") or {}
     if failures.get("enabled", True) and state.is_model_failed(model.id, failures):
         return "model excluded after consecutive failures"
@@ -256,6 +287,25 @@ def eligibility_reason(
     if balance_issue:
         return balance_issue
     return None
+
+
+# Rejections that clear themselves: a cooldown expires, a daily cap resets at
+# midnight, and a failure exclusion is dropped once the model succeeds again.
+_TRANSIENT_REASONS = (
+    "cooling down",
+    "too many concurrent connections",
+    "daily token budget reached",
+    "daily cost budget reached",
+    "daily request cap reached",
+)
+
+
+def transient_rejection(reason: str | None) -> bool:
+    """True when a rejection reason is self-clearing rather than a mismatch."""
+    if not reason:
+        return False
+    return (reason.startswith(_TRANSIENT_REASONS)
+            or reason.endswith("excluded after consecutive failures"))
 
 
 def _text_length(value: Any) -> int:
@@ -341,14 +391,18 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                     required_context: int | None = None,
                     job: Mapping | None = None,
                     metrics: Mapping[str, Mapping] | None = None,
+                    require_tools: bool | None = None,
                     ignore_order: bool = False):
     """Returns (ordered candidates, rejected list) for decision logging.
 
     `models` is the candidate universe (curated catalog + discovered); defaults to
     catalog models.  `job` adds per-job score floors, weights and latency/success
     constraints.  `required_context` is the estimated prompt + output reserve.
+    `require_tools` comes from the request itself: a preset that merely tolerates
+    tool calling must still not pick a model that cannot serve it.
     """
     preset = _preset_for_job(catalog.presets[preset_name], job)
+    need_tools = bool(preset.get("require_tools")) or bool(require_tools)
     source = models if models is not None else catalog.models
     floors = {str(k): float(v) for k, v in (job or {}).get("min_scores", {}).items()}
     max_latency = (job or {}).get("max_latency_p95_ms")
@@ -367,7 +421,7 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
             m, ranks, state, catalog.providers, catalog.policy, catalog.blocklist,
             cost_ceiling=preset.get("max_cost"),
             context_floor=context_floor,
-            require_tools=bool(preset.get("require_tools")),
+            require_tools=need_tools,
             job_floors=floors or None,
             max_latency=max_latency,
             min_success=min_success,
@@ -399,10 +453,48 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
 
 
 def largest_context(catalog: Catalog, ranks: Ranks,
-                    models: dict[str, Model] | None = None) -> dict:
+                    models: dict[str, Model] | None = None, *,
+                    preset_name: str | None = None,
+                    state: State | None = None,
+                    job: Mapping | None = None,
+                    metrics: Mapping[str, Mapping] | None = None,
+                    require_tools: bool | None = None) -> dict:
+    """Largest context the given universe can offer.
+
+    Without a preset this is the absolute maximum. With ``preset_name`` and a
+    state, models blocked by cost, tools, cooldown, failures or capacity are
+    ignored: a huge-context model that cannot actually serve the preset must not
+    make the context error claim that a 4M-token model was available.
+    """
     source = models if models is not None else catalog.models
+    pool = list(source.values())
+    if preset_name is not None and state is not None:
+        preset = _preset_for_job(catalog.presets[preset_name], job)
+        ordered = [str(x).strip() for x in (preset.get("candidates") or [])
+                   if str(x).strip()]
+        # A pinned router that fails closed can only ever use its allow-list.
+        if ordered and str(preset.get("on_no_match") or "fallback") == "error":
+            pool = [source[mid] for mid in ordered if mid in source]
+        need_tools = bool(preset.get("require_tools")) or bool(require_tools)
+        floors = {str(k): float(v)
+                  for k, v in (job or {}).get("min_scores", {}).items()}
+        usable: list[Model] = []
+        for model in pool:
+            reason = eligibility_reason(
+                model, ranks, state, catalog.providers, catalog.policy,
+                catalog.blocklist,
+                cost_ceiling=preset.get("max_cost"),
+                context_floor=0,  # this helper is about every *other* constraint
+                require_tools=need_tools,
+                job_floors=floors or None,
+                max_latency=(job or {}).get("max_latency_p95_ms"),
+                min_success=(job or {}).get("min_success_rate"),
+                metrics=metrics)
+            if reason is None:
+                usable.append(model)
+        pool = usable
     best: tuple[int, str | None] = (0, None)
-    for model in source.values():
+    for model in pool:
         context = effective(model, ranks)[2]
         if context > best[0]:
             best = (context, model.id)
@@ -443,13 +535,28 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
     in ascending cost order (never falling back to a smaller context window).
     """
     requirement = context_requirement(catalog.presets[preset_name], catalog.policy, body)
+    # Tool calling is a property of the request, not only of the preset: a preset
+    # that tolerates tools must still not answer a tool-bearing call with a model
+    # that cannot call them (OpenRouter answers 404 "no endpoints support tool
+    # use").  When no tool-capable model is eligible the call is still served
+    # without tools and the decision records the relaxation.
+    need_tools = bool((body or {}).get("tools"))
     candidates, rejected = rank_candidates(
         catalog, preset_name, ranks, state, models,
-        required_context=requirement["required_context"], job=job, metrics=metrics)
+        required_context=requirement["required_context"], job=job, metrics=metrics,
+        require_tools=need_tools)
+    tools_relaxed = False
+    if not candidates and need_tools:
+        candidates, rejected = rank_candidates(
+            catalog, preset_name, ranks, state, models,
+            required_context=requirement["required_context"], job=job, metrics=metrics,
+            require_tools=False)
+        tools_relaxed = bool(candidates)
     result = {
         "preset": preset_name,
         "requested_preset": preset_name,
         "escalated": False,
+        "tools_relaxed": tools_relaxed,
         "candidates": candidates,
         "rejected": rejected,
         "context": requirement,
@@ -477,7 +584,8 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
     for name in order:
         alt, alt_rejected = rank_candidates(
             catalog, name, ranks, state, models,
-            required_context=requirement["required_context"], job=job, metrics=metrics)
+            required_context=requirement["required_context"], job=job, metrics=metrics,
+            require_tools=need_tools)
         if alt:
             result.update(preset=name, escalated=True, candidates=alt, rejected=alt_rejected)
             return result
@@ -485,8 +593,9 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
 
 
 def context_error(catalog: Catalog, ranks: Ranks, preset_name: str,
-                  requirement: Mapping, models: dict[str, Model] | None = None) -> dict:
-    largest = largest_context(catalog, ranks, models)
+                  requirement: Mapping, models: dict[str, Model] | None = None,
+                  *, largest: Mapping | None = None) -> dict:
+    largest = dict(largest) if largest is not None else largest_context(catalog, ranks, models)
     return {
         "error": {
             "message": (
@@ -518,7 +627,8 @@ def preview_job(catalog: Catalog, ranks: Ranks, state: State,
     requirement = context_requirement(catalog.presets[preset_name], catalog.policy, body)
     candidates, rejected = rank_candidates(
         catalog, preset_name, ranks, state, models,
-        required_context=requirement["required_context"], job=job, metrics=metrics)
+        required_context=requirement["required_context"], job=job, metrics=metrics,
+        require_tools=bool((body or {}).get("tools")))
     eligible = []
     for model in candidates[:25]:
         cost_in, cost_out, context, tools = effective(model, ranks)
@@ -547,12 +657,23 @@ def preset_estimate(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                     metrics: Mapping[str, Mapping] | None = None) -> dict:
     """Approximate cost of the preset: what the top eligible model costs per 1M tokens."""
     preset = catalog.presets[preset_name]
-    candidates, _ = rank_candidates(catalog, preset_name, ranks, state, models,
-                                    job=job, metrics=metrics)
+    candidates, rejected = rank_candidates(catalog, preset_name, ranks, state, models,
+                                           job=job, metrics=metrics)
+    recovering = sum(1 for item in rejected
+                     if transient_rejection(str(item.get("reason") or "")))
     est = {
         "preset": preset_name,
         "max_cost": preset["max_cost"],           # ceiling ($/1M blended)
+        # Advertise the preset's configured context floor. Clients use this to
+        # decide when to compact; a null here leaves them with no window size.
+        "context": int(preset.get("min_context") or 0) or None,
         "candidates": len(candidates),
+        # A router whose every candidate is merely cooling down is still worth
+        # offering: the cooldown expires and the next request can use it, so the
+        # model list keeps advertising it.  Only a preset whose candidates fail
+        # on their merits (cost ceiling, context, tools, config) disappears.
+        "available": bool(candidates) or recovering > 0,
+        "cooling": not candidates and recovering > 0,
         "top_model": None,
         "approx_cost_per_1m": None,
         "approx_cost_in": None,

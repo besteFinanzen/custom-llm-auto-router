@@ -53,6 +53,29 @@ def test_sync_discovered_filters_and_defaults(tmp_path, stub):
     assert load_discovered(tmp_path / "state")["fake/fresh"].provider == "fake"
 
 
+def test_sync_discovered_reads_reasoning_effort_support(tmp_path, stub):
+    stub.httpd.state["models"] = [
+        {"id": "levels", "capabilities": {"reasoning": {
+            "supported": True, "effort": ["low", "high", "max"]}}},
+        {"id": "toggle", "capabilities": {"reasoning": {"supported": True}}},
+        {"id": "no-reasoning", "capabilities": {"reasoning": {"supported": False}}},
+        {"id": "openrouter", "supported_parameters": ["tools", "reasoning_effort"]},
+        {"id": "reasoning-only", "supported_parameters": ["reasoning", "tools"]},
+        {"id": "plain"},
+    ]
+    (tmp_path / "state").mkdir()
+    catalog = Catalog.load(_write(tmp_path, DISCOVERY_YAML.format(url=stub.base_url)))
+    with httpx.Client() as c:
+        out = sync_discovered(catalog, tmp_path / "state", c)
+
+    assert out["models"]["fake/levels"]["efforts"] == ["low", "high", "xhigh"]
+    assert out["models"]["fake/toggle"]["efforts"] == ["low", "medium", "high"]
+    assert out["models"]["fake/no-reasoning"]["efforts"] == []
+    assert out["models"]["fake/openrouter"]["efforts"] == ["low", "medium", "high"]
+    assert out["models"]["fake/reasoning-only"]["efforts"] == []
+    assert out["models"]["fake/plain"]["efforts"] is None
+
+
 def test_sync_discovered_blocks_private_provider_by_default(tmp_path):
     (tmp_path / "state").mkdir()
     catalog = Catalog.load(_write(tmp_path, PLAIN_YAML))
@@ -96,6 +119,24 @@ def test_sync_discovered_uses_provider_pricing_and_limits(tmp_path, stub):
     assert unknown["cost_out"] == 999
     assert unknown["context"] == 64000
     assert unknown["output"] == 4096
+
+
+def test_sync_discovered_reads_openrouter_parameter_list(tmp_path, stub):
+    stub.httpd.state["models"] = [
+        {"id": "params-tools", "supported_parameters": ["tools", "temperature"]},
+        {"id": "params-music", "supported_parameters": ["max_tokens", "seed"]},
+        {"id": "no-params"},
+    ]
+    (tmp_path / "state").mkdir()
+    catalog = Catalog.load(_write(tmp_path, DISCOVERY_YAML.format(url=stub.base_url)))
+    with httpx.Client() as c:
+        out = sync_discovered(catalog, tmp_path / "state", c)
+
+    # OpenRouter publishes callable parameters, not a capability flag: a music
+    # model must not inherit the optimistic tool-calling default.
+    assert out["models"]["fake/params-tools"]["tools"] is True
+    assert out["models"]["fake/params-music"]["tools"] is False
+    assert out["models"]["fake/no-params"]["tools"] is True
 
 
 def test_load_discovered_skips_curated_duplicates(tmp_path):

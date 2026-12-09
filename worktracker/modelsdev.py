@@ -44,6 +44,24 @@ def _image(model: dict[str, Any]) -> bool:
     return bool(isinstance(inputs, list) and "image" in inputs)
 
 
+def _efforts(model: dict[str, Any]) -> list[str] | None:
+    """Reasoning effort levels advertised by models.dev, if any."""
+    options = model.get("reasoning_options")
+    if isinstance(options, list):
+        for option in options:
+            if not isinstance(option, dict) or option.get("type") != "effort":
+                continue
+            values = option.get("values")
+            if isinstance(values, list) and values:
+                return [str(value) for value in values]
+    reasoning = model.get("reasoning")
+    if reasoning is True:
+        return ["low", "medium", "high"]
+    if reasoning is False:
+        return []
+    return None
+
+
 def model_record(model: dict[str, Any]) -> dict[str, Any]:
     limit = model.get("limit") or {}
     cost = model.get("cost") or {}
@@ -59,6 +77,7 @@ def model_record(model: dict[str, Any]) -> dict[str, Any]:
         "output": _int(limit.get("output"), 0),
         "tools": _tools(model),
         "image": _image(model),
+        "efforts": _efforts(model),
         "release_date": model.get("release_date"),
     }
 

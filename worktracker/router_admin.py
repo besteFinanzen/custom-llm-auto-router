@@ -12,6 +12,7 @@ import pathlib
 import re
 from typing import Any
 
+from catalog import EFFORT_LEVELS
 from worktracker.catalog_admin import (
     CatalogAdminError,
     catalog_digest,
@@ -22,6 +23,7 @@ from worktracker.catalog_admin import (
 __all__ = [
     "RouterAdmin",
     "RouterOverrides",
+    "apply_sections",
     "validate_blocklist",
     "validate_overrides",
     "validate_policy",
@@ -80,6 +82,15 @@ def validate_presets(value: Any) -> dict[str, dict[str, Any]]:
             record.get("min_context", 0), f"{name}.min_context", minimum=0))
         if "require_tools" in record:
             record["require_tools"] = bool(record["require_tools"])
+        effort = record.get("effort")
+        if effort in (None, ""):
+            record.pop("effort", None)
+        else:
+            level = str(effort).strip().lower()
+            if level not in EFFORT_LEVELS:
+                raise CatalogAdminError(
+                    f"{name}.effort must be one of {', '.join(EFFORT_LEVELS)}")
+            record["effort"] = level
         weights = record.get("weights")
         if weights is not None and not isinstance(weights, dict):
             raise CatalogAdminError(f"{name}.weights must be an object")
@@ -222,15 +233,101 @@ def validate_provider_overrides(value: Any) -> dict[str, dict[str, Any]]:
     return out
 
 
+_POLICY_PRESET_REFS = ("aux_preset", "canonical_fallback_preset")
+
+
+def apply_sections(data: dict[str, Any], sections: dict[str, Any], *,
+                   stale: bool) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Layer stored router sections over a shipped catalog.
+
+    Stored sections are a patch, not a replacement: presets, policy and model
+    overrides merge over the shipped values, blocklists union, and provider
+    patches merge per id (they only carry balance caps).  That also means a
+    compacted migration result can be persisted without hiding shipped presets
+    on the next load.
+
+    When the shipped catalog changed since the edits were saved, only the
+    operator's own additions survive: custom routers (presets the new catalog
+    does not ship), policy references to those routers, blocklist entries,
+    model overrides and provider balance caps. Shipped defaults win, because a
+    deploy is expected to change them; previously a digest change discarded
+    everything, which made UI-created routers vanish after a deploy.
+
+    The second return value is the compacted section map to persist with the
+    new digest, or ``None`` when the caller is already up to date.  Callers save
+    it best-effort so a transient tracker outage does not lose the routers.
+    """
+    merged = dict(data)
+    providers = sections.get("providers")
+    if isinstance(providers, dict) and providers:
+        current = dict(merged.get("providers") or {})
+        for provider_id, record in providers.items():
+            if isinstance(record, dict):
+                base = dict(current.get(provider_id) or {})
+                base.update(record)
+                current[provider_id] = base
+        merged["providers"] = current
+
+    shipped_presets = data.get("presets") or {}
+    stored_presets = sections.get("presets") or {}
+    custom = {name: preset for name, preset in stored_presets.items()
+              if not stale or name not in shipped_presets}
+    merged["presets"] = {**shipped_presets, **custom}
+
+    shipped_policy = data.get("policy") or {}
+    stored_policy = sections.get("policy") or {}
+    policy = dict(shipped_policy)
+    kept_policy: dict[str, Any] = {}
+    for key, value in stored_policy.items():
+        if stale and (key not in _POLICY_PRESET_REFS or value not in custom):
+            continue
+        policy[key] = value
+        kept_policy[key] = value
+    merged["policy"] = policy
+
+    shipped_blocklist: list[str] = []
+    for item in data.get("blocklist") or []:
+        model_id = str(item or "").strip()
+        if model_id and model_id not in shipped_blocklist:
+            shipped_blocklist.append(model_id)
+    added_blocklist: list[str] = []
+    for item in sections.get("blocklist") or []:
+        model_id = str(item or "").strip()
+        if (model_id and model_id not in shipped_blocklist
+                and model_id not in added_blocklist):
+            added_blocklist.append(model_id)
+    merged["blocklist"] = [*shipped_blocklist, *added_blocklist]
+
+    shipped_overrides = data.get("model_overrides") or {}
+    stored_overrides = sections.get("model_overrides") or {}
+    merged["model_overrides"] = {**shipped_overrides, **stored_overrides}
+
+    if not stale:
+        return merged, None
+
+    migrated: dict[str, Any] = {}
+    if custom:
+        migrated["presets"] = custom
+    if kept_policy:
+        migrated["policy"] = kept_policy
+    if added_blocklist:
+        migrated["blocklist"] = added_blocklist
+    if stored_overrides:
+        migrated["model_overrides"] = stored_overrides
+    if isinstance(providers, dict) and providers:
+        migrated["providers"] = providers
+    return merged, migrated
+
+
 class RouterOverrides:
     """Durable layer of catalog sections edited through the UI.
 
     A container image ships ``catalog.yaml`` read-only, so the admin UI cannot
     rewrite it. Instead the validated sections are stored in PostgreSQL and the
-    runtime reload reapplies them over whatever catalog the image provides:
-    when the shipped file changes (a deploy ships new defaults) the stored
-    ``base_digest`` no longer matches, so the overrides replace the shipped
-    sections instead of merging with them and stale values never linger.
+    runtime reload reapplies them over whatever catalog the image provides.
+    When the shipped file changes, custom routers and other operator additions
+    are carried forward while the new shipped defaults win; see
+    :func:`apply_sections`.
     """
 
     _SECTIONS = ("presets", "policy", "blocklist", "model_overrides", "providers")
@@ -256,23 +353,41 @@ class RouterOverrides:
             # then reports the reason, and the reload surfaces the loader error.
             return self.base.settings()
         stored = self._stored()
-        if stored and stored["base_digest"] == digest:
-            sections = stored["sections"]
-            # The other sections replace the shipped ones wholesale. Providers are
-            # deep-merged per id so a balance override keeps the shipped base_url,
-            # key env and discovery intact.
-            data.update({key: value for key, value in sections.items()
-                         if key != "providers"})
-            patch = sections.get("providers")
-            if isinstance(patch, dict) and patch:
-                providers = dict(data.get("providers") or {})
-                for provider_id, record in patch.items():
-                    if isinstance(record, dict):
-                        merged = dict(providers.get(provider_id) or {})
-                        merged.update(record)
-                        providers[provider_id] = merged
-                data["providers"] = providers
+        if not stored:
+            return data
+        sections = stored.get("sections") or {}
+        data, migrated = apply_sections(
+            data, sections, stale=stored.get("base_digest") != digest)
+        if migrated is not None:
+            # Stamp the carried-forward edits with the current catalog so the
+            # next load (and preset rename) sees live overrides again. A tracker
+            # write failure must not hide the migrated routers, so this stays
+            # best-effort; the next load simply retries.
+            try:
+                self.store.save_router_overrides(migrated, digest)
+            except Exception:
+                pass
         return data
+
+    def _live_sections(self) -> tuple[dict[str, Any], str]:
+        """Stored sections safe to write back, plus the current catalog digest.
+
+        A stale row is compacted first, so a single balance or settings change
+        can never promote the previous catalog's defaults by re-stamping them.
+        """
+        try:
+            digest = catalog_digest(self.base.path)
+            data = load_yaml(self.base.path)
+        except OSError as exc:
+            raise CatalogAdminError(f"could not read catalog.yaml: {exc}") from exc
+        stored = self._stored()
+        if not stored:
+            return {}, digest
+        sections = dict(stored.get("sections") or {})
+        if stored.get("base_digest") == digest:
+            return sections, digest
+        _, migrated = apply_sections(data, sections, stale=True)
+        return dict(migrated or {}), digest
 
     def applied(self) -> dict[str, Any]:
         """The shipped catalog with any stored edits layered on top."""
@@ -303,8 +418,7 @@ class RouterOverrides:
         self._save(overrides, base_digest)
 
     def update(self, payload: dict[str, Any]) -> dict[str, Any]:
-        stored = self._stored()
-        overrides = dict(stored["sections"]) if stored else {}
+        overrides, _ = self._live_sections()
         if "presets" in payload:
             overrides["presets"] = validate_presets(payload["presets"])
         if "policy" in payload:
@@ -343,26 +457,15 @@ class RouterOverrides:
             return self.settings()
         if new in presets:
             raise CatalogAdminError(f"preset {new} already exists")
-        # Move the *stored* record, not the merged view. The presets section
-        # replaces the shipped one wholesale, so writing the merged map here
-        # would snapshot every shipped preset into the overrides and freeze them
-        # against future catalog.yaml updates.
-        try:
-            digest = catalog_digest(self.base.path)
-        except OSError as exc:
-            raise CatalogAdminError(f"could not read catalog.yaml: {exc}") from exc
+        # Move the *stored* record, not the merged view. Writing the merged map
+        # here would snapshot every shipped preset into the overrides; stored
+        # presets are a patch, so only operator-created routers belong there.
         stored = self._stored()
         if stored is None:
             raise CatalogAdminError(
                 f"preset {old} ships with catalog.yaml and cannot be renamed here; "
                 "create your own router instead")
-        if stored["base_digest"] != digest:
-            # Stale sections belong to another catalog; storing them now would
-            # silently promote them by re-stamping the digest.
-            raise CatalogAdminError(
-                "stored router edits do not match this catalog; save the router "
-                "settings first, then rename it")
-        overrides = dict(stored["sections"])
+        overrides, _ = self._live_sections()
         stored_presets = overrides.get("presets")
         if not isinstance(stored_presets, dict) or old not in stored_presets:
             raise CatalogAdminError(
@@ -393,8 +496,7 @@ class RouterOverrides:
     def set_provider_balance(self, provider_id: str, balance: Any) -> dict[str, Any]:
         """Store a provider's balance cap, merging into any existing patch."""
         validated = validate_provider_balance(balance)
-        stored = self._stored()
-        overrides = dict(stored["sections"]) if stored else {}
+        overrides, _ = self._live_sections()
         providers = dict(overrides.get("providers") or {})
         providers[provider_id] = {"balance": validated}
         overrides["providers"] = providers
@@ -403,8 +505,7 @@ class RouterOverrides:
 
     def clear_provider_balance(self, provider_id: str) -> None:
         """Drop a provider's stored balance cap, restoring the shipped one."""
-        stored = self._stored()
-        overrides = dict(stored["sections"]) if stored else {}
+        overrides, _ = self._live_sections()
         providers = dict(overrides.get("providers") or {})
         providers.pop(provider_id, None)
         if providers:

@@ -7,7 +7,13 @@ import httpx
 import pytest
 
 from catalog import Catalog, Model
-from selector import Ranks, context_error, context_requirement, rank_for_request
+from selector import (
+    Ranks,
+    context_error,
+    context_requirement,
+    largest_context,
+    rank_for_request,
+)
 from state import State
 from tests.conftest import build_client, run, write_catalog
 from tests.test_selector import RAW
@@ -104,6 +110,72 @@ def test_context_error_when_even_largest_model_cannot_fit(routing):
     assert "output reserve" in error["message"]
 
 
+def test_context_error_ignores_large_models_blocked_by_other_rules(routing):
+    """A 4M window the preset cannot use must not be reported as available."""
+    cat, ranks, state = routing
+    for model in cat.models.values():
+        model.context = 600
+    # Low is free-only, so this big model is blocked by the cost ceiling.
+    cat.models["p1/paid"].context = 4_194_304
+    cat.presets["high"]["max_cost"] = 0.0  # keep escalation from rescuing the test
+    body = {"messages": [{"content": "a" * 4000}]}
+    result = rank_for_request(cat, "low", ranks, state, cat.models, body)
+    assert not result["candidates"]
+    assert any("context too small" in item["reason"] for item in result["rejected"])
+    assert any("over cost ceiling" in item["reason"] for item in result["rejected"])
+
+    absolute = largest_context(cat, ranks, cat.models)
+    assert absolute["context"] == 4_194_304
+    usable = largest_context(cat, ranks, cat.models, preset_name="low", state=state)
+    assert usable["context"] == 600
+    error = context_error(cat, ranks, "low", result["context"], cat.models,
+                          largest=usable)["error"]
+    assert error["largest_context"] == usable
+    assert "4194304" not in error["message"]
+
+
+def test_context_error_ignores_large_model_outside_closed_allow_list(routing):
+    """A pinned router must not advertise a big model it can never select."""
+    cat, ranks, state = routing
+    for model in cat.models.values():
+        model.context = 600
+    cat.models["p1/paid"].context = 4_194_304
+    cat.models["p1/paid"].cost_in = cat.models["p1/paid"].cost_out = 0
+    cat.presets["low"]["candidates"] = ["p1/free"]
+    cat.presets["low"]["on_no_match"] = "error"
+    body = {"messages": [{"content": "a" * 4000}]}
+    result = rank_for_request(cat, "low", ranks, state, cat.models, body)
+    assert not result["candidates"]
+    assert any(item["id"] == "p1/paid" and item["reason"] == "not_in_preset"
+               for item in result["rejected"])
+
+    usable = largest_context(cat, ranks, cat.models, preset_name="low", state=state)
+    assert usable == {"context": 600, "model": "p1/free"}
+    assert largest_context(cat, ranks, cat.models)["context"] == 4_194_304
+    error = context_error(cat, ranks, "low", result["context"], cat.models,
+                          largest=usable)["error"]
+    assert "4194304" not in error["message"]
+
+
+def test_context_error_ignores_cooling_large_model(routing):
+    """A model in a concurrency cooldown is not 'available' for this request."""
+    cat, ranks, state = routing
+    for model in cat.models.values():
+        model.context = 600
+    cat.models["p1/paid"].context = 4_194_304
+    cat.presets["low"]["max_cost"] = 10.0  # paid would otherwise be eligible
+    run(state.set_cooldown("p1/paid", 30, "too many concurrent connections"))
+    body = {"messages": [{"content": "a" * 4000}]}
+    result = rank_for_request(cat, "low", ranks, state, cat.models, body)
+    assert not result["candidates"]
+    assert any("too many concurrent connections" in item["reason"]
+               for item in result["rejected"])
+
+    usable = largest_context(cat, ranks, cat.models, preset_name="low", state=state)
+    assert usable["context"] == 600
+    assert largest_context(cat, ranks, cat.models)["context"] == 4_194_304
+
+
 def test_job_validation_latency_success_and_fallback(routing):
     cat, ranks, state = routing
     profile = jobs.validate({
@@ -145,7 +217,7 @@ class FakeBudgetStore:
         self.result = result
         self.calls = 0
 
-    def budget_check(self, project_key, branch):
+    def budget_check(self, project_key, branch=None, **kwargs):
         self.calls += 1
         return self.result
 

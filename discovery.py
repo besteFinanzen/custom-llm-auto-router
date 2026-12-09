@@ -20,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from catalog import Catalog, Model
+from catalog import DEFAULT_EFFORTS, Catalog, Model, normalize_efforts
 from worktracker.netguard import validate_url
 
 DEFAULT_EXCLUDES = ["embed", "whisper", "tts", "moderation", "rerank",
@@ -83,6 +83,15 @@ def _metadata(item: dict, dconf: dict) -> dict:
     if not isinstance(tools, bool):
         tools = item.get("tool_call") if isinstance(item.get("tool_call"), bool) else item.get("tools")
     if not isinstance(tools, bool):
+        # OpenRouter lists callable parameters instead of a capability flag. An
+        # absent "tools" entry is authoritative, not missing data: without this
+        # the optimistic default lets a music/audio model into tool-using
+        # routing, where the upstream then answers 404 "no endpoints support
+        # tool use".
+        params = item.get("supported_parameters")
+        if isinstance(params, list):
+            tools = "tools" in {str(p).lower() for p in params}
+    if not isinstance(tools, bool):
         tools = None
 
     modalities = _dig(item, "modalities", "input")
@@ -91,6 +100,35 @@ def _metadata(item: dict, dconf: dict) -> dict:
         image = any(str(m).lower() == "image" or str(m).lower().startswith("image/")
                     for m in modalities)
 
+    # OpenCode publishes the exact effort levels a model accepts; OpenRouter
+    # only advertises the `reasoning_effort` parameter, in which case the common
+    # low/medium/high trio is the best assumption. None means "unknown" so
+    # models.dev can fill it in during refresh; [] means "cannot select effort".
+    efforts: list[str] | None = None
+    reasoning = _dig(item, "capabilities", "reasoning")
+    if isinstance(reasoning, dict) and reasoning:
+        if reasoning.get("supported") is False:
+            efforts = []
+        else:
+            levels = reasoning.get("effort")
+            if levels is None:
+                levels = reasoning.get("efforts")
+            if levels is not None:
+                efforts = normalize_efforts(levels)
+            elif reasoning.get("supported") is True:
+                efforts = list(DEFAULT_EFFORTS)
+    if efforts is None:
+        params = item.get("supported_parameters")
+        if isinstance(params, list):
+            names = {str(p).lower() for p in params}
+            if "reasoning_effort" in names:
+                efforts = list(DEFAULT_EFFORTS)
+            elif "reasoning" in names or "include_reasoning" in names:
+                # Reasoning exists, but the provider exposes no effort knob.
+                efforts = []
+    if efforts is None and isinstance(item.get("reasoning"), bool):
+        efforts = list(DEFAULT_EFFORTS) if item["reasoning"] else []
+
     return {
         "cost_in": cost_in if cost_in is not None else float(dconf.get("default_cost_in", 999)),
         "cost_out": cost_out if cost_out is not None else float(dconf.get("default_cost_out", 999)),
@@ -98,6 +136,7 @@ def _metadata(item: dict, dconf: dict) -> dict:
         "output": int(output) if output is not None else int(dconf.get("default_output", 8192)),
         "tools": tools if tools is not None else bool(dconf.get("default_tools", True)),
         "image": image if image is not None else bool(dconf.get("default_image", False)),
+        "efforts": efforts,
     }
 
 

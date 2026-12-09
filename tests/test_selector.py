@@ -6,14 +6,19 @@ import json
 
 import pytest
 
-from catalog import Catalog
+from catalog import Catalog, Model
 from selector import (
     Ranks,
     cache_input_cost,
     context_requirement,
     effective,
+    efforts_for,
+    nearest_effort,
+    preset_estimate,
     rank_candidates,
+    rank_for_request,
     score,
+    transient_rejection,
 )
 from state import State
 
@@ -113,6 +118,37 @@ def test_require_tools(cat, st, rk):
     assert [m.id for m in cands] == ["p1/free"]
 
 
+TOOLS_BODY = {"messages": [{"role": "user", "content": "hi"}],
+              "tools": [{"type": "function", "function": {"name": "read"}}]}
+
+
+def test_tool_request_skips_models_that_cannot_call_tools(cat, st, rk):
+    # `low` tolerates tools but does not demand them; the request does.
+    ranked = rank_for_request(cat, "low", rk, st, None, TOOLS_BODY)
+    assert "p2/small" not in [m.id for m in ranked["candidates"]]
+    assert ranked["tools_relaxed"] is False
+    assert any(r["id"] == "p2/small" and "no tool calling" in r["reason"]
+               for r in ranked["rejected"])
+
+
+def test_tool_request_relaxes_when_no_model_can_call_tools(cat, st, rk):
+    for model in cat.models.values():
+        model.tools = False
+    ranked = rank_for_request(cat, "low", rk, st, None, TOOLS_BODY)
+    # Serving the call without tools beats failing it outright.
+    assert ranked["tools_relaxed"] is True
+    assert {m.id for m in ranked["candidates"]} == {"p1/free", "p2/small"}
+
+
+def test_explicit_tool_preset_never_relaxes(cat, st, rk):
+    cat.presets["low"]["require_tools"] = True
+    for model in cat.models.values():
+        model.tools = False
+    ranked = rank_for_request(cat, "low", rk, st, None, TOOLS_BODY)
+    assert ranked["candidates"] == []
+    assert ranked["tools_relaxed"] is False
+
+
 def test_cooldown_excluded(cat, st, rk):
     st.data["cooldowns"]["p1/free"] = 9e12  # far future
     cands, rej = rank_candidates(cat, "low", rk, st)
@@ -126,6 +162,44 @@ def test_balance_exhausted_excluded(cat, st, rk):
     cands, rej = rank_candidates(cat, "low", rk, st)
     assert "p1/free" not in [m.id for m in cands]
     assert any("balance exhausted" in r["reason"] for r in rej)
+
+
+def test_preset_estimate_advertises_the_configured_min_context(cat, st, rk):
+    cat.presets["high"]["min_context"] = 131072
+    est = preset_estimate(cat, "high", rk, st)
+    assert est["context"] == 131072
+
+
+def test_preset_estimate_keeps_a_cooling_router_available(cat, st, rk):
+    """A router with nothing but cooling candidates must not vanish from the
+    model list: clients would disable it exactly when it is about to recover."""
+    for model_id in ("p1/free", "p1/paid", "p2/small"):
+        st.data["cooldowns"][model_id] = 9e12
+    est = preset_estimate(cat, "high", rk, st)
+    assert est["candidates"] == 0
+    assert est["available"] is True
+    assert est["cooling"] is True
+
+
+def test_preset_estimate_hides_a_router_whose_candidates_do_not_fit(cat, st, rk):
+    """Mismatches are permanent until the preset changes, so the router really is
+    unavailable and should not be advertised as merely cooling."""
+    cat.presets["low"]["min_context"] = 10 ** 9
+    est = preset_estimate(cat, "low", rk, st)
+    assert est["candidates"] == 0
+    assert est["available"] is False
+    assert est["cooling"] is False
+
+
+def test_transient_rejection_matches_only_self_clearing_reasons():
+    assert transient_rejection("cooling down (42s left)") is True
+    assert transient_rejection("model excluded after consecutive failures") is True
+    assert transient_rejection("provider p1 excluded after consecutive failures") is True
+    assert transient_rejection("daily token budget reached (60/60)") is True
+    assert transient_rejection("over cost ceiling (3.00 > 0)") is False
+    assert transient_rejection("no tool calling") is False
+    assert transient_rejection("balance exhausted") is False
+    assert transient_rejection(None) is False
 
 
 def test_budget_cap_excludes_provider(cat, st, rk):
@@ -222,6 +296,32 @@ def test_free_variant_always_costs_zero(cat, st, rk, tmp_path):
     assert cache_input_cost(m, rk) == 0.0
     cands, _ = rank_candidates(cat, "low", rk, st)
     assert m.id in [c.id for c in cands]
+
+
+def test_nearest_effort_prefers_closest_and_cheaper_on_ties():
+    assert nearest_effort("xhigh", ["low", "high"]) == "high"
+    assert nearest_effort("minimal", ["medium", "low"]) == "low"
+    # medium sits between low and high; the cheaper level wins the tie.
+    assert nearest_effort("medium", ["low", "high"]) == "low"
+    assert nearest_effort("max", ["high", "xhigh"]) == "xhigh"
+    assert nearest_effort("", ["low"]) is None
+    assert nearest_effort("high", []) is None
+
+
+def test_efforts_for_prefers_catalog_then_ranks(tmp_path):
+    model = Model({"id": "p1/x", "provider": "p1", "upstream": "x",
+                   "efforts": ["low", "max"]})
+    assert efforts_for(model, Ranks(tmp_path)) == ["low", "xhigh"]
+
+    (tmp_path / "ranks.json").write_text(json.dumps({"models": {
+        "p1/x": {"data": {"efforts": ["minimal", "high"]}},
+        "p2/y": {"data": {"efforts": ["medium"]}},
+    }}))
+    ranks = Ranks(tmp_path)
+    # Provider/catalog data wins over the models.dev snapshot.
+    assert efforts_for(model, ranks) == ["low", "xhigh"]
+    plain = Model({"id": "p2/y", "provider": "p1", "upstream": "y"})
+    assert efforts_for(plain, ranks) == ["medium"]
 
 
 def test_cache_input_cost_uses_refreshed_price(cat, rk, tmp_path):

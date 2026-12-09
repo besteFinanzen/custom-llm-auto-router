@@ -60,11 +60,16 @@ class BudgetGate:
         self.settings = settings
         self.clock = clock
         self._lock = threading.Lock()
-        self._cache: dict[tuple[str, str | None], tuple[float, dict]] = {}
+        self._cache: dict[tuple[str, str | None, str | None],
+                          tuple[float, dict]] = {}
 
     def check(self, project_key: str, branch: str | None = None,
-              use_cache: bool = True, reserve_usd: float = 0.0) -> dict:
-        key = (project_key, branch)
+              use_cache: bool = True, reserve_usd: float = 0.0,
+              session: str | None = None) -> dict:
+        # The session is part of the key: a feature budget is scoped to the
+        # feature a request's session or branch is linked to, so two sessions on
+        # one branch can legitimately get different answers.
+        key = (project_key, branch, session)
         now = self.clock()
         if use_cache:
             with self._lock:
@@ -72,7 +77,7 @@ class BudgetGate:
             if cached and cached[0] > now:
                 return self._with_reserve(cached[1], reserve_usd)
         try:
-            result = self.store.budget_check(project_key, branch)
+            result = self.store.budget_check(project_key, branch, session=session)
         except Exception as exc:  # fail open by default, never block on a broken DB
             result = {
                 "project_key": project_key, "branch": branch, "blocked": False,
@@ -149,7 +154,8 @@ class RemoteBudgetClient:
         self.fail_closed = fail_closed
 
     def check(self, project_key: str, branch: str | None = None,
-              use_cache: bool = True, reserve_usd: float = 0.0) -> dict:
+              use_cache: bool = True, reserve_usd: float = 0.0,
+              session: str | None = None) -> dict:
         """Same signature as BudgetGate.check; the remote tracker evaluates caps.
 
         ``use_cache`` is accepted for interface compatibility (the remote side
@@ -164,6 +170,7 @@ class RemoteBudgetClient:
                 response = client.get(
                     f"{self.base_url}/worktracker/api/budget/check",
                     params={"project_key": project_key, "branch": branch or "",
+                            "session": session or "",
                             "reserve_usd": round(reserve_usd, 6)},
                     headers=headers)
                 response.raise_for_status()

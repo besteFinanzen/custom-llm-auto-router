@@ -18,6 +18,16 @@ const TABS = [
   { key: "benchmarks", label: "Benchmarks" },
 ];
 
+const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh"];
+
+function effortSelect(preset) {
+  const value = preset.effort || "";
+  return `<select data-preset-field="effort">
+    <option value="">Model default</option>
+    ${EFFORT_LEVELS.map((level) => `<option value="${level}" ${value === level ? "selected" : ""}>${level}</option>`).join("")}
+  </select>`;
+}
+
 async function renderDetail(host, ctx) {
   const model = ctx.params.model;
   const days = rangeDays(ctx.range);
@@ -147,6 +157,7 @@ function catalogEditor(models, presets) {
         ${field("Max cost", `<input data-preset-field="max_cost" type="number" step="0.01" value="${attr(preset.max_cost ?? "")}">`)}
         ${field("Min context", `<input data-preset-field="min_context" type="number" value="${attr(preset.min_context ?? "")}">`)}
         ${field("Require tools", `<input data-preset-field="require_tools" type="checkbox" ${preset.require_tools ? "checked" : ""}>`)}
+        ${field("Reasoning effort", effortSelect(preset), "Nearest supported level is used per model.")}
       </div>
       ${field("Weights (JSON)", `<textarea data-preset-field="weights" style="min-height:60px">${esc(JSON.stringify(preset.weights || {}, null, 0))}</textarea>`)}
     </div>`).join("");
@@ -225,6 +236,9 @@ async function renderCatalog(host, ctx) {
         else if (key === "weights") {
           try { preset[key] = JSON.parse(input.value || "{}"); }
           catch { throw new Error(`Weights for ${name} must be valid JSON`); }
+        } else if (key === "effort") {
+          if (input.value) preset[key] = input.value;
+          else delete preset[key];
         } else {
           const number = Number(input.value);
           if (input.value !== "" && Number.isFinite(number)) preset[key] = number;
@@ -382,7 +396,7 @@ async function renderRouterModels(host, ctx) {
     });
     const rows = entries.map(({ item, meta, provider: providerName }) => {
       const blocked = item.blocked;
-      const tone = blocked ? "bad" : (meta.available ? "good" : "warn");
+      const tone = blocked ? "bad" : (meta.available ? (meta.cooling ? "warn" : "good") : "warn");
       const free = freeState(item);
       let actions = "";
       if (meta.kind === "alias") {
@@ -407,7 +421,9 @@ async function renderRouterModels(host, ctx) {
         esc(providerName),
         meta.blended_cost != null ? `<span class="num">${usd(meta.blended_cost)}</span>` : "—",
         meta.context ? `<span class="num">${compact(meta.context)}</span>` : "—",
-        `<span class="pill ${tone}">${blocked ? "blocked" : (meta.available ? "available" : "unavailable")}</span>`,
+        `<span class="pill ${tone}">${blocked
+          ? "blocked"
+          : (meta.cooling ? "cooling down" : (meta.available ? "available" : "unavailable"))}</span>`,
         actions,
       ];
     });
@@ -1251,6 +1267,7 @@ async function renderRouterPresets(host, ctx) {
         ${field("Max blended $/1M", `<input data-preset-field="max_cost" type="number" step="0.01" value="${attr(preset.max_cost ?? "")}">`)}
         ${field("Min context", `<input data-preset-field="min_context" type="number" value="${attr(preset.min_context ?? "")}">`)}
         ${field("Require tools", `<input data-preset-field="require_tools" type="checkbox" ${preset.require_tools ? "checked" : ""}>`)}
+        ${field("Reasoning effort", effortSelect(preset), "Nearest supported level is used per model.")}
       </div>
       <div class="row" style="gap:8px;flex-wrap:wrap;margin:4px 0 8px">
         <strong>Models</strong>
@@ -1296,6 +1313,9 @@ async function renderRouterPresets(host, ctx) {
           } catch {
             throw new Error(`Invalid JSON in weights for ${name}`);
           }
+        } else if (input.dataset.presetField === "effort") {
+          if (input.value) preset.effort = input.value;
+          else delete preset.effort;
         } else if (input.value !== "") preset[input.dataset.presetField] = Number(input.value);
       });
       presets[name] = preset;

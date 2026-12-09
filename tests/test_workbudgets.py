@@ -16,7 +16,7 @@ class FakeStore:
         self.error = error
         self.calls = 0
 
-    def budget_check(self, project_key, branch=None):
+    def budget_check(self, project_key, branch=None, **kwargs):
         self.calls += 1
         if self.error is not None:
             raise self.error

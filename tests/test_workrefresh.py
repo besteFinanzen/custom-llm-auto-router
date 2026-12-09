@@ -228,12 +228,17 @@ def test_scheduler_runs_once_when_due_and_survives_failure(monkeypatch) -> None:
 """
     ns = {"asyncio": refresh_scheduler.asyncio, "_due": lambda *a: True,
           "refresh_all": lambda *a: calls.append(a)}
-    exec("async def once(store, config_dir, state_dir, interval_hours=24, initial_delay=0):\n"
+    exec("async def once(store, config_dir, state_dir, interval_hours=24, initial_delay=0,\n"
+         "                    on_refresh=None):\n"
          "    interval_s = " + prefix + body, ns)
-    assert asyncio.run(ns["once"](None, ".", ".")) == "done"
+    reloads = []
+    assert asyncio.run(ns["once"](None, ".", ".", on_refresh=lambda: reloads.append(1))) == "done"
     assert len(calls) == 1
+    # The runtime is reloaded after a successful refresh so new models appear.
+    assert reloads == [1]
     ns["_due"] = lambda *a: (_ for _ in ()).throw(RuntimeError("scheduler failure"))
-    assert asyncio.run(ns["once"](None, ".", ".")) == "done"
+    assert asyncio.run(ns["once"](None, ".", ".", on_refresh=lambda: reloads.append(1))) == "done"
+    assert reloads == [1]
 
 
 def test_start_scheduler_toggle_and_invalid_interval(tmp_path, monkeypatch) -> None:
@@ -283,3 +288,46 @@ def test_start_scheduler_parses_custom_interval(monkeypatch, tmp_path) -> None:
     frame = seen["locals"]
     assert frame["interval_hours"] == 0.025
     assert frame["initial_delay"] == 4.0
+
+
+def test_start_scheduler_reloads_the_runtime_and_survives_a_failure(monkeypatch, tmp_path) -> None:
+    reloaded = []
+
+    class Runtime:
+        def reload(self) -> None:
+            reloaded.append(1)
+
+    class BrokenRuntime:
+        def reload(self) -> None:
+            raise RuntimeError("reload exploded")
+
+    def start(runtime):
+        class State:
+            wt_store = None
+            wt_config_dir = tmp_path
+            wt_state_dir = tmp_path
+            wt_runtime = runtime
+
+        class App:
+            state = State()
+
+        captured = {}
+
+        def fake_create_task(coro):
+            captured["on_refresh"] = dict(coro.cr_frame.f_locals)["on_refresh"]
+            coro.close()
+            return object()
+
+        monkeypatch.setattr(asyncio, "create_task", fake_create_task)
+        assert refresh_scheduler.start_scheduler(App()) is not None
+        return captured["on_refresh"]
+
+    monkeypatch.delenv("TRACKER_REFRESH_ENABLED", raising=False)
+    start(Runtime())()
+    assert reloaded == [1]
+
+    # A broken reload is swallowed, and a router without a runtime is a no-op.
+    start(BrokenRuntime())()
+    assert reloaded == [1]
+    start(None)()
+    assert reloaded == [1]

@@ -90,13 +90,19 @@ def _due(store: Any, interval_s: float) -> bool:
 async def scheduler_loop(store: Any, config_dir: str | pathlib.Path,
                          state_dir: str | pathlib.Path,
                          interval_hours: float = INTERVAL_HOURS,
-                         initial_delay: float = 15.0) -> None:
+                         initial_delay: float = 15.0,
+                         on_refresh: Any = None) -> None:
     interval_s = max(60.0, float(interval_hours) * 3600)
     await asyncio.sleep(initial_delay)
     while True:
         try:
             if _due(store, interval_s):
                 await asyncio.to_thread(refresh_all, config_dir, state_dir, store)
+                # refresh.py writes state/discovered.json and ranks.json; a
+                # running process keeps serving the index it built at startup
+                # unless it re-reads them now.
+                if on_refresh is not None:
+                    on_refresh()
         except Exception:
             pass
         await asyncio.sleep(min(interval_s, 3600.0))
@@ -113,9 +119,19 @@ def start_scheduler(app: Any) -> asyncio.Task | None:
     except ValueError:
         hours = INTERVAL_HOURS
     initial_delay = float(os.environ.get("TRACKER_REFRESH_INITIAL_DELAY", "15"))
+
+    def reload_runtime() -> None:
+        runtime = getattr(app.state, "wt_runtime", None)
+        if runtime is None:
+            return
+        try:
+            runtime.reload()
+        except Exception:
+            pass  # the next refresh cycle retries; never kill the scheduler
+
     return asyncio.create_task(scheduler_loop(
         app.state.wt_store, app.state.wt_config_dir, app.state.wt_state_dir, hours,
-        initial_delay))
+        initial_delay, reload_runtime))
 
 
 ALERT_INTERVAL_S = 300.0

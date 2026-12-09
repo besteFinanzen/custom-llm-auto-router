@@ -100,23 +100,55 @@ def test_stored_edits_skipped_when_the_tracker_is_unreachable(tmp_path):
         run(runtime.client.aclose())
 
 
-def test_new_shipped_catalog_supersedes_stored_edits(tmp_path, store):
+def test_new_shipped_catalog_keeps_custom_routers_and_resets_defaults(tmp_path, store):
     path = _catalog(tmp_path)
     RouterOverrides(RouterAdmin(path), store).update({
         "presets": {"low": {"max_cost": 0, "min_context": 0},
                     "fast": {"max_cost": 1, "min_context": 0}},
     })
 
-    # A later release ships different defaults: the stored edits describe an
-    # older catalog and must not keep overriding it.
+    # A later release ships different defaults. The shipped preset takes the
+    # new value, but a router the operator created must survive the deploy.
     _catalog(tmp_path, max_cost=2.5)
     assert store.router_overrides()["base_digest"] != catalog_digest(path)
     runtime = Runtime(tmp_path, tmp_path / "state", mode="all")
     try:
         runtime.worktracker = store
         runtime.reload()
-        assert "fast" not in runtime.catalog.presets
+        assert "fast" in runtime.catalog.presets
+        assert runtime.catalog.presets["fast"]["max_cost"] == 1
         assert runtime.catalog.presets["low"]["max_cost"] == 2.5
+
+        # The carried-forward edits were re-stamped with the new digest so the
+        # dashboard and the runtime agree and the next load needs no migration.
+        stored = store.router_overrides()
+        assert stored["base_digest"] == catalog_digest(path)
+        assert set(stored["sections"]["presets"]) == {"fast"}
+    finally:
+        run(runtime.client.aclose())
+
+
+def test_stale_candidate_ids_follow_the_discovered_pool(tmp_path, store):
+    path = _catalog(tmp_path)
+    RouterOverrides(RouterAdmin(path), store).update({
+        "presets": {"fast": {"max_cost": 0, "min_context": 0,
+                             "candidates": ["fake/one"]}},
+    })
+    # A deploy renames the upstream to a provider-namespaced discovery id.
+    path.write_text(yaml.safe_dump({
+        "providers": {"fake": {"base_url": "https://api.example.com/v1"}},
+        "presets": {"low": {"max_cost": 0, "min_context": 0}},
+        "policy": {"max_failovers": 3},
+        "models": [{"id": "fake/ns/one", "provider": "fake", "upstream": "ns/one"}],
+    }), encoding="utf-8")
+    runtime = Runtime(tmp_path, tmp_path / "state", mode="all")
+    try:
+        runtime.worktracker = store
+        runtime.reload()
+        # The pinned candidate is rewritten in memory to the model that now
+        # serves that upstream, so the router stays usable.
+        assert runtime.catalog.presets["fast"]["candidates"] == ["fake/ns/one"]
+        assert runtime.model_index.resolve("fast")["kind"] == "preset"
     finally:
         run(runtime.client.aclose())
 

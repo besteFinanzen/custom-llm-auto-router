@@ -37,6 +37,7 @@ number drills into a row, page or right-side inspector.
 | `/projects` | Project table with budget health, local filter (`?q=`), create dialog. |
 | `/p?key=…` | Project tabs: Overview, Requests (individual usage rows), Commits, Features, Sessions, Budgets; daily/weekly/monthly chart and feature buckets (`?bucket=`); share dialog. |
 | `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding (models.dev), custom ordered routers, presets/policy/blocklist, catalog editor and benchmarks. Model detail: `?model=…`; tabs: `?tab=usage|models|providers|presets|catalog|benchmarks`. |
+| `/health` | Router health: every known model with its first eligibility rejection reason, cooldown countdown and failure count, provider balance/cap state, router availability and recent decision-log failures. |
 | `/settings` | General, Security, Alerts, Sharing, Backup, API keys, Jobs, Attribution, Runtime. |
 | `/share/<token>` | Standalone read-only project summary: daily/weekly/monthly spend and feature breakdowns. |
 
@@ -54,7 +55,17 @@ minimum 10 characters). Sign-in creates a random session token stored hashed in
 `niktrack_session` cookie (`Secure` behind HTTPS, `__Host-` prefix when secure).
 Cookie-authenticated writes must be same-origin; set `TRACKER_PUBLIC_URL` so the
 CSRF origin check is stable behind a proxy. Settings → Security can change the
-password and revoke sessions. Passkeys and GitHub OAuth are planned follow-ups.
+password, revoke sessions, and register passkeys.
+
+Passkeys (WebAuthn) are a passwordless second way to prove the owner identity.
+Settings → Security adds a passkey for the current device (Touch ID, Windows
+Hello, or a phone); the browser keeps the private key and only the public key is
+stored in `tracker_passkeys`. Sign-in offers “Sign in with a passkey” once one is
+registered. Ceremonies require HTTPS (or localhost) and a relying-party ID that
+matches the page host, so set `TRACKER_PUBLIC_URL` (for example
+`https://tracker.example.com`) behind a TLS proxy. Challenges are one-shot rows
+in `tracker_passkey_challenges`, so options and verify may be served by
+different workers. GitHub OAuth is still a planned follow-up.
 
 Administrative writes are fail-closed until an owner password or token exists.
 Remote first boot requires a one-time `TRACKER_SETUP_TOKEN` (or
@@ -67,8 +78,8 @@ token can ingest hook events but cannot read analytics. Tokens are accepted from
 is accepted only on the legacy WakaTime `/api/v1` prefix. Access logs redact
 query credentials. When behind a reverse proxy, list it in
 `TRACKER_TRUSTED_PROXIES`; forwarding headers from other peers are ignored.
-`GET /worktracker/api/auth/status` reports `setup_required`, `open`, `method` and
-`app_mode` for client bootstrapping.
+`GET /worktracker/api/auth/status` reports `setup_required`, `open`, `method`,
+`passkey_count` and `app_mode` for client bootstrapping.
 
 ## Attribution
 
@@ -223,7 +234,13 @@ commit > session > branch precedence in one scan; feature detail and the public
 share page expose daily, weekly and monthly buckets. Unlinked branches with
 prefixes such as `feature/`, `feat/`, `bugfix/`, `fix/`, `chore/`, `refactor/`,
 `perf/`, `docs/`, `test/` or `ci/` are suggested as features. Budgets may target
-a feature (`feature_id`).
+a feature (`feature_id`); a budget naming an unknown or foreign feature is
+rejected rather than silently widened to the whole project.
+
+Deleting a feature (`DELETE /features/{id}`, or the Delete button on the
+project's Features tab) removes the feature, its links and any budget scoped to
+it. Stored usage is untouched: requests lose their grouping, not their history,
+and a mis-created feature leaves no enforcement rule behind.
 
 A share link (`tracker_share_links`) is a hashed, revocable, optionally expiring
 token served at `/share/<token>` with no login. It exposes time and spend
@@ -274,14 +291,16 @@ instead of looking like zero activity.
 
 - `tracker_owner` — the single owner password hash.
 - `tracker_web_sessions` — hashed browser session tokens with expiry/last seen.
+- `tracker_passkeys` — registered WebAuthn public keys (never private keys).
+- `tracker_passkey_challenges` — one-shot registration/sign-in challenges.
 - `tracker_settings` — JSONB settings (SMTP, thresholds, feature flags).
 - `tracker_features` / `tracker_feature_links` — features and their links.
 - `tracker_share_links` — hashed public share tokens and view timestamps.
 - `tracker_alert_log` — delivered/failed alerts for dedupe and audit.
 
-`TrackerStore.clear()` truncates usage and tracker data, including the owner and
-sessions; it deliberately leaves `tracker_settings` (SMTP/threshold config) in
-place.
+`TrackerStore.clear()` truncates usage and tracker data, including the owner,
+sessions and passkeys; it deliberately leaves `tracker_settings`
+(SMTP/threshold config) in place.
 
 ## Budgets
 
@@ -317,7 +336,10 @@ catalog (`APP_MODE=all`) and returns `503` otherwise.
 `provider/upstream` aliases. Canonical IDs route across every provider serving
 that model, cheapest blended cost first (`0.75 × input + 0.25 × output`), with
 same-model failover before falling back to `policy.canonical_fallback_preset`.
-Aliases pin one provider and never fall back to another provider.
+Aliases pin one provider and never fall back to another provider. A canonical ID
+is only minted when two or more providers serve the same upstream model; with a
+single provider it would route exactly like the alias while doubling the model
+list, so those models stay alias-only.
 
 **Models → Presets & policy** can create custom named routers. With no ordered
 list, a router uses live benchmark scoring. Adding `candidates` pins an ordered
@@ -332,7 +354,16 @@ weights do not affect a pinned list; they only seed that snapshot and rank the
 fallback when the list is empty. By default an entirely unavailable list falls
 back to scored routing; `on_no_match: error` fails closed and suppresses preset
 escalation. `/v1/models` exposes this as `router.candidate_ids`,
-`router.ordered` and `router.on_no_match`. In YAML:
+`router.ordered` and `router.on_no_match`.
+
+A request that is too large for the router returns `400 context_too_large` only
+when the largest context among models that can actually serve that router (cost,
+tools, cooldown, failures and a closed allow-list included) is still below the
+required size. A 4M-token model that is over the cost ceiling, outside a pinned
+list or cooling down is not reported as "available"; in that case the response
+is the normal `503` with the concrete rejection reasons.
+
+In YAML:
 
 ```yaml
 presets:
@@ -340,10 +371,27 @@ presets:
     max_cost: 2.0
     min_context: 131072
     require_tools: true
+    effort: high                # minimal | low | medium | high | xhigh; blank = model default
     weights: {aa_coding: 0.60, aa_agentic: 0.20, aa_intelligence: 0.20}
     candidates: [provider-a/model-one, provider-b/model-two]
     on_no_match: fallback  # or error
 ```
+
+The preset's `min_context` is also advertised as `router.context` in
+`/v1/models` (a zero/blank value stays `null`), so clients can size their
+compaction against the window the router actually requires.
+
+Reasoning effort is applied per selected model: discovery, models.dev and a
+catalog `efforts:` list provide the levels a model accepts, and an unsupported
+requested level falls back to the nearest supported one (ties prefer the lower,
+cheaper level). A model that cannot select an effort never receives
+`reasoning_effort`; an empty preset setting leaves a client-sent value alone.
+
+A request that carries `tools` is only routed to a model that can call them,
+even when the preset does not set `require_tools` (that flag makes tool support
+mandatory instead of request-dependent). If no tool-capable model is eligible,
+the call is still served and the decision log records `tools_relaxed: true`
+rather than failing with an upstream "no endpoints support tool use" 404.
 
 **Models → Models** edits concrete aliases (costs, context/output limits,
 canonical group, rank, tools/image/alias-only and enabled state); canonical rows
@@ -358,6 +406,13 @@ key mounted outside `/data`, and API responses expose only `has_key` /
 `key_source`. Changing a provider's base-URL origin clears the stored key.
 Native-only providers are marked unsupported; the gateway keeps its
 OpenAI-compatible proxy path.
+
+The model pool is the union of every enabled provider's `/models` reply.
+`catalog.yaml` ships with `models: []`, so a fresh deployment discovers its pool
+at startup before serving the first request, and each daily refresh reloads the
+running index instead of waiting for a restart. List a model in `catalog.yaml`
+only to override what discovery reports for that provider and upstream — a
+pinned id, a forced price, `alias_only`, or a rank veto.
 
 Each provider also carries a **Budget** cap (the **Budget** button on each
 provider row), which decides when the router treats it as unavailable:
@@ -375,6 +430,24 @@ and are worked into the same availability check as cooldowns and failures, so a
 capped provider shows as unavailable in the model list. On a deployment the cap
 is stored in PostgreSQL (it is a provider field of `catalog.yaml`, which ships
 read-only) and cleared by setting the cap back to the shipped value.
+
+A **router** (preset) is only hidden from `/v1/models` when its candidates fail
+on their merits — cost ceiling, context window, tool support, disabled provider.
+When every candidate is merely cooling down, excluded after consecutive
+failures or over a daily cap, the preset stays `available: true` with
+`cooling: true`, because a client that dropped the model would have to be
+reconfigured by hand for a condition that clears itself. OpenCode disables
+models whose entry reports `available: false`.
+
+Provider **parallel-slot** limits are handled separately. Preset routing queues
+excess work behind the learned cap and retries the same model briefly. Explicit
+canonical, alias or `direct/` requests instead skip a saturated model (short
+cooldown reason `too many concurrent connections`) and fail over to the next
+candidate. If every attempt is throttled, the response is `429` with
+`error.type: concurrency_error`, `error.code: concurrency_limited`, the model,
+`limit`, `retry_after`, and a matching `Retry-After` header. The cooldown
+duration is `failures.parallel_cooldown_seconds` (default 2 s), and routing
+rejections show the reason rather than only a countdown.
 
 Each provider also carries `trains_on_data: no | yes | unknown` (default
 `unknown`), editable in the provider form. With `policy.only_no_train: true`,
@@ -446,7 +519,9 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   calendar / day / model / window / matrix / attention
 - Browser auth: `GET /auth/status`, `POST /auth/setup`, `POST /auth/login`,
   `POST /auth/logout`, `POST /auth/password`, `GET /auth/sessions`,
-  `DELETE /auth/sessions/{id}`
+  `DELETE /auth/sessions/{id}`, `GET /auth/passkeys`,
+  `POST /auth/passkeys/register/options|verify`,
+  `POST /auth/passkeys/login/options|verify`, `DELETE /auth/passkeys/{id}`
 - Features: list, suggest, create, detail, update, delete, link/unlink
 - Sharing: `GET/POST /settings/shares`, `DELETE /settings/shares/{id}`, public
   `GET /share/{token}`
@@ -460,7 +535,9 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   `GET /skills/bootstrap/preview`, `GET /skills/catalog`,
   `POST/DELETE /skills/catalog/tokens[/{id}]` (all admin-only)
 - Router control plane (`APP_MODE=all`): `GET /settings/router` (overview),
-  `GET /settings/router/models`, `PUT /settings/router/settings` (presets,
+  `GET /settings/router/models`, `GET /settings/router/health`
+  (per-model status/reason/cooldown, provider balance and failure state, router
+  availability and recent decision-log failures for the Health page), `PUT /settings/router/settings` (presets,
   policy, blocklist, model overrides; with a tracker store the sections are
   persisted in PostgreSQL and layered over the read-only shipped
   `catalog.yaml`, and if the resulting catalog will not load the previous

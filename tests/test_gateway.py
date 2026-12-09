@@ -5,6 +5,7 @@ import asyncio
 import datetime
 import json
 import time
+from types import SimpleNamespace
 
 from state import State
 from tests.conftest import build_client, run, write_catalog
@@ -65,6 +66,22 @@ def test_parallel_throttle_retries_without_poisoning_failure_state(client, stub,
     assert gate.inflight == 0
 
 
+def test_preset_all_throttled_returns_concurrency_429(client, stub):
+    """If every preset candidate is slot-throttled, say so instead of 503."""
+    for upstream in ("strong", "mid", "cheap"):
+        stub.httpd.state["behavior"][upstream] = "parallel_429"
+    r = run(client.post("/v1/chat/completions", json=BODY))
+    assert r.status_code == 429
+    assert r.headers["retry-after"] == "2"
+    error = r.json()["error"]
+    assert error["type"] == "concurrency_error"
+    assert error["code"] == "concurrency_limited"
+    assert error["limit"] == 4
+    assert "too many concurrent connections" in error["message"]
+    assert "another model once the short cooldown expires" not in error["message"]
+    assert "skips it on the next attempt" in error["message"]
+
+
 def test_provider_gate_queues_past_learned_limit():
     from gateway import ProviderGate
 
@@ -89,6 +106,91 @@ def test_provider_gate_queues_past_learned_limit():
     peak, inflight = run(go())
     assert peak == 2
     assert inflight == 0
+
+
+def test_provider_gate_try_acquire_never_queues():
+    from gateway import ProviderGate
+
+    async def go():
+        gate = ProviderGate()
+        await gate.set_limit(1)
+        first = await gate.try_acquire()
+        second = await gate.try_acquire()
+        await gate.release(first)
+        third = await gate.try_acquire()
+        await gate.release(third)
+        return first, second, third, gate.inflight
+
+    first, second, third, inflight = run(go())
+    assert first is not None
+    assert second is None  # saturated: explicit routes must skip, not wait
+    assert third is not None
+    assert inflight == 0
+
+
+def test_explicit_model_skips_saturated_provider(tmp_path, stub, monkeypatch):
+    """A canonical request must fail over instead of retrying a busy slot."""
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    stub.httpd.state["behavior"]["a/flash"] = "parallel_429"
+    try:
+        r = run(c.post("/v1/chat/completions",
+                       json={"model": "flash",
+                             "messages": [{"role": "user", "content": "hi"}]}))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 200
+    assert r.headers["x-router-model"] == "pb/flash"
+    # One attempt on the saturated member, then straight to the next provider.
+    assert [b["model"] for b in stub.httpd.state["received"]] == ["a/flash", "b/flash"]
+    rec = json.loads((tmp_path / "state" / "decisions.jsonl")
+                     .read_text().strip().splitlines()[-1])
+    assert rec["tried"][0]["parallel"] is True
+    assert rec["tried"][0]["limit"] == 4
+
+
+def test_explicit_model_concurrency_limit_returns_clear_429(tmp_path, stub, monkeypatch):
+    """A pinned alias with no alternative reports the slot limit, not a 503."""
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    stub.httpd.state["behavior"]["a/flash"] = "parallel_429"
+    try:
+        r = run(c.post("/v1/chat/completions",
+                       json={"model": "pa/flash",
+                             "messages": [{"role": "user", "content": "hi"}]}))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 429
+    assert r.headers["retry-after"] == "2"
+    error = r.json()["error"]
+    assert error["code"] == "concurrency_limited"
+    assert error["model"] == "pa/flash"
+    assert error["limit"] == 4
+    assert "too many concurrent connections" in error["message"]
+    assert "omit the explicit model" not in error["message"]
+    assert "route through a preset" in error["message"]
+    # No retries: an explicitly requested model is skipped immediately.
+    assert [b["model"] for b in stub.httpd.state["received"]] == ["a/flash"]
+
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert state["cooldown_reasons"]["pa/flash"] == "too many concurrent connections"
+
+
+def test_concurrency_cooldown_is_visible_in_routing_rejections(tmp_path, stub, monkeypatch):
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    stub.httpd.state["behavior"]["a/flash"] = "parallel_429"
+    try:
+        run(c.post("/v1/chat/completions",
+                   json={"model": "pa/flash",
+                         "messages": [{"role": "user", "content": "hi"}]}))
+        r = run(c.post("/v1/chat/completions",
+                       json={"model": "pa/flash",
+                             "messages": [{"role": "user", "content": "hi"}]}))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 503
+    assert "too many concurrent connections" in r.json()["error"]["message"]
 
 
 def test_aux_kind_forces_low_preset(client, stub):
@@ -468,3 +570,159 @@ def test_v1_fails_closed_without_configured_auth(tmp_path, stub, monkeypatch):
         run(c.aclose())
     assert r.status_code == 401
     assert "not configured" in r.json()["detail"]
+
+
+class _BootstrapRuntime:
+    """Just enough of Runtime for bootstrap_models(), with no store or network."""
+
+    def __init__(self, state_dir, models=None, discovery=None):
+        self.models = dict(models or {})
+        self.catalog = SimpleNamespace(policy={"discovery": discovery or {"enabled": True}})
+        self.state = SimpleNamespace(path=state_dir)
+        self.reloads = 0
+        self.bootstrap_error = None
+
+    def reload(self):
+        self.reloads += 1
+
+
+def test_bootstrap_models_fills_an_empty_pool(monkeypatch, tmp_path):
+    import gateway
+
+    seen = []
+    monkeypatch.setattr(gateway, "sync_discovered",
+                        lambda catalog, state, client: seen.append(state))
+    rt = _BootstrapRuntime(tmp_path)
+    assert gateway.Runtime.bootstrap_models(rt)["status"] == "ok"
+    assert seen == [tmp_path]
+    assert rt.reloads == 1
+
+
+def test_bootstrap_models_skips_a_loaded_pool_or_disabled_discovery(monkeypatch, tmp_path):
+    import gateway
+
+    monkeypatch.setattr(gateway, "sync_discovered",
+                        lambda *args: (_ for _ in ()).throw(AssertionError("must not run")))
+    loaded = _BootstrapRuntime(tmp_path, models={"fake/one": {"upstream": "one"}})
+    assert gateway.Runtime.bootstrap_models(loaded)["status"] == "skipped"
+    off = _BootstrapRuntime(tmp_path, discovery={"enabled": False})
+    assert gateway.Runtime.bootstrap_models(off)["status"] == "skipped"
+    assert loaded.reloads == off.reloads == 0
+
+
+def test_bootstrap_models_survives_a_discovery_failure(monkeypatch, tmp_path):
+    import gateway
+
+    def boom(*_args):
+        raise OSError("no route to host")
+
+    monkeypatch.setattr(gateway, "sync_discovered", boom)
+    rt = _BootstrapRuntime(tmp_path)
+    result = gateway.Runtime.bootstrap_models(rt)
+    assert result["status"] == "error"
+    assert "no route to host" in rt.bootstrap_error
+    # The gateway keeps starting; the daily refresh retries.
+    assert rt.reloads == 0
+
+
+EFFORT_CATALOG = """
+policy:
+  aux_preset: low
+  request_timeout_seconds: 5
+providers:
+  fake:
+    base_url: PLACEHOLDER
+    api_key_env: FAKE_KEY
+presets:
+  high:
+    max_cost: 10.0
+    min_context: 0
+    require_tools: false
+    effort: xhigh
+    weights: {aa_intelligence: 1}
+models:
+  - {id: fake/strong, provider: fake, upstream: strong, cost_in: 1, cost_out: 1,
+     seed_rank: 50, context: 200000, tools: true, efforts: [low, medium]}
+"""
+
+
+def _effort_runtime(effort: str | None = None):
+    preset = {"max_cost": 0.0}
+    if effort:
+        preset["effort"] = effort
+    return SimpleNamespace(
+        catalog=SimpleNamespace(presets={"team": preset}),
+        ranks=SimpleNamespace(components=lambda _model_id: {}),
+    )
+
+
+def _effort_model(efforts=None) -> object:
+    from catalog import Model
+
+    cfg = {"id": "fake/strong", "provider": "fake", "upstream": "strong"}
+    if efforts is not None:
+        cfg["efforts"] = efforts
+    return Model(cfg)
+
+
+def test_apply_effort_uses_nearest_supported_level():
+    from gateway import _apply_effort
+
+    body = {"reasoning_effort": "minimal"}
+    _apply_effort(_effort_runtime("xhigh"), _effort_model(["low", "high"]),
+                  body, {"preset": "team"})
+    assert body["reasoning_effort"] == "high"
+
+
+def test_apply_effort_keeps_the_client_level_without_a_preset_setting():
+    from gateway import _apply_effort
+
+    body = {"reasoning_effort": "low"}
+    _apply_effort(_effort_runtime(), _effort_model(["medium"]), body,
+                  {"preset": "team"})
+    assert body["reasoning_effort"] == "low"
+    # Non-preset routes never inherit some preset's effort.
+    _apply_effort(_effort_runtime("high"), _effort_model(["medium"]), body,
+                  {"preset": "canonical"})
+    assert body["reasoning_effort"] == "low"
+
+
+def test_apply_effort_removes_the_parameter_from_non_reasoning_models():
+    from gateway import _apply_effort
+
+    body = {"reasoning_effort": "low"}
+    _apply_effort(_effort_runtime("high"), _effort_model([]), body,
+                  {"preset": "team"})
+    assert "reasoning_effort" not in body
+
+
+def test_apply_effort_sends_the_level_to_models_with_unknown_support():
+    from gateway import _apply_effort
+
+    body = {}
+    _apply_effort(_effort_runtime("high"), _effort_model(), body,
+                  {"preset": "team"})
+    assert body["reasoning_effort"] == "high"
+
+
+def test_preset_effort_reaches_upstream_and_overrides_the_client(
+        tmp_path, stub, monkeypatch):
+    monkeypatch.setenv("FAKE_KEY", "k1")
+    (tmp_path / "catalog.yaml").write_text(
+        EFFORT_CATALOG.replace("PLACEHOLDER", stub.base_url))
+    (tmp_path / ".env").write_text("")
+    c = build_client(tmp_path)
+    try:
+        r = run(c.post("/v1/chat/completions", json={
+            "model": "high",
+            "reasoning_effort": "minimal",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 200
+    received = stub.httpd.state["received"][0]
+    assert received["model"] == "strong"
+    # xhigh is not supported; medium is the nearest advertised level.
+    assert received["reasoning_effort"] == "medium"

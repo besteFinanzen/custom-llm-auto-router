@@ -1,8 +1,13 @@
 # llm-auto-router catalog
 #
-# quality ranks: refreshed automatically from Artificial Analysis + opencode.ai/data
-# (refresh.py); the seeds below are priors used until/unmatched. rank_override
-# always wins. costs/limits refreshed from models.dev; cost_override wins.
+# The model pool comes from each provider's /models endpoint (discovery), enriched
+# with ranks from Artificial Analysis + opencode.ai/data and costs/limits from
+# models.dev (refresh.py). `models:` below is empty on purpose; list an entry only
+# to override what discovery reports for that provider + upstream pair.
+#
+# quality ranks: refreshed automatically; discovery.seed_rank is the prior used
+# until a model is ranked. rank_override always wins (including a veto); costs and
+# limits come from the provider, then models.dev, then cost_override.
 #
 # id mappings per model (fill in to unlock automatic data):
 #   aa_slug  — Artificial Analysis model slug (see https://artificialanalysis.ai/models)
@@ -115,6 +120,8 @@ providers:
 # availability walks that order. Without it, benchmark scores set the order.
 # `on_no_match: error` fails when all listed models are unavailable, rather
 # than falling back to scored routing (default: fallback).
+# `effort: minimal | low | medium | high | xhigh` selects reasoning effort;
+# omit it to keep the model default and pass a client value through.
 presets:
   low:          # aux calls (title/compaction) and cheap work
     max_cost: 0.0
@@ -142,32 +149,10 @@ presets:
     require_tools: true
     weights: {aa_coding: 0.60, aa_agentic: 0.20, aa_intelligence: 0.10, oc_retention: 0.10}
 
-models:
-  # ---- e-Infra (academic endpoint, seed cost 0) ------------------------------
-  # latency-heavy upstream: manual rank veto keeps it below the faster free models
-  - {id: e-infra/kimi,             provider: e_infra, upstream: kimi,             cost_in: 0, cost_out: 0, seed_rank: 60, rank_override: 35, context: 1048576, output: 49152, tools: true, image: true,  aa_slug: null, oc_id: null}
-  - {id: e-infra/glm,              provider: e_infra, upstream: glm,              cost_in: 0, cost_out: 0, seed_rank: 55, context: 1048576, output: 65536, tools: true, image: false, aa_slug: null, oc_id: null}
-  - {id: e-infra/deepseek-thinking,provider: e_infra, upstream: deepseek-thinking,cost_in: 0, cost_out: 0, seed_rank: 52, context: 1048576, output: 65536, tools: true, image: false, aa_slug: null, oc_id: null}
-  - {id: e-infra/deepseek,         provider: e_infra, upstream: deepseek,         cost_in: 0, cost_out: 0, seed_rank: 48, context: 1048576, output: 65536, tools: true, image: false, aa_slug: null, oc_id: null}
-  - {id: e-infra/coder,            provider: e_infra, upstream: coder,            cost_in: 0, cost_out: 0, seed_rank: 46, context: 262144,  output: 49152, tools: true, image: true,  aa_slug: null, oc_id: null}
-  - {id: e-infra/mini,             provider: e_infra, upstream: mini,             cost_in: 0, cost_out: 0, seed_rank: 25, context: 131072,  output: 32768, tools: true, image: false, aa_slug: openai/gpt-oss-120b, oc_id: null}
-
-  # ---- OpenCode free models (curated; paid models come from discovery) -------
-  - {id: opencode/deepseek-v4.1-flash-free, provider: opencode, upstream: deepseek-v4.1-flash-free, cost_in: 0, cost_out: 0, seed_rank: 36, context: 200000, output: 32000, tools: true, image: false, aa_slug: null, oc_id: deepseek-v4.1-flash}
-  - {id: opencode/minimax-m3.1-flash-free,  provider: opencode, upstream: minimax-m3.1-flash-free,  cost_in: 0, cost_out: 0, seed_rank: 34, context: 200000, output: 32000, tools: true, image: false, aa_slug: null, oc_id: minimax-m3.1-flash}
-  - {id: opencode/glm-5.3-flash-free,       provider: opencode, upstream: glm-5.3-flash-free,       cost_in: 0, cost_out: 0, seed_rank: 32, context: 200000, output: 32000, tools: true, image: false, aa_slug: null, oc_id: glm-5.3-flash}
-  - {id: opencode/mimo-v2.6-flash-free,     provider: opencode, upstream: mimo-v2.6-flash-free,     cost_in: 0, cost_out: 0, seed_rank: 30, context: 200000, output: 32000, tools: true, image: false, aa_slug: null, oc_id: mimo-v2.6-flash}
-  - {id: opencode/beam-free,                provider: opencode, upstream: beam-free,                cost_in: 0, cost_out: 0, seed_rank: 26, context: 1048576, output: 131072, tools: true, image: false, aa_slug: null, oc_id: beam}
-  - {id: opencode/big-pickle,               provider: opencode, upstream: big-pickle,               cost_in: 0, cost_out: 0, seed_rank: 22, context: 200000, output: 32000, tools: true, image: false, aa_slug: null, oc_id: null}
-
-  # ---- OpenRouter (key covers free + paid; costs refreshed from models.dev) --
-  # Retired :free variants are removed from the catalog (minimax-m3.1-flash's
-  # free launch ended 2026-10-22); discovered free models cover that ground.
-  - {id: openrouter/free,        provider: openrouter, upstream: openrouter/free,              cost_in: 0, cost_out: 0, seed_rank: 40, context: 200000, output: 8000,   tools: true, image: false, aa_slug: null, oc_id: null, alias_only: true}
-  - {id: openrouter/deepseek-v4.1-flash, provider: openrouter, upstream: deepseek/deepseek-v4.1-flash, cost_in: 0.049, cost_out: 0.375, cost_cache_in: 0.018, seed_rank: 52, context: 1048576, output: 943718, tools: true, image: false, aa_slug: null, oc_id: deepseek-v4.1-flash}
-  - {id: openrouter/deepseek-v4-pro,     provider: openrouter, upstream: deepseek/deepseek-v4-pro,     cost_in: 0.95526, cost_out: 1.91052, cost_cache_in: 0.21, seed_rank: 62, context: 1048576, output: 384000, tools: true, image: false, aa_slug: null, oc_id: deepseek-v4-pro}
-
-  # ---- DeepSeek direct (paid; real balance check via /user/balance) ---------
-  # upstream ids are the DeepSeek API ids; mdev_id maps to models.dev for price/limit refresh
-  - {id: deepseek/chat,     provider: deepseek, upstream: deepseek-chat,     mdev_id: deepseek-v4-flash, cost_in: 0.15, cost_out: 0.60, cost_cache_in: 0.003, seed_rank: 50, context: 1048576, output: 393216, tools: true, image: false, aa_slug: null, oc_id: null}
-  - {id: deepseek/reasoner, provider: deepseek, upstream: deepseek-reasoner, mdev_id: deepseek-v4-pro,   cost_in: 0.66, cost_out: 1.98, cost_cache_in: 0.022, seed_rank: 63, context: 1048576, output: 393216, tools: true, image: false, aa_slug: null, oc_id: null}
+# models: deliberate exceptions only. The routing pool is discovered from each
+# enabled provider's /models endpoint (policy.discovery below), enriched with
+# models.dev prices/limits and Artificial Analysis + opencode.ai ranks by
+# refresh.py. Add an entry here only to pin something discovery cannot express
+# (a provider-only id, a forced price, an alias_only shortcut, or a rank veto).
+# Anything listed wins over the discovered record with the same provider+upstream.
+models: []

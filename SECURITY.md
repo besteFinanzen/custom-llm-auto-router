@@ -16,8 +16,9 @@ window to fix and release before any public disclosure.
 ## Scope
 
 llm-auto-router is a self-hosted gateway and work tracker. `/v1/*` can require a
-router-scoped bearer key, and the tracker UI uses an owner password plus scoped
-API keys. A fresh deployment is fail-closed for administrative writes: it does
+router-scoped bearer key, and the tracker UI uses an owner password or a WebAuthn
+passkey plus scoped API keys. Passkey registration stores only the public key;
+the private key never leaves the device. A fresh deployment is fail-closed for administrative writes: it does
 not expose catalog/provider changes until an owner or token is configured. The
 gateway still binds `127.0.0.1:4141` by default; put it behind TLS and a reverse
 proxy before exposing it.

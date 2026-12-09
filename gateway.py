@@ -37,7 +37,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import balance as balance_mod
 from catalog import ROOT, Catalog, Model, apply_provider_secrets, load_dotenv, normalize_data_policy
-from discovery import load_discovered
+from discovery import load_discovered, sync_discovered
 from model_index import ModelIndex
 from selector import (
     Ranks,
@@ -45,6 +45,9 @@ from selector import (
     context_error,
     context_requirement,
     effective,
+    efforts_for,
+    largest_context,
+    nearest_effort,
     preset_estimate,
     rank_for_request,
 )
@@ -63,6 +66,7 @@ from worktracker.budgets import payload as budget_payload
 from worktracker.catalog_admin import catalog_digest, load_yaml
 from worktracker.config import Settings as WorktrackerSettings
 from worktracker.refresh_scheduler import start_alerts, start_scheduler
+from worktracker.router_admin import apply_sections
 from worktracker.secrets import SecretStore
 from worktracker.security_headers import install_security_headers
 from worktracker.skills_api import router as skills_router
@@ -236,11 +240,18 @@ def v1_auth(required: str = "router"):
 
 class UpstreamFail(Exception):
     def __init__(self, status: int, detail: str, latency_ms: int | None = None,
-                 ttft_ms: int | None = None):
+                 ttft_ms: int | None = None, *, parallel: bool = False,
+                 provider_limit: int | None = None,
+                 retry_after: float | None = None):
         self.status = status
         self.detail = detail[:500]
         self.latency_ms = latency_ms
         self.ttft_ms = ttft_ms
+        # A slot-based concurrency throttle is transient and must be reported as
+        # such so the router can fail over (explicit models) or explain the wait.
+        self.parallel = parallel
+        self.provider_limit = provider_limit
+        self.retry_after = retry_after
 
 
 # A parallel-slot throttle frees in seconds. Retry the same model a couple of
@@ -324,6 +335,23 @@ class ProviderGate:
                 if not self._limit or len(self._active) < self._limit:
                     break
                 await self._cond.wait()
+            self._next_token += 1
+            token = self._next_token
+            self._active[token] = time.monotonic()
+            return token
+
+    async def try_acquire(self) -> int | None:
+        """Take a slot only if one is free right now; never queue.
+
+        Explicitly requested models must not make a caller wait behind a
+        provider's concurrency limit: the router should skip that model and try
+        the next candidate instead.
+        """
+        async with self._cond:
+            if self._reap():
+                self._cond.notify_all()
+            if self._limit and len(self._active) >= self._limit:
+                return None
             self._next_token += 1
             token = self._next_token
             self._active[token] = time.monotonic()
@@ -428,11 +456,37 @@ class Runtime:
             self.discovered = {}
         self.models = {**self.discovered, **self.catalog.models}  # curated wins
         self.catalog.apply_overrides(self.models)
+        self._remap_candidate_ids()
         self.model_index = ModelIndex(
             self.models, self.catalog.presets, self.ranks,
             providers=self.catalog.providers,
             policy=self.catalog.policy,
             blocklist=self.catalog.blocklist)
+
+    def bootstrap_models(self) -> dict:
+        """Fill an empty model pool from provider discovery at startup.
+
+        The shipped catalog carries no models, so a fresh state directory would
+        otherwise answer 404 for every model until the daily refresh runs.  This
+        blocks the lifespan once, and only when the pool is genuinely empty.
+        Those calls land in ``state/discovered.json``; later refreshes reuse it.
+        """
+        if self.models:
+            return {"status": "skipped", "reason": "models already loaded"}
+        if not (self.catalog.policy.get("discovery") or {}).get("enabled", True):
+            return {"status": "skipped", "reason": "discovery disabled"}
+        try:
+            with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+                sync_discovered(self.catalog, self.state.path, client)
+        except Exception as exc:
+            # One unreachable provider must not keep the gateway from starting;
+            # the daily refresh retries and the error is visible in /v1/status.
+            self.bootstrap_error = f"{type(exc).__name__}: {exc}"
+            logging.getLogger("uvicorn.error").warning(
+                "initial model discovery failed: %s", self.bootstrap_error)
+            return {"status": "error", "error": self.bootstrap_error}
+        self.reload()
+        return {"status": "ok", "models": len(self.models)}
 
     def _timeout(self) -> httpx.Timeout:
         return httpx.Timeout(connect=10.0,
@@ -448,34 +502,64 @@ class Runtime:
 
         The image ships catalog.yaml read-only, so the admin UI persists its
         presets, policy, blocklist, model overrides and provider balance caps in
-        PostgreSQL instead. Stored edits only apply while the shipped file is
-        unchanged; a new release that ships different defaults supersedes them.
-        Providers are merged per id so a stored balance cap keeps the shipped
-        base_url, key env and discovery.
+        PostgreSQL instead. A digest change carries custom routers and other
+        operator additions forward while the new shipped defaults win; providers
+        always merge per id so a stored balance cap keeps the shipped base_url,
+        key env and discovery.
         """
         path = self.config_dir / "catalog.yaml"
         store = getattr(self, "worktracker", None)
         if store is not None:
             try:
                 stored = store.router_overrides()
-                if stored and stored["base_digest"] == catalog_digest(path):
-                    raw = load_yaml(path)
-                    sections = stored["sections"]
-                    raw.update({key: value for key, value in sections.items()
-                                if key != "providers"})
-                    patch = sections.get("providers")
-                    if isinstance(patch, dict) and patch:
-                        providers = dict(raw.get("providers") or {})
-                        for provider_id, record in patch.items():
-                            if isinstance(record, dict):
-                                merged = dict(providers.get(provider_id) or {})
-                                merged.update(record)
-                                providers[provider_id] = merged
-                        raw["providers"] = providers
-                    return Catalog(raw)
+                if stored:
+                    digest = catalog_digest(path)
+                    merged, migrated = apply_sections(
+                        load_yaml(path), stored.get("sections") or {},
+                        stale=stored.get("base_digest") != digest)
+                    if migrated is not None:
+                        # Persist the compacted edits with the current digest so
+                        # the control plane and the next reload agree. A write
+                        # failure is harmless: the same migration runs again.
+                        try:
+                            store.save_router_overrides(migrated, digest)
+                        except Exception:
+                            pass
+                    return Catalog(merged)
             except Exception as exc:
                 self.worktracker_error = f"{type(exc).__name__}: {exc}"
         return Catalog.load(path)
+
+    def _remap_candidate_ids(self) -> None:
+        """Point pinned routers at the discovery-pool ids.
+
+        Discovery exposes provider-namespaced upstreams
+        (``openrouter/deepseek/deepseek-v4.1-flash``) while older curated
+        entries were ``provider/upstream`` (``openrouter/deepseek-v4.1-flash``).
+        Without this, every candidate in a UI-created router would count as
+        missing after the pool became discovery-driven. An ambiguous suffix is
+        left alone so the dashboard can flag it; the stored list is only
+        rewritten when the operator saves the router again.
+        """
+        by_provider: dict[str, list[Model]] = {}
+        for model in self.models.values():
+            by_provider.setdefault(model.provider, []).append(model)
+        for preset in self.catalog.presets.values():
+            candidates = preset.get("candidates") if isinstance(preset, dict) else None
+            if not isinstance(candidates, list):
+                continue
+            remapped: list[str] = []
+            for raw in candidates:
+                model_id = str(raw)
+                if model_id in self.models:
+                    remapped.append(model_id)
+                    continue
+                provider, _, rest = model_id.partition("/")
+                matches = [model.id for model in by_provider.get(provider, [])
+                           if rest and (model.upstream == rest or
+                                        model.upstream.endswith("/" + rest))]
+                remapped.append(matches[0] if len(matches) == 1 else model_id)
+            preset["candidates"] = remapped
 
     def reload(self) -> None:
         self.catalog = self._load_catalog()
@@ -964,6 +1048,26 @@ def _rejection_summary(rejected: list[dict], limit: int = 4) -> str:
     return text
 
 
+def _concurrency_payload(model_id: str | None, limit: int | None,
+                         retry_after: float | None, explicit: bool) -> dict:
+    """Structured 429 for a model blocked by its provider's parallel-slot cap."""
+    wait = max(1, round(float(retry_after or 0)))
+    who = f"model '{model_id}'" if model_id else "the requested model"
+    message = f"{who} is unavailable: too many concurrent connections"
+    if limit:
+        message += f" (provider limit {limit})"
+    message += f"; retry in about {wait}s"
+    if explicit:
+        message += ("; retry shortly, or route through a preset so the router "
+                    "can pick another model")
+    else:
+        message += ("; retry shortly, the model cools down briefly and the router "
+                    "skips it on the next attempt")
+    return {"error": {"message": message, "type": "concurrency_error",
+                      "code": "concurrency_limited", "model": model_id,
+                      "limit": limit, "retry_after": wait}}
+
+
 def _unknown_model_message(rt: Runtime, requested: str) -> str:
     presets = ", ".join(rt.catalog.presets) or "(none)"
     canonical = ", ".join(sorted(rt.model_index.canonical_groups)[:3]) or "(none)"
@@ -972,7 +1076,40 @@ def _unknown_model_message(rt: Runtime, requested: str) -> str:
             f"({canonical}), an alias ({aliases}), or direct/<provider>/<upstream>")
 
 
-async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: dict) -> Response:
+def _apply_effort(rt: Runtime, model: Model, body: dict, rec: dict) -> None:
+    """Apply the routed preset's reasoning effort to the upstream request.
+
+    A preset without an effort leaves a client-supplied value untouched. Models
+    that publish supported levels get the nearest one; models known not to
+    support effort never receive the parameter, and unknown models pass the
+    requested level through so providers with implicit support still work.
+    """
+    preset = rt.catalog.presets.get(str(rec.get("preset") or "")) or {}
+    requested = str(preset.get("effort") or "").strip().lower()
+    if not requested:
+        return
+    supported = efforts_for(model, rt.ranks)
+    if supported == []:
+        body.pop("reasoning_effort", None)
+        return
+    if supported is None:
+        body["reasoning_effort"] = requested
+        return
+    chosen = nearest_effort(requested, supported)
+    if chosen:
+        body["reasoning_effort"] = chosen
+    else:
+        body.pop("reasoning_effort", None)
+
+
+async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: dict, *,
+                     explicit: bool = False) -> Response:
+    """Send one upstream attempt.
+
+    ``explicit`` marks canonical/alias/direct routes: a provider concurrency
+    throttle must skip that model and fail over instead of retrying or queueing,
+    because the caller asked for that specific model rather than a preset.
+    """
     prov = rt.catalog.providers[model.provider]
     t0 = time.time()
 
@@ -985,6 +1122,7 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
             raise UpstreamFail(503, f"provider {prov.id} excluded after consecutive failures")
 
     upstream_body = dict(body)
+    _apply_effort(rt, model, upstream_body, rec)
     if stream and prov.stream_usage:
         options = dict(upstream_body.get("stream_options") or {})
         options["include_usage"] = True
@@ -998,9 +1136,28 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
     gate = rt.provider_gate(prov.id)
     slot: int | None = None
 
+    async def parallel_cooldown() -> float:
+        """Cool the model briefly and record the concurrency reason for routing."""
+        seconds = float(failure_policy.get("parallel_cooldown_seconds", 2))
+        await rt.state.set_cooldown(model.id, seconds,
+                                    "too many concurrent connections")
+        return seconds
+
     async def take_slot() -> None:
         nonlocal slot
-        if slot is None:
+        if slot is not None:
+            return
+        if explicit:
+            slot = await gate.try_acquire()
+            if slot is None:
+                retry_after = await parallel_cooldown()
+                raise UpstreamFail(
+                    429,
+                    f"too many concurrent connections to provider {prov.id}"
+                    + (f" (provider limit {gate.limit})" if gate.limit else ""),
+                    parallel=True, provider_limit=gate.limit or None,
+                    retry_after=retry_after)
+        else:
             slot = await gate.acquire()
 
     async def drop_slot() -> None:
@@ -1062,6 +1219,15 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
                 limit = _parallel_limit(err_text)
                 if limit is not None:
                     await gate.set_limit(limit)
+                if explicit:
+                    # The caller named this model. Do not queue/retry it: cool it
+                    # down and let the request loop skip to the next candidate.
+                    retry_after = await parallel_cooldown()
+                    raise UpstreamFail(
+                        resp.status_code, err_text,
+                        latency_ms=int((time.time() - t0) * 1000),
+                        parallel=True, provider_limit=limit or gate.limit or None,
+                        retry_after=retry_after)
                 parallel_retries += 1
                 if parallel_retries <= PARALLEL_RETRIES:
                     # Wait for a real slot (the gate may have just learned its
@@ -1069,9 +1235,12 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
                     # multiplying the provider's load.
                     await asyncio.sleep(PARALLEL_RETRY_DELAY * parallel_retries)
                     continue
-                await rt.state.set_cooldown(
-                    model.id,
-                    float(failure_policy.get("parallel_cooldown_seconds", 2)))
+                retry_after = await parallel_cooldown()
+                raise UpstreamFail(
+                    resp.status_code, err_text,
+                    latency_ms=int((time.time() - t0) * 1000),
+                    parallel=True, provider_limit=limit or gate.limit or None,
+                    retry_after=retry_after)
             elif resp.status_code in FAILOVER_STATUSES:
                 retry_after = resp.headers.get("retry-after")
 
@@ -1265,6 +1434,9 @@ def create_app(config_dir: pathlib.Path | None = None,
     async def lifespan(app: FastAPI):
         nonlocal scheduler_task, alert_task
         logging.getLogger("uvicorn.error").info("llm-auto-router: dashboard at %s", DASHBOARD_URL)
+        # A catalog without curated models boots empty; discovery fills it here
+        # so the first request can route instead of waiting for the daily run.
+        await asyncio.to_thread(rt.bootstrap_models)
         if mode == "all":
             scheduler_task = start_scheduler(app)
             alert_task = start_alerts(app)
@@ -1392,7 +1564,7 @@ def create_app(config_dir: pathlib.Path | None = None,
             # cost of the model this request will actually try first.
             budget = await asyncio.to_thread(
                 partial(rt.budget.check, project_id or "", meta.get("branch"),
-                        True, 0.0))
+                        True, 0.0, session=session))
             rec["budget"] = budget
             if budget.get("warnings"):
                 rec["budget_warnings"] = budget["warnings"]
@@ -1469,6 +1641,8 @@ def create_app(config_dir: pathlib.Path | None = None,
                 candidates = ranked["candidates"]
                 rec["rejected"] = ranked["rejected"]
                 rec["context"] = ranked["context"]
+                if ranked.get("tools_relaxed"):
+                    rec["tools_relaxed"] = True
                 if ranked.get("escalated"):
                     rec["preset"] = ranked["preset"]
                     rec["escalated"] = True
@@ -1480,6 +1654,8 @@ def create_app(config_dir: pathlib.Path | None = None,
                     rec["rejected"] = relaxed["rejected"]
                     rec["context"] = relaxed["context"]
                     rec["job_fallback"] = job.get("on_no_match")
+                    if relaxed.get("tools_relaxed"):
+                        rec["tools_relaxed"] = True
                     if candidates and job.get("on_no_match") == "cheapest":
                         # Cheapest for *this request*, not the per-1M headline.
                         ctx = relaxed["context"] or {}
@@ -1517,13 +1693,15 @@ def create_app(config_dir: pathlib.Path | None = None,
                         rt.state, rt.models, body)
                     rec["rejected"].extend(fallback["rejected"])
                     candidates = _merge_candidates(candidates, fallback["candidates"])
+                    if fallback.get("tools_relaxed"):
+                        rec["tools_relaxed"] = True
 
         if (rt.budget and candidates
                 and (project_id or rt.wt_settings.attribution_mode != "off")):
             reserve = _request_cost_estimate(rt, body, candidates[0]) if project_id else 0.0
             budget = await asyncio.to_thread(
                 partial(rt.budget.check, project_id or "", meta.get("branch"),
-                        True, reserve))
+                        True, reserve, session=session))
             rec["budget"] = budget
             if budget.get("warnings"):
                 rec["budget_warnings"] = budget["warnings"]
@@ -1569,10 +1747,22 @@ def create_app(config_dir: pathlib.Path | None = None,
                 preset_for_error = str(rec.get("preset") or "medium")
                 if preset_for_error not in rt.catalog.presets:
                     preset_for_error = rt.model_index.fallback_preset() or "medium"
-                return JSONResponse(
-                    status_code=400,
-                    content=context_error(rt.catalog, rt.ranks, preset_for_error,
-                                          rec.get("context") or {}, rt.models))
+                requirement = rec.get("context") or {}
+                required = int(requirement.get("required_context") or 0)
+                # Only call it a context error when context really is the sole
+                # blocker. Models with a large window but blocked by cost,
+                # tools, cooldown or failures must not make the message claim
+                # a model was available when it never was.
+                largest = largest_context(
+                    rt.catalog, rt.ranks, rt.models,
+                    preset_name=preset_for_error, state=rt.state,
+                    require_tools=(bool(body.get("tools"))
+                                   and not rec.get("tools_relaxed")))
+                if required and largest["context"] and largest["context"] < required:
+                    return JSONResponse(
+                        status_code=400,
+                        content=context_error(rt.catalog, rt.ranks, preset_for_error,
+                                              requirement, rt.models, largest=largest))
             if job and job.get("on_no_match") == "error":
                 return err(422, f"no model satisfies job profile '{job_name}'; "
                                 f"rejections: {json.dumps(rec['rejected'][:5])}",
@@ -1585,6 +1775,7 @@ def create_app(config_dir: pathlib.Path | None = None,
         failure_policy = rt.policy.get("failures") or {}
         max_failovers = int(rt.policy.get("max_failovers", 3))
         tried = 0
+        explicit_route = route_kind != "preset"
         limit = 1 + max_failovers
         if route_kind == "canonical":
             # Same-model failover: every eligible member of the canonical group is
@@ -1617,12 +1808,17 @@ def create_app(config_dir: pathlib.Path | None = None,
             b2 = dict(body)
             b2["model"] = m.upstream
             try:
-                response = await proxy_call(rt, m, b2, stream, rec)
+                response = await proxy_call(rt, m, b2, stream, rec,
+                                            explicit=explicit_route)
                 if setup_headers:
                     response.headers.update(setup_headers)
                 return response
             except UpstreamFail as f:
-                rec["tried"].append({"id": m.id, "status": f.status, "error": f.detail[:200]})
+                failure = {"id": m.id, "status": f.status, "error": f.detail[:200]}
+                if f.parallel:
+                    failure.update(parallel=True, limit=f.provider_limit,
+                                   retry_after=f.retry_after)
+                rec["tried"].append(failure)
                 # Timing must reach track_failure so p95 latency and success
                 # rates include failed attempts instead of only winners.
                 if f.latency_ms is not None:
@@ -1631,6 +1827,17 @@ def create_app(config_dir: pathlib.Path | None = None,
                     rec["ttft_ms"] = f.ttft_ms
                 await rt.track_failure(m, rec, f.detail, f.status)
         rec.update(error="all candidates failed")
+        parallel_failure = next(
+            (item for item in reversed(rec["tried"]) if item.get("parallel")), None)
+        if parallel_failure:
+            rec["error"] = "concurrency limited"
+            rt.log_decision(rec)
+            payload = _concurrency_payload(
+                parallel_failure.get("id"), parallel_failure.get("limit"),
+                parallel_failure.get("retry_after"), explicit_route)
+            return JSONResponse(
+                status_code=429, content=payload,
+                headers={"retry-after": str(payload["error"]["retry_after"])})
         rt.log_decision(rec)
         if tried == 0:  # candidates existed but every one was skipped (balance/capacity)
             return err(503, "no eligible model ("

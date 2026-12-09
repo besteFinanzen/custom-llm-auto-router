@@ -109,14 +109,18 @@ def test_set_and_clear_balance_merges_without_touching_catalog(tmp_path):
     assert admin.applied()["providers"]["e_infra"]["balance"]["daily_tokens"] == 50000000
 
 
-def test_balance_override_ignored_when_catalog_changed(tmp_path):
+def test_balance_override_survives_a_catalog_change(tmp_path):
     path = _catalog(tmp_path)
     store = _Store()
     admin = RouterOverrides(RouterAdmin(path), store)
     store.save_router_overrides(
         {"providers": {"e_infra": {"balance": {"type": "none"}}}}, "stale-digest")
-    # A deploy shipped a new catalog: the stale cap must not apply.
-    assert admin.applied()["providers"]["e_infra"]["balance"]["type"] == "budget"
+    # A deploy shipped a new catalog, but a balance cap is operator config, not
+    # a catalog default: it must keep applying and be re-stamped.
+    assert admin.applied()["providers"]["e_infra"]["balance"]["type"] == "none"
+    assert store.router_overrides()["base_digest"] == catalog_digest(path)
+    assert store.router_overrides()["sections"] == {
+        "providers": {"e_infra": {"balance": {"type": "none"}}}}
 
 
 def test_update_merges_provider_balance_section(tmp_path):

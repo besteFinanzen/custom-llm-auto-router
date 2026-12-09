@@ -110,7 +110,10 @@ Presets are not the only exposed models. `/v1/models` also lists canonical model
 IDs such as `deepseek-v4.1-flash` and pinned aliases such as
 `openrouter/deepseek-v4.1-flash`. A canonical ID routes across every provider
 serving that model, cheapest blended cost first; an alias never silently falls
-back to another provider. `direct/<provider>/<upstream>` remains a debug bypass.
+back to another provider. Canonical IDs therefore only exist for models that at
+least two providers offer — one provider has nothing to fail over to, so those
+models stay reachable as their alias alone. `direct/<provider>/<upstream>` remains
+a debug bypass.
 
 The context floor is **dynamic**: `policy.context_tiers` maps the estimated prompt
 size to the smallest context window a request may use, so tiny aux/title/compaction
@@ -131,7 +134,14 @@ the list and resumes live scoring. Routing still applies the preset's context,
 cost, tool, provider-balance and health gates, then tries the first available
 candidate.
 The optional fail-closed checkbox sets `on_no_match: error` instead of falling
-back to benchmark order.
+back to benchmark order. **Reasoning effort** picks one of five levels
+(`minimal`, `low`, `medium`, `high`, `xhigh`) or leaves the provider default.
+Each selected model advertises the levels it accepts (from its `/models`
+metadata, models.dev, or a catalog `efforts:` override); the router sends the
+nearest supported level, so a router set to `xhigh` still works on a model that
+only offers `low`/`medium`/`high`. Models that cannot reason never receive the
+parameter, and a router that leaves effort empty passes a client-sent
+`reasoning_effort` through unchanged.
 
 Weights are irrelevant to an ordered router: when `candidates` is set, the list
 defines the order and weights never reorder it. They only seed **Load benchmark
@@ -192,11 +202,14 @@ picker from it (see `integrations/opencode/README.md`).
 6. Try in order; on 429/5xx/timeout → cooldown (honors `Retry-After`) → next model.
    Models/providers already excluded by failure tracking are skipped without
    consuming a failover attempt. A 429 that only reports busy **parallel slots**
-   is transient: the router learns the advertised cap (`Current limit: N`), queues
-   excess requests instead of racing into more 429s, and retries the same model
-   before failing over. When every attempted candidate fails, the gateway returns
-   `503` with the last status/reason (Cloudflare masks `502` bodies but passes
-   `503` through).
+   is transient: the router learns the advertised cap (`Current limit: N`) and
+   queues excess preset work instead of racing into more 429s. An explicit
+   canonical model, alias or `direct/` request never queues or retries a saturated
+   model: it cools that model briefly (`too many concurrent connections`) and
+   fails over immediately. When no alternate succeeds, the gateway returns `429`
+   with `error.type: concurrency_error`, the model/limit/retry hint and a
+   `Retry-After` header. Other total failures return `503` with the last
+   status/reason (Cloudflare masks `502` bodies but passes `503` through).
 7. Every decision is appended to `state/decisions.jsonl`:
    `{ts, kind, requested, preset, rejected[], tried[], chosen, latency_ms, usage}`.
    `rejected[]` is capped at 40 entries (`rejected_total` keeps the full count);
@@ -210,7 +223,7 @@ Inspect live state: `curl -s localhost:4141/v1/status | python -m json.tool`.
 price ($/1M tokens, 0.75·input + 0.25·output) of the model it would pick right now:
 
 - `GET /v1/models` → each preset entry has `"router": {approx_cost_per_1m,
-  approx_cost_in, approx_cost_out, top_model, max_cost, candidates}`
+  approx_cost_in, approx_cost_out, top_model, max_cost, candidates, context}`
 - `GET /v1/status` → `preset_estimates` for all presets
 - OpenCode `/models` shows the cost *ceiling* in each preset's display name
   (`Router Low (~free)`, `Router High (≤$5/1M)`, …)
@@ -285,6 +298,7 @@ number drills down:
 | `/spend` | Where did the money go? Range and group-by controls (project, model, provider, kind, device, tool, branch, job, day), cumulative chart, project × model matrix, time split. |
 | `/projects`, `/p?key=…` | Per-project overview, individual Requests tab, commits, features and budgets, with daily/weekly/monthly chart buckets; read-only share links. |
 | `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding, renameable custom ordered routers, presets/policy/blocklist, catalog editing and benchmarks. |
+| `/health` | Router health: model availability and first rejection reason, cooldown countdowns, provider balance/cap state, router status and the latest failed decisions. |
 | `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup/unassigned-request correction and runtime/refresh. |
 | `/share/<token>` | Public, read-only project summary with weekly and monthly intervals plus spend by feature. |
 
@@ -299,7 +313,8 @@ token/latency/session details.
 The time range is a control, not a page (`?range=live|today|7d|30d|90d|all`), so
 links keep their context. The first visit asks you to create the single owner
 password; after that the UI uses an HttpOnly session cookie (send a cookie-safe
-`Origin` on writes). Passkeys and GitHub sign-in are planned follow-ups. API
+`Origin` on writes). Passkeys can be added under **Settings → Security** and
+then used from the sign-in screen; GitHub sign-in is a planned follow-up. API
 tokens still work unchanged for the router, hooks and scripts, and can be minted
 under **Settings → API keys**; use `TRACKER_ADMIN_TOKEN` for full control or
 `TRACKER_READ_TOKEN` for viewing.
@@ -463,14 +478,18 @@ on startup, so the day rows are populated right away and keep growing.
 `refresh.py` (run daily via the provided timer) first **discovers** each
 provider's model list, then merges three free quality/cost sources.
 
-**Discovery** — every *enabled* provider is asked for its `/models` list
-(OpenCode uses its separate list endpoint via `models_url`). Results land in
-`state/discovered.json`; curated `catalog.yaml` entries always win on id
-conflict, and `blocklist:` vetoes specific ids. Discovered models are enabled
-automatically — preset ceilings, context/tool floors, balances and cooldowns
-decide what actually gets routed. Non-chat ids (embeddings, audio, moderation…)
-are filtered by `policy.discovery.exclude_patterns`. Models whose price is
-unknown default to `999` so ceilings exclude them.
+**Discovery** — the model pool *is* each enabled provider's `/models` list
+(OpenCode uses its separate list endpoint via `models_url`). `catalog.yaml`
+ships with `models: []`; add an entry only to override what a provider reports
+for one `provider/upstream` pair (pinned id, forced price, `alias_only`, rank
+veto). A fresh state directory is discovered inline at startup, and the daily
+refresh keeps it current — after each refresh the running gateway reloads its
+index, so new models appear without `/v1/reload`. Results land in
+`state/discovered.json` and `blocklist:` vetoes specific ids. Discovered models
+are enabled automatically — preset ceilings, context/tool floors, balances and
+cooldowns decide what actually gets routed. Non-chat ids (embeddings, audio,
+moderation…) are filtered by `policy.discovery.exclude_patterns`. Models whose
+price is unknown default to `999` so ceilings exclude them.
 
 | Source | Used for | Notes |
 |---|---|---|
@@ -484,7 +503,8 @@ data cannot push them over a `$0` preset ceiling.
 
 Unmatched models keep their `seed_rank` prior and are listed under `unmatched`
 in `state/ranks.json` and in `/v1/status`. Fix by adding `aa_slug` / `oc_id` /
-`mdev_id` to that model in `catalog.yaml`.
+`mdev_id` to a `catalog.yaml` entry for that provider and upstream — it
+overrides the discovered record and disables fuzzy matching for it.
 
 Manual vetoes always win: `rank_override` and `cost_override` per model.
 
@@ -501,7 +521,7 @@ source.
 
 | Provider | Mechanism |
 |---|---|
-| e-Infra | no known API → local daily token budget (`budget.daily_tokens`). Its free key also caps **parallel** requests (currently 4); the router learns the cap from the 429 body and queues excess work instead of cooling the model down. |
+| e-Infra | no known API → local daily token budget (`budget.daily_tokens`). Its free key also caps **parallel** requests (currently 4); the router learns the cap from the 429 body, queues excess preset work, and skips a saturated model for explicit requests instead of cooling it down for the full upstream `Retry-After`. |
 | OpenCode | local daily request cap (`rate_only.daily_requests`); key required even for free models. Free models also have an undisclosed upstream quota (`Retry-After` on 429); paid models use the per-model prices published by `/models`. |
 | OpenRouter | `GET /auth/key` credits check (+ price data from models.dev) |
 | DeepSeek | `GET /user/balance` real balance check (`min_balance`) |

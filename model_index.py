@@ -6,7 +6,10 @@ Every curated and discovered model is reachable in two ways:
   provider serving the same upstream model, cheapest blended cost first.  Groups
   come from an explicit ``canonical`` field on :class:`catalog.Model`; otherwise
   the last path segment of the upstream id is used, with deterministic
-  vendor-prefixed encoding when that segment is ambiguous or reserved.
+  vendor-prefixed encoding when that segment is ambiguous or reserved.  Only
+  models that **two or more providers** serve get a canonical slug: with a single
+  provider there is no failover to gain, so the model stays reachable as its
+  ``provider/upstream`` alias instead of duplicating every entry in ``/v1/models``.
 * **alias** — the model's catalog id (``provider/upstream``, possibly with more
   slashes).  An alias pins exactly one provider/upstream and never falls back to
   another provider.
@@ -27,6 +30,7 @@ from selector import (
     blended_cost,
     context_requirement,
     effective,
+    efforts_for,
     eligibility_reason,
     score,
 )
@@ -152,6 +156,8 @@ class ModelIndex:
                                 family.raw_path),
         )
         for family in ordered:
+            if len(self._family_providers(family)) < 2:
+                continue
             slug = self._choose_slug(family, taken)
             if slug is None:
                 continue
@@ -175,6 +181,17 @@ class ModelIndex:
                     or encoded in self.aliases):
                 continue
             self.encoded_aliases[encoded] = model
+
+    @staticmethod
+    def _family_providers(family: _Family) -> set[str]:
+        """Distinct providers serving one upstream model.
+
+        Canonical routing exists to fail over between providers, so a family
+        with a single provider keeps only its alias id: a canonical slug there
+        would add a second, never-failing-over entry to ``/v1/models`` and to
+        the Models tab for no benefit.
+        """
+        return {str(getattr(model, "provider", "") or "") for model in family.models}
 
     def _choose_slug(self, family: _Family, taken: set[str]) -> str | None:
         base = family.base
@@ -374,6 +391,7 @@ class ModelIndex:
             pinned = [str(x).strip() for x in (preset_cfg.get("candidates") or [])
                       if str(x).strip()]
             router["on_no_match"] = str(preset_cfg.get("on_no_match") or "fallback")
+            router["effort"] = str(preset_cfg.get("effort") or "") or None
             if pinned:
                 router["ordered"] = True
                 router["candidate_ids"] = pinned
@@ -382,7 +400,11 @@ class ModelIndex:
                 router["trains_on_data"] = "no"
             if estimate:
                 router["preset_estimate"] = estimate
-                router["available"] = bool(estimate.get("candidates"))
+                # A router that only lost its candidates to cooldowns or daily
+                # caps keeps advertising itself; hiding it would disable the
+                # model in clients at the one moment it is about to recover.
+                router["available"] = bool(
+                    estimate.get("available", estimate.get("candidates")))
             data.append({"id": name, "object": "model", "created": now,
                          "owned_by": "router", "router": router})
             seen.add(name)
@@ -428,6 +450,7 @@ class ModelIndex:
             "context": None,
             "output": None,
             "tools": None,
+            "efforts": None,
             "image": None,
             "alias_only": None,
             "trains_on_data": None,
@@ -457,6 +480,7 @@ class ModelIndex:
             "context": context,
             "output": int(getattr(model, "output", 8192) or 0),
             "tools": tools,
+            "efforts": efforts_for(model, self.ranks),
             "image": bool(getattr(model, "image", False)),
             "alias_only": bool(getattr(model, "alias_only", False)),
             "trains_on_data": str(getattr(
