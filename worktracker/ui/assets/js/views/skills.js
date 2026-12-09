@@ -318,7 +318,7 @@ function scanReport(version) {
   const issues = Array.isArray(report.issues) ? report.issues : [];
   const issueRows = issues.map((issue) => [
     esc(issue.severity || "—"),
-    esc(issue.id || "—"),
+    `${esc(issue.id || "—")}${issue.count > 1 ? ` ×${issue.count}` : ""}`,
     `${esc(issue.message || "—")}${issue.snippet ? `<br><code>${esc(issue.snippet)}</code>` : ""}`,
     esc([issue.path, issue.line].filter((value) => value !== null && value !== undefined
       && value !== "").join(":") || "—"),

@@ -340,6 +340,7 @@ def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(issues, list):
         issues = raw.get("findings") if isinstance(raw, dict) else None
     normalized_issues: list[dict[str, Any]] = []
+    merged: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for item in issues or []:
         if not isinstance(item, dict):
             continue
@@ -351,7 +352,7 @@ def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
             location = {}
         path = (item.get("path") or location.get("file") or item.get("file")
                 or inline_path or "")
-        normalized_issues.append({
+        issue = {
             "id": str(item.get("id") or item.get("rule") or "?"),
             "severity": str(item.get("severity") or "medium").lower(),
             "message": str(item.get("explanation") or item.get("message")
@@ -361,7 +362,15 @@ def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
             or location.get("start_line"),
             "snippet": str(item.get("snippet") or item.get("finding") or "")[:200],
             "category": str(item.get("category") or "")[:80],
-        })
+        }
+        key = (str(issue["id"]), str(issue["path"]), str(issue["line"] or ""),
+               str(issue["message"]))
+        if key in merged:
+            merged[key]["count"] = merged[key]["count"] + 1
+            continue
+        issue["count"] = 1
+        merged[key] = issue
+        normalized_issues.append(issue)
     score = raw.get("risk_score", assessment.get("score", 0)) if isinstance(raw, dict) else 0
     try:
         risk_score = max(0, min(100, int(score or 0)))

@@ -107,6 +107,15 @@ def test_normalize_scan_accepts_assessment_shape():
     assert report["issues"][0]["path"] == "SKILL.md"
 
 
+def test_normalize_scan_merges_repeated_findings():
+    finding = {"rule": "AE1", "severity": "high", "finding": "not inspected",
+               "location": {"file": "SKILL.md"}}
+    report = skills.normalize_scan({"findings": [finding, dict(finding), dict(finding)]})
+    assert len(report["issues"]) == 1
+    assert report["issues"][0]["count"] == 3
+    assert report["issues"][0]["path"] == "SKILL.md"
+
+
 def test_build_index_and_bootstrap_render():
     index = skills.build_index([
         {"id": "demo-skill", "version": "v1", "description": "Demo",
