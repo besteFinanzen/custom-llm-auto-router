@@ -273,6 +273,78 @@ def test_feature_lifecycle_links_and_rollups(store):
     assert store.feature_usage("00000000-0000-0000-0000-000000000000", 30) is None
 
 
+def test_delete_feature_removes_grouping_and_scoped_budgets_but_keeps_usage(store):
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    store.resolve_project(PROJECT)
+    feature = store.create_feature(PROJECT, "Sharper search")
+    store.link_feature(feature["id"], "branch", "feat/search")
+    store.upsert_budget({"project_key": PROJECT, "feature_id": feature["id"],
+                         "metric": "cost", "period": "monthly", "limit": 5})
+    project_wide = store.upsert_budget({"project_key": PROJECT, "metric": "tokens",
+                                        "period": "monthly", "limit": 10})
+    assert [budget["feature_id"] for budget in store.list_budgets(PROJECT)
+            if budget["feature_id"]] == [feature["id"]]
+    with pytest.raises(ValueError, match="unknown feature"):
+        store.upsert_budget({"project_key": PROJECT, "metric": "cost", "period": "monthly",
+                             "limit": 1, "feature_id": "00000000-0000-0000-0000-000000000000"})
+    store.record_usage_event(_usage("40000000-0000-0000-0000-000000000001",
+                                    ts=now, branch="feat/search", cost=1.25))
+    assert store.feature_usage(feature["id"], 30)["totals"]["requests"] == 1
+
+    assert store.delete_feature(feature["id"]) is True
+    assert store.delete_feature(feature["id"]) is False
+
+    # The feature, its links and its budget scope are gone.
+    assert store.list_features(PROJECT) == []
+    assert store._feature_links(feature_id=feature["id"]) == []
+    assert [budget["id"] for budget in store.list_budgets(PROJECT)] == [project_wide["id"]]
+    assert store.feature_usage(feature["id"], 30) is None
+
+    # Usage history is untouched; only the grouping disappeared.
+    rows = store.usage_events(PROJECT, days=30)
+    assert [row["id"] for row in rows] == ["40000000-0000-0000-0000-000000000001"]
+    assert rows[0]["cost"] == pytest.approx(1.25)
+
+
+def test_feature_budget_caps_only_its_feature(store):
+    now = dt.datetime.now(dt.timezone.utc).isoformat()
+    store.resolve_project(PROJECT)
+    checkout = store.create_feature(PROJECT, "Checkout")
+    store.link_feature(checkout["id"], "branch", "feat/checkout")
+    search = store.create_feature(PROJECT, "Search")
+    store.link_feature(search["id"], "branch", "feat/search")
+    budget = store.upsert_budget({"project_key": PROJECT, "feature_id": checkout["id"],
+                                  "metric": "cost", "period": "total", "limit": 5,
+                                  "hard_block": True})
+    store.record_usage_event(_usage("50000000-0000-0000-0000-000000000001",
+                                    ts=now, branch="feat/checkout", cost=6.0))
+    store.record_usage_event(_usage("50000000-0000-0000-0000-000000000002",
+                                    ts=now, branch="feat/search", cost=1.0))
+
+    # The budget counts only its own feature and blocks only that feature.
+    blocked = store.budget_check(PROJECT, "feat/checkout")
+    assert blocked["blocked"] is True
+    assert blocked["blocked_by"][0]["id"] == budget["id"]
+    assert blocked["blocked_by"][0]["used"] == pytest.approx(6.0)
+    assert blocked["blocked_by"][0]["feature_id"] == checkout["id"]
+
+    # Work outside the feature is neither charged against it nor blocked by it.
+    for kwargs in ({"branch": "feat/search"}, {"branch": "main"}, {}):
+        result = store.budget_check(PROJECT, **kwargs)
+        assert result["blocked"] is False, kwargs
+        assert result["budgets"] == [], kwargs
+
+    # A session link outranks the branch, matching stored attribution.
+    store.link_feature(search["id"], "session", "sess-search")
+    assert store.budget_check(
+        PROJECT, "feat/checkout", session="sess-search")["budgets"] == []
+
+    # Budget reports still see every cap with its feature-only usage.
+    listed = store.budget_check(PROJECT, include_branches=True)
+    assert [item["id"] for item in listed["budgets"]] == [budget["id"]]
+    assert listed["budgets"][0]["used"] == pytest.approx(6.0)
+
+
 def test_feature_usage_without_links_is_empty(store):
     store.resolve_project(PROJECT)
     feature = store.create_feature(PROJECT, "Empty")

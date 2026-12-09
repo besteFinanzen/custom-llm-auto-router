@@ -257,26 +257,29 @@ def test_resolve_precedence_and_unknown(tmp_path):
     assert index.resolve("nope") is None
 
 
-def test_real_catalog_slugs_never_contain_slash_or_shadow_presets():
+def test_real_catalog_leaves_the_model_pool_to_discovery():
     import tempfile
 
     from catalog import Catalog
 
     root = pathlib.Path(__file__).resolve().parents[1]
     catalog = Catalog.load(root / "catalog.yaml")
+    # Discovery supplies every model; catalog entries are deliberate exceptions
+    # (pinned id, forced price, rank veto). Adding one should be a conscious
+    # decision, so this assertion is meant to fail loudly.
+    assert not catalog.models
+    assert catalog.presets
+
     index = ModelIndex(catalog.models, catalog.presets, Ranks(pathlib.Path(tempfile.mkdtemp())),
                        providers=catalog.providers, policy=catalog.policy,
                        blocklist=catalog.blocklist)
-
-    # Canonical slugs exist only for upstreams served by several providers, so
-    # every group must have at least two and still avoid slashes/preset names.
+    assert index.aliases == {} and index.canonical_groups == {}
+    # Canonical slugs would only exist for upstreams served by several
+    # providers; every such group must still avoid slashes/preset names.
     for slug, group in index.canonical_groups.items():
         assert "/" not in slug
         assert slug not in catalog.presets
         assert len({model.provider for model in group}) >= 2
-    # openrouter/free is explicitly alias-only in catalog.yaml.
-    assert "openrouter/free" in index.aliases
-    assert "free" not in index.canonical_groups
 
 
 def test_ordered_preset_exposes_pinned_candidates(tmp_path):

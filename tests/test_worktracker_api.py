@@ -396,6 +396,20 @@ def test_usage_bulk_assignment_route(api, store, usage):
     assert attributed in demo
 
 
+def test_feature_delete_route(api, store):
+    read = {"authorization": "Bearer read"}
+    editor = {"authorization": "Bearer editor"}
+    created = store.create_feature("path:/repo/demo", "Sharper search")
+    url = f"/worktracker/api/features/{created['id']}"
+    assert api.delete(url, headers=read).status_code == 403
+    assert api.delete("/worktracker/api/features/00000000-0000-0000-0000-000000000000",
+                      headers=editor).status_code == 404
+    response = api.delete(url, headers=editor)
+    assert response.status_code == 200 and response.json() == {"deleted": True}
+    assert store.list_features("path:/repo/demo") == []
+    assert api.get(url, headers=read).status_code == 404
+
+
 def test_live_event_stream_disconnects_cleanly(api, store, monkeypatch):
     import httpx
 

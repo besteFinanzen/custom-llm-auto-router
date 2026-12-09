@@ -223,7 +223,13 @@ commit > session > branch precedence in one scan; feature detail and the public
 share page expose daily, weekly and monthly buckets. Unlinked branches with
 prefixes such as `feature/`, `feat/`, `bugfix/`, `fix/`, `chore/`, `refactor/`,
 `perf/`, `docs/`, `test/` or `ci/` are suggested as features. Budgets may target
-a feature (`feature_id`).
+a feature (`feature_id`); a budget naming an unknown or foreign feature is
+rejected rather than silently widened to the whole project.
+
+Deleting a feature (`DELETE /features/{id}`, or the Delete button on the
+project's Features tab) removes the feature, its links and any budget scoped to
+it. Stored usage is untouched: requests lose their grouping, not their history,
+and a mis-created feature leaves no enforcement rule behind.
 
 A share link (`tracker_share_links`) is a hashed, revocable, optionally expiring
 token served at `/share/<token>` with no login. It exposes time and spend
@@ -367,6 +373,13 @@ key mounted outside `/data`, and API responses expose only `has_key` /
 `key_source`. Changing a provider's base-URL origin clears the stored key.
 Native-only providers are marked unsupported; the gateway keeps its
 OpenAI-compatible proxy path.
+
+The model pool is the union of every enabled provider's `/models` reply.
+`catalog.yaml` ships with `models: []`, so a fresh deployment discovers its pool
+at startup before serving the first request, and each daily refresh reloads the
+running index instead of waiting for a restart. List a model in `catalog.yaml`
+only to override what discovery reports for that provider and upstream — a
+pinned id, a forced price, `alias_only`, or a rank veto.
 
 Each provider also carries a **Budget** cap (the **Budget** button on each
 provider row), which decides when the router treats it as unavailable:

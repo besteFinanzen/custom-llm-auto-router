@@ -5,6 +5,7 @@ import asyncio
 import datetime
 import json
 import time
+from types import SimpleNamespace
 
 from state import State
 from tests.conftest import build_client, run, write_catalog
@@ -468,3 +469,56 @@ def test_v1_fails_closed_without_configured_auth(tmp_path, stub, monkeypatch):
         run(c.aclose())
     assert r.status_code == 401
     assert "not configured" in r.json()["detail"]
+
+
+class _BootstrapRuntime:
+    """Just enough of Runtime for bootstrap_models(), with no store or network."""
+
+    def __init__(self, state_dir, models=None, discovery=None):
+        self.models = dict(models or {})
+        self.catalog = SimpleNamespace(policy={"discovery": discovery or {"enabled": True}})
+        self.state = SimpleNamespace(path=state_dir)
+        self.reloads = 0
+        self.bootstrap_error = None
+
+    def reload(self):
+        self.reloads += 1
+
+
+def test_bootstrap_models_fills_an_empty_pool(monkeypatch, tmp_path):
+    import gateway
+
+    seen = []
+    monkeypatch.setattr(gateway, "sync_discovered",
+                        lambda catalog, state, client: seen.append(state))
+    rt = _BootstrapRuntime(tmp_path)
+    assert gateway.Runtime.bootstrap_models(rt)["status"] == "ok"
+    assert seen == [tmp_path]
+    assert rt.reloads == 1
+
+
+def test_bootstrap_models_skips_a_loaded_pool_or_disabled_discovery(monkeypatch, tmp_path):
+    import gateway
+
+    monkeypatch.setattr(gateway, "sync_discovered",
+                        lambda *args: (_ for _ in ()).throw(AssertionError("must not run")))
+    loaded = _BootstrapRuntime(tmp_path, models={"fake/one": {"upstream": "one"}})
+    assert gateway.Runtime.bootstrap_models(loaded)["status"] == "skipped"
+    off = _BootstrapRuntime(tmp_path, discovery={"enabled": False})
+    assert gateway.Runtime.bootstrap_models(off)["status"] == "skipped"
+    assert loaded.reloads == off.reloads == 0
+
+
+def test_bootstrap_models_survives_a_discovery_failure(monkeypatch, tmp_path):
+    import gateway
+
+    def boom(*_args):
+        raise OSError("no route to host")
+
+    monkeypatch.setattr(gateway, "sync_discovered", boom)
+    rt = _BootstrapRuntime(tmp_path)
+    result = gateway.Runtime.bootstrap_models(rt)
+    assert result["status"] == "error"
+    assert "no route to host" in rt.bootstrap_error
+    # The gateway keeps starting; the daily refresh retries.
+    assert rt.reloads == 0

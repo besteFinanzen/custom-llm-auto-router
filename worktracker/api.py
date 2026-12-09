@@ -1375,7 +1375,7 @@ async def delete_budget(budget_id: str, request: Request):
 
 @router.get("/budget/check", dependencies=[Depends(Auth("read"))])
 async def budget_check(request: Request, project_key: str, branch: str | None = None,
-                       include_branches: bool = False):
+                       include_branches: bool = False, session: str | None = None):
     gate = getattr(request.app.state, "wt_budget_gate", None)
     try:
         if include_branches:
@@ -1383,7 +1383,7 @@ async def budget_check(request: Request, project_key: str, branch: str | None = 
                                 None, True)
         else:
             result = await _run(gate.check if gate else _store(request).budget_check,
-                                project_key, branch)
+                                project_key, branch, session=session)
     except Exception as exc:
         raise _bad(exc) from exc
     return result

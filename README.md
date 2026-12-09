@@ -426,14 +426,18 @@ on startup, so the day rows are populated right away and keep growing.
 `refresh.py` (run daily via the provided timer) first **discovers** each
 provider's model list, then merges three free quality/cost sources.
 
-**Discovery** — every *enabled* provider is asked for its `/models` list
-(OpenCode uses its separate list endpoint via `models_url`). Results land in
-`state/discovered.json`; curated `catalog.yaml` entries always win on id
-conflict, and `blocklist:` vetoes specific ids. Discovered models are enabled
-automatically — preset ceilings, context/tool floors, balances and cooldowns
-decide what actually gets routed. Non-chat ids (embeddings, audio, moderation…)
-are filtered by `policy.discovery.exclude_patterns`. Models whose price is
-unknown default to `999` so ceilings exclude them.
+**Discovery** — the model pool *is* each enabled provider's `/models` list
+(OpenCode uses its separate list endpoint via `models_url`). `catalog.yaml`
+ships with `models: []`; add an entry only to override what a provider reports
+for one `provider/upstream` pair (pinned id, forced price, `alias_only`, rank
+veto). A fresh state directory is discovered inline at startup, and the daily
+refresh keeps it current — after each refresh the running gateway reloads its
+index, so new models appear without `/v1/reload`. Results land in
+`state/discovered.json` and `blocklist:` vetoes specific ids. Discovered models
+are enabled automatically — preset ceilings, context/tool floors, balances and
+cooldowns decide what actually gets routed. Non-chat ids (embeddings, audio,
+moderation…) are filtered by `policy.discovery.exclude_patterns`. Models whose
+price is unknown default to `999` so ceilings exclude them.
 
 | Source | Used for | Notes |
 |---|---|---|
@@ -447,7 +451,8 @@ data cannot push them over a `$0` preset ceiling.
 
 Unmatched models keep their `seed_rank` prior and are listed under `unmatched`
 in `state/ranks.json` and in `/v1/status`. Fix by adding `aa_slug` / `oc_id` /
-`mdev_id` to that model in `catalog.yaml`.
+`mdev_id` to a `catalog.yaml` entry for that provider and upstream — it
+overrides the discovered record and disables fuzzy matching for it.
 
 Manual vetoes always win: `rank_override` and `cost_override` per model.
 

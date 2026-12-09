@@ -37,7 +37,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 import balance as balance_mod
 from catalog import ROOT, Catalog, Model, apply_provider_secrets, load_dotenv, normalize_data_policy
-from discovery import load_discovered
+from discovery import load_discovered, sync_discovered
 from model_index import ModelIndex
 from selector import (
     Ranks,
@@ -428,6 +428,31 @@ class Runtime:
             providers=self.catalog.providers,
             policy=self.catalog.policy,
             blocklist=self.catalog.blocklist)
+
+    def bootstrap_models(self) -> dict:
+        """Fill an empty model pool from provider discovery at startup.
+
+        The shipped catalog carries no models, so a fresh state directory would
+        otherwise answer 404 for every model until the daily refresh runs.  This
+        blocks the lifespan once, and only when the pool is genuinely empty.
+        Those calls land in ``state/discovered.json``; later refreshes reuse it.
+        """
+        if self.models:
+            return {"status": "skipped", "reason": "models already loaded"}
+        if not (self.catalog.policy.get("discovery") or {}).get("enabled", True):
+            return {"status": "skipped", "reason": "discovery disabled"}
+        try:
+            with httpx.Client(timeout=30.0, follow_redirects=True) as client:
+                sync_discovered(self.catalog, self.state.path, client)
+        except Exception as exc:
+            # One unreachable provider must not keep the gateway from starting;
+            # the daily refresh retries and the error is visible in /v1/status.
+            self.bootstrap_error = f"{type(exc).__name__}: {exc}"
+            logging.getLogger("uvicorn.error").warning(
+                "initial model discovery failed: %s", self.bootstrap_error)
+            return {"status": "error", "error": self.bootstrap_error}
+        self.reload()
+        return {"status": "ok", "models": len(self.models)}
 
     def _timeout(self) -> httpx.Timeout:
         return httpx.Timeout(connect=10.0,
@@ -1200,6 +1225,9 @@ def create_app(config_dir: pathlib.Path | None = None,
     async def lifespan(app: FastAPI):
         nonlocal scheduler_task, alert_task
         logging.getLogger("uvicorn.error").info("llm-auto-router: dashboard at %s", DASHBOARD_URL)
+        # A catalog without curated models boots empty; discovery fills it here
+        # so the first request can route instead of waiting for the daily run.
+        await asyncio.to_thread(rt.bootstrap_models)
         if mode == "all":
             scheduler_task = start_scheduler(app)
             alert_task = start_alerts(app)
@@ -1296,7 +1324,7 @@ def create_app(config_dir: pathlib.Path | None = None,
             # cost of the model this request will actually try first.
             budget = await asyncio.to_thread(
                 partial(rt.budget.check, project_id or "", meta.get("branch"),
-                        True, 0.0))
+                        True, 0.0, session=session))
             rec["budget"] = budget
             if budget.get("warnings"):
                 rec["budget_warnings"] = budget["warnings"]
@@ -1433,7 +1461,7 @@ def create_app(config_dir: pathlib.Path | None = None,
             reserve = _request_cost_estimate(rt, body, candidates[0]) if project_id else 0.0
             budget = await asyncio.to_thread(
                 partial(rt.budget.check, project_id or "", meta.get("branch"),
-                        True, reserve))
+                        True, reserve, session=session))
             rec["budget"] = budget
             if budget.get("warnings"):
                 rec["budget_warnings"] = budget["warnings"]
