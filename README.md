@@ -202,11 +202,14 @@ picker from it (see `integrations/opencode/README.md`).
 6. Try in order; on 429/5xx/timeout → cooldown (honors `Retry-After`) → next model.
    Models/providers already excluded by failure tracking are skipped without
    consuming a failover attempt. A 429 that only reports busy **parallel slots**
-   is transient: the router learns the advertised cap (`Current limit: N`), queues
-   excess requests instead of racing into more 429s, and retries the same model
-   before failing over. When every attempted candidate fails, the gateway returns
-   `503` with the last status/reason (Cloudflare masks `502` bodies but passes
-   `503` through).
+   is transient: the router learns the advertised cap (`Current limit: N`) and
+   queues excess preset work instead of racing into more 429s. An explicit
+   canonical model, alias or `direct/` request never queues or retries a saturated
+   model: it cools that model briefly (`too many concurrent connections`) and
+   fails over immediately. When no alternate succeeds, the gateway returns `429`
+   with `error.type: concurrency_error`, the model/limit/retry hint and a
+   `Retry-After` header. Other total failures return `503` with the last
+   status/reason (Cloudflare masks `502` bodies but passes `503` through).
 7. Every decision is appended to `state/decisions.jsonl`:
    `{ts, kind, requested, preset, rejected[], tried[], chosen, latency_ms, usage}`.
    `rejected[]` is capped at 40 entries (`rejected_total` keeps the full count);
@@ -220,7 +223,7 @@ Inspect live state: `curl -s localhost:4141/v1/status | python -m json.tool`.
 price ($/1M tokens, 0.75·input + 0.25·output) of the model it would pick right now:
 
 - `GET /v1/models` → each preset entry has `"router": {approx_cost_per_1m,
-  approx_cost_in, approx_cost_out, top_model, max_cost, candidates}`
+  approx_cost_in, approx_cost_out, top_model, max_cost, candidates, context}`
 - `GET /v1/status` → `preset_estimates` for all presets
 - OpenCode `/models` shows the cost *ceiling* in each preset's display name
   (`Router Low (~free)`, `Router High (≤$5/1M)`, …)
@@ -478,7 +481,7 @@ source.
 
 | Provider | Mechanism |
 |---|---|
-| e-Infra | no known API → local daily token budget (`budget.daily_tokens`). Its free key also caps **parallel** requests (currently 4); the router learns the cap from the 429 body and queues excess work instead of cooling the model down. |
+| e-Infra | no known API → local daily token budget (`budget.daily_tokens`). Its free key also caps **parallel** requests (currently 4); the router learns the cap from the 429 body, queues excess preset work, and skips a saturated model for explicit requests instead of cooling it down for the full upstream `Retry-After`. |
 | OpenCode | local daily request cap (`rate_only.daily_requests`); key required even for free models. Free models also have an undisclosed upstream quota (`Retry-After` on 429); paid models use the per-model prices published by `/models`. |
 | OpenRouter | `GET /auth/key` credits check (+ price data from models.dev) |
 | DeepSeek | `GET /user/balance` real balance check (`min_balance`) |

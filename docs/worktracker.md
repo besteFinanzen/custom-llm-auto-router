@@ -354,7 +354,16 @@ weights do not affect a pinned list; they only seed that snapshot and rank the
 fallback when the list is empty. By default an entirely unavailable list falls
 back to scored routing; `on_no_match: error` fails closed and suppresses preset
 escalation. `/v1/models` exposes this as `router.candidate_ids`,
-`router.ordered` and `router.on_no_match`. In YAML:
+`router.ordered` and `router.on_no_match`.
+
+A request that is too large for the router returns `400 context_too_large` only
+when the largest context among models that can actually serve that router (cost,
+tools, cooldown, failures and a closed allow-list included) is still below the
+required size. A 4M-token model that is over the cost ceiling, outside a pinned
+list or cooling down is not reported as "available"; in that case the response
+is the normal `503` with the concrete rejection reasons.
+
+In YAML:
 
 ```yaml
 presets:
@@ -367,6 +376,10 @@ presets:
     candidates: [provider-a/model-one, provider-b/model-two]
     on_no_match: fallback  # or error
 ```
+
+The preset's `min_context` is also advertised as `router.context` in
+`/v1/models` (a zero/blank value stays `null`), so clients can size their
+compaction against the window the router actually requires.
 
 Reasoning effort is applied per selected model: discovery, models.dev and a
 catalog `efforts:` list provide the levels a model accepts, and an unsupported
@@ -425,6 +438,16 @@ failures or over a daily cap, the preset stays `available: true` with
 `cooling: true`, because a client that dropped the model would have to be
 reconfigured by hand for a condition that clears itself. OpenCode disables
 models whose entry reports `available: false`.
+
+Provider **parallel-slot** limits are handled separately. Preset routing queues
+excess work behind the learned cap and retries the same model briefly. Explicit
+canonical, alias or `direct/` requests instead skip a saturated model (short
+cooldown reason `too many concurrent connections`) and fail over to the next
+candidate. If every attempt is throttled, the response is `429` with
+`error.type: concurrency_error`, `error.code: concurrency_limited`, the model,
+`limit`, `retry_after`, and a matching `Retry-After` header. The cooldown
+duration is `failures.parallel_cooldown_seconds` (default 2 s), and routing
+rejections show the reason rather than only a countdown.
 
 Each provider also carries `trains_on_data: no | yes | unknown` (default
 `unknown`), editable in the provider form. With `policy.only_no_train: true`,

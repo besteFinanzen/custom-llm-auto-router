@@ -160,7 +160,8 @@ def test_list_models_orders_and_exposes_router_metadata(tmp_path):
     estimates = {
         "low": {"candidates": 0, "top_model": None},
         "medium": {"candidates": 1, "top_model": "pa/flash",
-                   "approx_cost_per_1m": 1.0, "max_cost": 10.0},
+                   "approx_cost_per_1m": 1.0, "max_cost": 10.0,
+                   "context": 131072},
     }
 
     data = index.list_models(State(tmp_path / "state"),
@@ -178,6 +179,7 @@ def test_list_models_orders_and_exposes_router_metadata(tmp_path):
     assert by_id["low"]["router"]["kind"] == "preset"
     assert by_id["low"]["router"]["available"] is False
     assert by_id["medium"]["router"]["preset_estimate"]["max_cost"] == 10.0
+    assert by_id["medium"]["router"]["context"] == 131072
 
     canonical = by_id["flash"]["router"]
     assert canonical["kind"] == "canonical"

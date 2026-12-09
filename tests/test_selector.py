@@ -164,6 +164,12 @@ def test_balance_exhausted_excluded(cat, st, rk):
     assert any("balance exhausted" in r["reason"] for r in rej)
 
 
+def test_preset_estimate_advertises_the_configured_min_context(cat, st, rk):
+    cat.presets["high"]["min_context"] = 131072
+    est = preset_estimate(cat, "high", rk, st)
+    assert est["context"] == 131072
+
+
 def test_preset_estimate_keeps_a_cooling_router_available(cat, st, rk):
     """A router with nothing but cooling candidates must not vanish from the
     model list: clients would disable it exactly when it is about to recover."""

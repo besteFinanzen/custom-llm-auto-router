@@ -273,7 +273,9 @@ def eligibility_reason(
         return (f"success rate {float(observed['rt_success_rate']):.1f}% "
                 f"< {float(min_success) * 100:.1f}%")
     if (rem := state.cooldown_remaining(model.id)) > 0:
-        return f"cooling down ({rem:.0f}s left)"
+        reason = state.cooldown_reason(model.id)
+        return (f"{reason} ({rem:.0f}s left)" if reason
+                else f"cooling down ({rem:.0f}s left)")
     failures = policy.get("failures") or {}
     if failures.get("enabled", True) and state.is_model_failed(model.id, failures):
         return "model excluded after consecutive failures"
@@ -291,6 +293,7 @@ def eligibility_reason(
 # midnight, and a failure exclusion is dropped once the model succeeds again.
 _TRANSIENT_REASONS = (
     "cooling down",
+    "too many concurrent connections",
     "daily token budget reached",
     "daily cost budget reached",
     "daily request cap reached",
@@ -450,10 +453,48 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
 
 
 def largest_context(catalog: Catalog, ranks: Ranks,
-                    models: dict[str, Model] | None = None) -> dict:
+                    models: dict[str, Model] | None = None, *,
+                    preset_name: str | None = None,
+                    state: State | None = None,
+                    job: Mapping | None = None,
+                    metrics: Mapping[str, Mapping] | None = None,
+                    require_tools: bool | None = None) -> dict:
+    """Largest context the given universe can offer.
+
+    Without a preset this is the absolute maximum. With ``preset_name`` and a
+    state, models blocked by cost, tools, cooldown, failures or capacity are
+    ignored: a huge-context model that cannot actually serve the preset must not
+    make the context error claim that a 4M-token model was available.
+    """
     source = models if models is not None else catalog.models
+    pool = list(source.values())
+    if preset_name is not None and state is not None:
+        preset = _preset_for_job(catalog.presets[preset_name], job)
+        ordered = [str(x).strip() for x in (preset.get("candidates") or [])
+                   if str(x).strip()]
+        # A pinned router that fails closed can only ever use its allow-list.
+        if ordered and str(preset.get("on_no_match") or "fallback") == "error":
+            pool = [source[mid] for mid in ordered if mid in source]
+        need_tools = bool(preset.get("require_tools")) or bool(require_tools)
+        floors = {str(k): float(v)
+                  for k, v in (job or {}).get("min_scores", {}).items()}
+        usable: list[Model] = []
+        for model in pool:
+            reason = eligibility_reason(
+                model, ranks, state, catalog.providers, catalog.policy,
+                catalog.blocklist,
+                cost_ceiling=preset.get("max_cost"),
+                context_floor=0,  # this helper is about every *other* constraint
+                require_tools=need_tools,
+                job_floors=floors or None,
+                max_latency=(job or {}).get("max_latency_p95_ms"),
+                min_success=(job or {}).get("min_success_rate"),
+                metrics=metrics)
+            if reason is None:
+                usable.append(model)
+        pool = usable
     best: tuple[int, str | None] = (0, None)
-    for model in source.values():
+    for model in pool:
         context = effective(model, ranks)[2]
         if context > best[0]:
             best = (context, model.id)
@@ -552,8 +593,9 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
 
 
 def context_error(catalog: Catalog, ranks: Ranks, preset_name: str,
-                  requirement: Mapping, models: dict[str, Model] | None = None) -> dict:
-    largest = largest_context(catalog, ranks, models)
+                  requirement: Mapping, models: dict[str, Model] | None = None,
+                  *, largest: Mapping | None = None) -> dict:
+    largest = dict(largest) if largest is not None else largest_context(catalog, ranks, models)
     return {
         "error": {
             "message": (
@@ -622,6 +664,9 @@ def preset_estimate(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
     est = {
         "preset": preset_name,
         "max_cost": preset["max_cost"],           # ceiling ($/1M blended)
+        # Advertise the preset's configured context floor. Clients use this to
+        # decide when to compact; a null here leaves them with no window size.
+        "context": int(preset.get("min_context") or 0) or None,
         "candidates": len(candidates),
         # A router whose every candidate is merely cooling down is still worth
         # offering: the cooldown expires and the next request can use it, so the

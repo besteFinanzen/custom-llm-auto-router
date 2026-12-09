@@ -66,6 +66,22 @@ def test_parallel_throttle_retries_without_poisoning_failure_state(client, stub,
     assert gate.inflight == 0
 
 
+def test_preset_all_throttled_returns_concurrency_429(client, stub):
+    """If every preset candidate is slot-throttled, say so instead of 503."""
+    for upstream in ("strong", "mid", "cheap"):
+        stub.httpd.state["behavior"][upstream] = "parallel_429"
+    r = run(client.post("/v1/chat/completions", json=BODY))
+    assert r.status_code == 429
+    assert r.headers["retry-after"] == "2"
+    error = r.json()["error"]
+    assert error["type"] == "concurrency_error"
+    assert error["code"] == "concurrency_limited"
+    assert error["limit"] == 4
+    assert "too many concurrent connections" in error["message"]
+    assert "another model once the short cooldown expires" not in error["message"]
+    assert "skips it on the next attempt" in error["message"]
+
+
 def test_provider_gate_queues_past_learned_limit():
     from gateway import ProviderGate
 
@@ -90,6 +106,91 @@ def test_provider_gate_queues_past_learned_limit():
     peak, inflight = run(go())
     assert peak == 2
     assert inflight == 0
+
+
+def test_provider_gate_try_acquire_never_queues():
+    from gateway import ProviderGate
+
+    async def go():
+        gate = ProviderGate()
+        await gate.set_limit(1)
+        first = await gate.try_acquire()
+        second = await gate.try_acquire()
+        await gate.release(first)
+        third = await gate.try_acquire()
+        await gate.release(third)
+        return first, second, third, gate.inflight
+
+    first, second, third, inflight = run(go())
+    assert first is not None
+    assert second is None  # saturated: explicit routes must skip, not wait
+    assert third is not None
+    assert inflight == 0
+
+
+def test_explicit_model_skips_saturated_provider(tmp_path, stub, monkeypatch):
+    """A canonical request must fail over instead of retrying a busy slot."""
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    stub.httpd.state["behavior"]["a/flash"] = "parallel_429"
+    try:
+        r = run(c.post("/v1/chat/completions",
+                       json={"model": "flash",
+                             "messages": [{"role": "user", "content": "hi"}]}))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 200
+    assert r.headers["x-router-model"] == "pb/flash"
+    # One attempt on the saturated member, then straight to the next provider.
+    assert [b["model"] for b in stub.httpd.state["received"]] == ["a/flash", "b/flash"]
+    rec = json.loads((tmp_path / "state" / "decisions.jsonl")
+                     .read_text().strip().splitlines()[-1])
+    assert rec["tried"][0]["parallel"] is True
+    assert rec["tried"][0]["limit"] == 4
+
+
+def test_explicit_model_concurrency_limit_returns_clear_429(tmp_path, stub, monkeypatch):
+    """A pinned alias with no alternative reports the slot limit, not a 503."""
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    stub.httpd.state["behavior"]["a/flash"] = "parallel_429"
+    try:
+        r = run(c.post("/v1/chat/completions",
+                       json={"model": "pa/flash",
+                             "messages": [{"role": "user", "content": "hi"}]}))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 429
+    assert r.headers["retry-after"] == "2"
+    error = r.json()["error"]
+    assert error["code"] == "concurrency_limited"
+    assert error["model"] == "pa/flash"
+    assert error["limit"] == 4
+    assert "too many concurrent connections" in error["message"]
+    assert "omit the explicit model" not in error["message"]
+    assert "route through a preset" in error["message"]
+    # No retries: an explicitly requested model is skipped immediately.
+    assert [b["model"] for b in stub.httpd.state["received"]] == ["a/flash"]
+
+    state = json.loads((tmp_path / "state" / "state.json").read_text())
+    assert state["cooldown_reasons"]["pa/flash"] == "too many concurrent connections"
+
+
+def test_concurrency_cooldown_is_visible_in_routing_rejections(tmp_path, stub, monkeypatch):
+    c = _canonical_client(tmp_path, stub, monkeypatch)
+    stub.httpd.state["behavior"]["a/flash"] = "parallel_429"
+    try:
+        run(c.post("/v1/chat/completions",
+                   json={"model": "pa/flash",
+                         "messages": [{"role": "user", "content": "hi"}]}))
+        r = run(c.post("/v1/chat/completions",
+                       json={"model": "pa/flash",
+                             "messages": [{"role": "user", "content": "hi"}]}))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 503
+    assert "too many concurrent connections" in r.json()["error"]["message"]
 
 
 def test_aux_kind_forces_low_preset(client, stub):

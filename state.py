@@ -26,7 +26,8 @@ class State:
             pass
         self.file = self.path / "state.json"
         self.lock = asyncio.Lock()
-        self.data: dict[str, Any] = {"cooldowns": {}, "usage": {}, "balances": {},
+        self.data: dict[str, Any] = {"cooldowns": {}, "cooldown_reasons": {},
+                     "usage": {}, "balances": {},
                      "totals": {}, "by_preset": {}, "by_model": {}, "daily": {},
                      "daily_history": {},
                      # consecutive failure tracking + exponential backoff (v2 schema)
@@ -39,7 +40,8 @@ class State:
             except Exception:
                 backup = self.path / f"state.json.broken-{int(time.time())}"
                 self.file.replace(backup)
-        for key in ("totals", "by_preset", "by_model", "daily_history"):
+        for key in ("totals", "by_preset", "by_model", "daily_history",
+                    "cooldown_reasons"):
             self.data.setdefault(key, {})
         # Ensure failure-tracking schema defaults exist
         failures = self.data.setdefault("failures", {"models": {}, "providers": {}})
@@ -80,13 +82,38 @@ class State:
         until = self.data["cooldowns"].get(model_id, 0)
         return max(0.0, until - time.time())
 
-    async def set_cooldown(self, model_id: str, seconds: float) -> None:
+    async def set_cooldown(self, model_id: str, seconds: float,
+                           reason: str | None = None) -> None:
+        """Cool a model down, optionally recording why it was excluded.
+
+        The reason is short operational metadata (e.g. "too many concurrent
+        connections") so routing rejections and the dashboard can explain the
+        cooldown instead of only showing a countdown.
+        """
         self.data["cooldowns"][model_id] = time.time() + seconds
+        reasons = self.data.setdefault("cooldown_reasons", {})
+        if reason:
+            reasons[model_id] = reason
+        else:
+            reasons.pop(model_id, None)
         await self._save()
 
+    def cooldown_reason(self, model_id: str) -> str | None:
+        """Reason for an active cooldown, or None when it is generic/expired."""
+        if self.cooldown_remaining(model_id) <= 0:
+            return None
+        reason = (self.data.get("cooldown_reasons") or {}).get(model_id)
+        return str(reason) if reason else None
+
     async def clear_cooldown(self, model_id: str) -> None:
+        changed = False
         if model_id in self.data["cooldowns"]:
             self.data["cooldowns"].pop(model_id, None)
+            changed = True
+        if model_id in (self.data.get("cooldown_reasons") or {}):
+            self.data["cooldown_reasons"].pop(model_id, None)
+            changed = True
+        if changed:
             await self._save()
 
     # ---- failure tracking (consecutive failures + exponential backoff) ----
@@ -204,6 +231,7 @@ class State:
         failures["providers"].clear()
         self.data.setdefault("backoff", {}).clear()
         self.data.setdefault("cooldowns", {}).clear()
+        self.data.setdefault("cooldown_reasons", {}).clear()
         await self._save()
         return cleared
 
