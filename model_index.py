@@ -6,7 +6,10 @@ Every curated and discovered model is reachable in two ways:
   provider serving the same upstream model, cheapest blended cost first.  Groups
   come from an explicit ``canonical`` field on :class:`catalog.Model`; otherwise
   the last path segment of the upstream id is used, with deterministic
-  vendor-prefixed encoding when that segment is ambiguous or reserved.
+  vendor-prefixed encoding when that segment is ambiguous or reserved.  Only
+  models that **two or more providers** serve get a canonical slug: with a single
+  provider there is no failover to gain, so the model stays reachable as its
+  ``provider/upstream`` alias instead of duplicating every entry in ``/v1/models``.
 * **alias** — the model's catalog id (``provider/upstream``, possibly with more
   slashes).  An alias pins exactly one provider/upstream and never falls back to
   another provider.
@@ -152,6 +155,8 @@ class ModelIndex:
                                 family.raw_path),
         )
         for family in ordered:
+            if len(self._family_providers(family)) < 2:
+                continue
             slug = self._choose_slug(family, taken)
             if slug is None:
                 continue
@@ -175,6 +180,17 @@ class ModelIndex:
                     or encoded in self.aliases):
                 continue
             self.encoded_aliases[encoded] = model
+
+    @staticmethod
+    def _family_providers(family: _Family) -> set[str]:
+        """Distinct providers serving one upstream model.
+
+        Canonical routing exists to fail over between providers, so a family
+        with a single provider keeps only its alias id: a canonical slug there
+        would add a second, never-failing-over entry to ``/v1/models`` and to
+        the Models tab for no benefit.
+        """
+        return {str(getattr(model, "provider", "") or "") for model in family.models}
 
     def _choose_slug(self, family: _Family, taken: set[str]) -> str | None:
         base = family.base

@@ -110,7 +110,10 @@ Presets are not the only exposed models. `/v1/models` also lists canonical model
 IDs such as `deepseek-v4.1-flash` and pinned aliases such as
 `openrouter/deepseek-v4.1-flash`. A canonical ID routes across every provider
 serving that model, cheapest blended cost first; an alias never silently falls
-back to another provider. `direct/<provider>/<upstream>` remains a debug bypass.
+back to another provider. Canonical IDs therefore only exist for models that at
+least two providers offer — one provider has nothing to fail over to, so those
+models stay reachable as their alias alone. `direct/<provider>/<upstream>` remains
+a debug bypass.
 
 The context floor is **dynamic**: `policy.context_tiers` maps the estimated prompt
 size to the smallest context window a request may use, so tiny aux/title/compaction

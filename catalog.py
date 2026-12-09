@@ -126,8 +126,10 @@ class Model:
         self.oc_id = None
         self.image = False
         self.output = 8192
-        # canonical groups the same upstream model across providers; alias_only
-        # keeps a model reachable by provider alias but out of canonical routing.
+        # canonical groups the same upstream model across providers (a slug is
+        # only minted when at least two providers serve it, since a lone provider
+        # offers no failover); alias_only keeps a model reachable by provider
+        # alias but out of canonical routing.
         self.canonical = None
         self.alias_only = False
         self.source = "curated"

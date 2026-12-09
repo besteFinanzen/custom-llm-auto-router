@@ -317,7 +317,10 @@ catalog (`APP_MODE=all`) and returns `503` otherwise.
 `provider/upstream` aliases. Canonical IDs route across every provider serving
 that model, cheapest blended cost first (`0.75 × input + 0.25 × output`), with
 same-model failover before falling back to `policy.canonical_fallback_preset`.
-Aliases pin one provider and never fall back to another provider.
+Aliases pin one provider and never fall back to another provider. A canonical ID
+is only minted when two or more providers serve the same upstream model; with a
+single provider it would route exactly like the alias while doubling the model
+list, so those models stay alias-only.
 
 **Models → Presets & policy** can create custom named routers. With no ordered
 list, a router uses live benchmark scoring. Adding `candidates` pins an ordered

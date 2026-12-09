@@ -50,13 +50,27 @@ def test_groups_same_last_segment_across_providers(tmp_path):
 
 
 def test_preset_name_collision_uses_vendor_prefix(tmp_path):
-    model = _model("e-infra/coder", "e_infra", "coder")
+    first = _model("e-infra/coder", "e_infra", "coder")
+    second = _model("f/coder", "f", "coder")
 
-    index = _index(tmp_path, [model], presets={"coder": PRESETS["medium"]})
+    index = _index(tmp_path, [first, second], presets={"coder": PRESETS["medium"]})
 
     assert "coder" not in index.canonical_groups
     assert "e_infra--coder" in index.canonical_groups
     assert index.resolve("coder")["kind"] == "preset"
+
+
+def test_single_provider_model_has_no_canonical_slug(tmp_path):
+    only = _model("openrouter/gpt-5", "openrouter", "openai/gpt-5")
+
+    index = _index(tmp_path, [only])
+
+    # Canonical routing only pays off when another provider serves the same
+    # upstream model; otherwise the alias is the one and only reachable id.
+    assert index.canonical_groups == {}
+    assert index.canonical_by_model == {}
+    assert index.resolve("openrouter/gpt-5")["kind"] == "alias"
+    assert index.resolve("gpt-5") is None
 
 
 def test_explicit_canonical_groups_and_encodes_path(tmp_path):
@@ -140,8 +154,9 @@ def test_candidates_apply_context_and_tools(tmp_path):
 
 def test_list_models_orders_and_exposes_router_metadata(tmp_path):
     paid = _model("pa/flash", "pa", "vendor/flash", cost_in=1, cost_out=1)
+    pricey = _model("pb/flash", "pb", "other/flash", cost_in=2, cost_out=2)
     free = _model("openrouter/free", "openrouter", "openrouter/free", alias_only=True)
-    index = _index(tmp_path, [paid, free])
+    index = _index(tmp_path, [paid, pricey, free])
     estimates = {
         "low": {"candidates": 0, "top_model": None},
         "medium": {"candidates": 1, "top_model": "pa/flash",
@@ -152,7 +167,7 @@ def test_list_models_orders_and_exposes_router_metadata(tmp_path):
                              preset_estimates=estimates, created=7)
 
     ids = [entry["id"] for entry in data]
-    assert ids == ["low", "medium", "flash", "openrouter/free", "pa/flash"]
+    assert ids == ["low", "medium", "flash", "openrouter/free", "pa/flash", "pb/flash"]
     assert len(ids) == len(set(ids))
     by_id = {entry["id"]: entry for entry in data}
     for entry in data:
@@ -236,9 +251,12 @@ def test_real_catalog_slugs_never_contain_slash_or_shadow_presets():
                        providers=catalog.providers, policy=catalog.policy,
                        blocklist=catalog.blocklist)
 
-    assert index.canonical_groups
-    assert not (set(index.canonical_groups) & set(catalog.presets))
-    assert all("/" not in slug for slug in index.canonical_groups)
+    # Canonical slugs exist only for upstreams served by several providers, so
+    # every group must have at least two and still avoid slashes/preset names.
+    for slug, group in index.canonical_groups.items():
+        assert "/" not in slug
+        assert slug not in catalog.presets
+        assert len({model.provider for model in group}) >= 2
     # openrouter/free is explicitly alias-only in catalog.yaml.
     assert "openrouter/free" in index.aliases
     assert "free" not in index.canonical_groups
