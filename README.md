@@ -134,7 +134,14 @@ the list and resumes live scoring. Routing still applies the preset's context,
 cost, tool, provider-balance and health gates, then tries the first available
 candidate.
 The optional fail-closed checkbox sets `on_no_match: error` instead of falling
-back to benchmark order.
+back to benchmark order. **Reasoning effort** picks one of five levels
+(`minimal`, `low`, `medium`, `high`, `xhigh`) or leaves the provider default.
+Each selected model advertises the levels it accepts (from its `/models`
+metadata, models.dev, or a catalog `efforts:` override); the router sends the
+nearest supported level, so a router set to `xhigh` still works on a model that
+only offers `low`/`medium`/`high`. Models that cannot reason never receive the
+parameter, and a router that leaves effort empty passes a client-sent
+`reasoning_effort` through unchanged.
 
 Weights are irrelevant to an ordered router: when `candidates` is set, the list
 defines the order and weights never reorder it. They only seed **Load benchmark
@@ -288,6 +295,7 @@ number drills down:
 | `/spend` | Where did the money go? Range and group-by controls (project, model, provider, kind, device, tool, branch, job, day), cumulative chart, project × model matrix, time split. |
 | `/projects`, `/p?key=…` | Per-project overview, individual Requests tab, commits, features and budgets, with daily/weekly/monthly chart buckets; read-only share links. |
 | `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding, renameable custom ordered routers, presets/policy/blocklist, catalog editing and benchmarks. |
+| `/health` | Router health: model availability and first rejection reason, cooldown countdowns, provider balance/cap state, router status and the latest failed decisions. |
 | `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup/unassigned-request correction and runtime/refresh. |
 | `/share/<token>` | Public, read-only project summary with weekly and monthly intervals plus spend by feature. |
 

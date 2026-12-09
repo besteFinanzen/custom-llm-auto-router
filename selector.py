@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from balance import capacity_reason
-from catalog import Catalog, Model, Provider
+from catalog import EFFORT_LEVELS, Catalog, Model, Provider, normalize_efforts
 from state import State
 
 
@@ -170,6 +170,35 @@ def effective(model: Model, ranks: Ranks) -> tuple[float, float, int, bool]:
         int(d.get("context", model.context)),
         bool(d.get("tools", model.tools)),
     )
+
+
+def efforts_for(model: Model, ranks: Ranks) -> list[str] | None:
+    """Effort levels the model accepts, or None when nothing is known.
+
+    Provider discovery/catalog data wins; the models.dev snapshot in ranks.json
+    only fills models whose provider did not report effort support.
+    """
+    raw = getattr(model, "efforts", None)
+    if raw is None:
+        d = ranks.components(model.id).get("data") or {}
+        raw = d.get("efforts")
+    return normalize_efforts(raw)
+
+
+def nearest_effort(requested: str, supported: list[str] | tuple[str, ...]) -> str | None:
+    """Closest supported level to the requested one; ties pick the cheaper level.
+
+    Ordering is EFFORT_LEVELS (minimal < low < medium < high < xhigh), so a
+    router asking for a level the model lacks still gets a sensible depth
+    instead of a rejected request.
+    """
+    req = normalize_efforts(requested)
+    sup = normalize_efforts(supported)
+    if not req or not sup:
+        return None
+    target = EFFORT_LEVELS.index(req[0])
+    return min(sup, key=lambda level: (abs(EFFORT_LEVELS.index(level) - target),
+                                       EFFORT_LEVELS.index(level)))
 
 
 def cache_input_cost(model: Model, ranks: Ranks) -> float:

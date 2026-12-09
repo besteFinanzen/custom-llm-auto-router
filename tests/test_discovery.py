@@ -53,6 +53,29 @@ def test_sync_discovered_filters_and_defaults(tmp_path, stub):
     assert load_discovered(tmp_path / "state")["fake/fresh"].provider == "fake"
 
 
+def test_sync_discovered_reads_reasoning_effort_support(tmp_path, stub):
+    stub.httpd.state["models"] = [
+        {"id": "levels", "capabilities": {"reasoning": {
+            "supported": True, "effort": ["low", "high", "max"]}}},
+        {"id": "toggle", "capabilities": {"reasoning": {"supported": True}}},
+        {"id": "no-reasoning", "capabilities": {"reasoning": {"supported": False}}},
+        {"id": "openrouter", "supported_parameters": ["tools", "reasoning_effort"]},
+        {"id": "reasoning-only", "supported_parameters": ["reasoning", "tools"]},
+        {"id": "plain"},
+    ]
+    (tmp_path / "state").mkdir()
+    catalog = Catalog.load(_write(tmp_path, DISCOVERY_YAML.format(url=stub.base_url)))
+    with httpx.Client() as c:
+        out = sync_discovered(catalog, tmp_path / "state", c)
+
+    assert out["models"]["fake/levels"]["efforts"] == ["low", "high", "xhigh"]
+    assert out["models"]["fake/toggle"]["efforts"] == ["low", "medium", "high"]
+    assert out["models"]["fake/no-reasoning"]["efforts"] == []
+    assert out["models"]["fake/openrouter"]["efforts"] == ["low", "medium", "high"]
+    assert out["models"]["fake/reasoning-only"]["efforts"] == []
+    assert out["models"]["fake/plain"]["efforts"] is None
+
+
 def test_sync_discovered_blocks_private_provider_by_default(tmp_path):
     (tmp_path / "state").mkdir()
     catalog = Catalog.load(_write(tmp_path, PLAIN_YAML))

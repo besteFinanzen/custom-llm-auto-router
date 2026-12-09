@@ -226,7 +226,7 @@ def test_budget_jobs_refresh_and_management_endpoints(api, store, monkeypatch):
         def invalidate(self):
             self.invalidated = True
 
-        def check(self, project_key, branch):
+        def check(self, project_key, branch=None, **kwargs):
             return {"blocked_by": []}
 
     new_app = create_tracker_app(store.settings, store)

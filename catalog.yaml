@@ -120,6 +120,8 @@ providers:
 # availability walks that order. Without it, benchmark scores set the order.
 # `on_no_match: error` fails when all listed models are unavailable, rather
 # than falling back to scored routing (default: fallback).
+# `effort: minimal | low | medium | high | xhigh` selects reasoning effort;
+# omit it to keep the model default and pass a client value through.
 presets:
   low:          # aux calls (title/compaction) and cheap work
     max_cost: 0.0

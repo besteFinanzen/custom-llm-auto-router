@@ -6,6 +6,7 @@ import {
 import { empty, errorBox, pageHead, toast } from "./ui.js";
 import * as home from "./views/home.js";
 import * as live from "./views/live.js";
+import * as health from "./views/health.js";
 import * as spend from "./views/spend.js";
 import * as projects from "./views/projects.js";
 import * as project from "./views/project.js";
@@ -16,6 +17,7 @@ import * as share from "./views/share.js";
 const ICONS = {
   home: '<path d="M3 9.5 10 3l7 6.5V17a1 1 0 0 1-1 1h-4v-5H8v5H4a1 1 0 0 1-1-1V9.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
   live: '<path d="M2 10h4l2.2-5 3.6 10L14 10h4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
+  health: '<path d="M2 10h3l2-5 3 10 2.5-8 2 3H18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>',
   spend: '<path d="M3 16V9M8 16V4M13 16v-5M18 16v-3" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
   projects: '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h3l1.6 2H16a1.5 1.5 0 0 1 1.5 1.5v6A1.5 1.5 0 0 1 16 16H4.5A1.5 1.5 0 0 1 3 14.5v-8Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>',
   models: '<rect x="5" y="5" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 2.5v2M12 2.5v2M8 15.5v2M12 15.5v2M2.5 8h2M2.5 12h2M15.5 8h2M15.5 12h2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>',
@@ -26,6 +28,7 @@ const NAV = [
   { label: "Overview", items: [
     { key: "home", label: "Home", href: "/", icon: "home" },
     { key: "live", label: "Live", href: "/live", icon: "live" },
+    { key: "health", label: "Health", href: "/health", icon: "health" },
   ] },
   { label: "Analyze", items: [
     { key: "spend", label: "Spend", href: "/spend", icon: "spend" },
@@ -66,6 +69,7 @@ function resolve(location) {
   const path = (location.pathname || "/").replace(/\/+$/, "") || "/";
   if (path === "/") return { view: "home", key: "home" };
   if (path === "/live") return { view: "live", key: "live" };
+  if (path === "/health") return { view: "health", key: "health" };
   if (path === "/spend") return { view: "spend", key: "spend" };
   if (path === "/projects") return { view: "projects", key: "projects" };
   if (path === "/p") return { view: "project", key: "project" };
@@ -77,7 +81,7 @@ function resolve(location) {
   return { view: "home", key: "home", redirect: true };
 }
 
-const VIEWS = { home, live, spend, projects, project, models, settings, share };
+const VIEWS = { home, live, health, spend, projects, project, models, settings, share };
 
 // ------------------------------------------------------------------ chrome
 function renderNav(path) {
@@ -104,6 +108,7 @@ function renderCrumbs(route, params) {
   let title = "Home";
   if (route.key === "home") title = "Home";
   if (route.key === "live") title = "Live";
+  if (route.key === "health") title = "Health";
   if (route.key === "spend") title = params.day ? "Spend · day" : "Spend";
   if (route.key === "projects") title = "Projects";
   if (route.key === "project") title = `Projects <span class="sep">/</span> <strong>${esc(shortKey(params.key || ""))}</strong>`;
@@ -116,7 +121,7 @@ function renderCrumbs(route, params) {
 
 function renderRange(route, ctx) {
   const host = document.getElementById("range-host");
-  if (route.key === "home" || route.key === "settings" || route.key === "share") {
+  if (route.key === "home" || route.key === "health" || route.key === "settings" || route.key === "share") {
     host.innerHTML = "";
     return;
   }

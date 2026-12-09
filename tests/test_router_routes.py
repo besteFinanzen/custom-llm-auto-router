@@ -1,5 +1,7 @@
 import asyncio
 import copy
+import json
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -144,6 +146,50 @@ def test_preset_candidates_snapshot_ignores_pinned_order(tmp_path):
     assert top["provider"] == "p2" and top["upstream"] == "small"
     assert top["context"] == 8000 and top["cost_in"] == 0.0
     assert top["score"] >= body["candidates"][1]["score"]
+
+
+def test_router_health_reports_cooldowns_providers_and_errors(tmp_path):
+    catalog = Catalog(copy.deepcopy({
+        "policy": {},
+        "providers": {
+            "p1": {"base_url": "http://x/v1", "api_key_env": None},
+            "p2": {"base_url": "http://y/v1", "api_key_env": None},
+        },
+        "presets": {"low": {"max_cost": 0.0, "min_context": 0}},
+        "models": [
+            {"id": "p1/free", "provider": "p1", "upstream": "free", "cost_in": 0,
+             "cost_out": 0, "context": 100000, "tools": True},
+            {"id": "p2/small", "provider": "p2", "upstream": "small", "cost_in": 0,
+             "cost_out": 0, "context": 8000, "tools": False},
+        ],
+    }))
+    state = State(tmp_path)
+    state.data["cooldowns"]["p1/free"] = time.time() + 60
+    decisions = tmp_path / "decisions.jsonl"
+    decisions.write_text(json.dumps({
+        "ts": "2026-12-09T10:00:00+00:00", "error": "upstream exploded",
+        "requested": "low", "preset": "low", "tried": ["p1/free"],
+        "rejected": [{"id": "p2/small", "reason": "cooling down"}],
+    }) + "\n", encoding="utf-8")
+    app = _app(tmp_path)
+    app.state.wt_runtime = SimpleNamespace(
+        catalog=catalog, ranks=Ranks(tmp_path), state=state,
+        models=catalog.models, decisions_file=decisions)
+
+    response = _run(app, "GET", "/settings/router/health",
+                    headers={"authorization": "Bearer read"})
+    assert response.status_code == 200
+    body = response.json()
+    one = next(item for item in body["models"] if item["id"] == "p1/free")
+    assert one["status"] == "cooling"
+    assert one["cooldown_remaining"] > 0
+    assert "cooling" in one["reason"]
+    assert "efforts" in one
+    assert [provider["id"] for provider in body["providers"]] == ["p1", "p2"]
+    assert [router["id"] for router in body["routers"]] == ["low"]
+    assert body["errors"][0]["error"] == "upstream exploded"
+    assert body["errors"][0]["tried"] == ["p1/free"]
+    assert body["counts"]["cooling"] == 1
 
 
 def test_settings_and_model_overrides_round_trip(tmp_path):
@@ -346,7 +392,8 @@ def test_preset_rename_needs_live_overrides(tmp_path):
     assert "catalog.yaml" in response.json()["detail"]
     assert store.row is None
 
-    # Sections from another catalog revision must not be promoted by a rename.
+    # A stale row that only overrides a shipped preset cannot be promoted by a
+    # rename: the shipped name is not an operator-created router.
     stale = _OverridesStore()
     stale.save_router_overrides(
         {"presets": {"low": {"max_cost": 1, "min_context": 0}}}, "0" * 64)
@@ -354,8 +401,29 @@ def test_preset_rename_needs_live_overrides(tmp_path):
     response = _run(app, "POST", "/settings/router/presets/low/rename",
                     headers=auth, json={"name": "cheap"})
     assert response.status_code == 400
-    assert "save the router settings first" in response.json()["detail"]
-    assert stale.row[1] == "0" * 64
+    assert "catalog.yaml" in response.json()["detail"]
+    # The migration compacted the stale edit and re-stamped the digest.
+    assert stale.row[1] != "0" * 64
+    assert stale.row[0] == {}
+
+
+def test_preset_rename_migrates_a_custom_router_from_a_previous_catalog(tmp_path):
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+    stale = _OverridesStore()
+    stale.save_router_overrides(
+        {"presets": {"fast": {"max_cost": 1, "min_context": 0}}}, "0" * 64)
+    app.state.wt_store = stale
+
+    response = _run(app, "POST", "/settings/router/presets/fast/rename",
+                    headers=auth, json={"name": "cheap"})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"ok": True, "preset": "cheap"}
+    assert stale.row[1] != "0" * 64
+    assert set(stale.row[0]["presets"]) == {"cheap"}
+    overview = _run(app, "GET", "/settings/router",
+                    headers={"authorization": "Bearer read"}).json()
+    assert {"low", "cheap"} <= set(overview["presets"])
 
 
 def test_settings_save_failure_surfaces_reason(tmp_path, monkeypatch):

@@ -6,12 +6,14 @@ import json
 
 import pytest
 
-from catalog import Catalog
+from catalog import Catalog, Model
 from selector import (
     Ranks,
     cache_input_cost,
     context_requirement,
     effective,
+    efforts_for,
+    nearest_effort,
     preset_estimate,
     rank_candidates,
     rank_for_request,
@@ -288,6 +290,32 @@ def test_free_variant_always_costs_zero(cat, st, rk, tmp_path):
     assert cache_input_cost(m, rk) == 0.0
     cands, _ = rank_candidates(cat, "low", rk, st)
     assert m.id in [c.id for c in cands]
+
+
+def test_nearest_effort_prefers_closest_and_cheaper_on_ties():
+    assert nearest_effort("xhigh", ["low", "high"]) == "high"
+    assert nearest_effort("minimal", ["medium", "low"]) == "low"
+    # medium sits between low and high; the cheaper level wins the tie.
+    assert nearest_effort("medium", ["low", "high"]) == "low"
+    assert nearest_effort("max", ["high", "xhigh"]) == "xhigh"
+    assert nearest_effort("", ["low"]) is None
+    assert nearest_effort("high", []) is None
+
+
+def test_efforts_for_prefers_catalog_then_ranks(tmp_path):
+    model = Model({"id": "p1/x", "provider": "p1", "upstream": "x",
+                   "efforts": ["low", "max"]})
+    assert efforts_for(model, Ranks(tmp_path)) == ["low", "xhigh"]
+
+    (tmp_path / "ranks.json").write_text(json.dumps({"models": {
+        "p1/x": {"data": {"efforts": ["minimal", "high"]}},
+        "p2/y": {"data": {"efforts": ["medium"]}},
+    }}))
+    ranks = Ranks(tmp_path)
+    # Provider/catalog data wins over the models.dev snapshot.
+    assert efforts_for(model, ranks) == ["low", "xhigh"]
+    plain = Model({"id": "p2/y", "provider": "p1", "upstream": "y"})
+    assert efforts_for(plain, ranks) == ["medium"]
 
 
 def test_cache_input_cost_uses_refreshed_price(cat, rk, tmp_path):

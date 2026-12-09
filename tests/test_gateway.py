@@ -522,3 +522,106 @@ def test_bootstrap_models_survives_a_discovery_failure(monkeypatch, tmp_path):
     assert "no route to host" in rt.bootstrap_error
     # The gateway keeps starting; the daily refresh retries.
     assert rt.reloads == 0
+
+
+EFFORT_CATALOG = """
+policy:
+  aux_preset: low
+  request_timeout_seconds: 5
+providers:
+  fake:
+    base_url: PLACEHOLDER
+    api_key_env: FAKE_KEY
+presets:
+  high:
+    max_cost: 10.0
+    min_context: 0
+    require_tools: false
+    effort: xhigh
+    weights: {aa_intelligence: 1}
+models:
+  - {id: fake/strong, provider: fake, upstream: strong, cost_in: 1, cost_out: 1,
+     seed_rank: 50, context: 200000, tools: true, efforts: [low, medium]}
+"""
+
+
+def _effort_runtime(effort: str | None = None):
+    preset = {"max_cost": 0.0}
+    if effort:
+        preset["effort"] = effort
+    return SimpleNamespace(
+        catalog=SimpleNamespace(presets={"team": preset}),
+        ranks=SimpleNamespace(components=lambda _model_id: {}),
+    )
+
+
+def _effort_model(efforts=None) -> object:
+    from catalog import Model
+
+    cfg = {"id": "fake/strong", "provider": "fake", "upstream": "strong"}
+    if efforts is not None:
+        cfg["efforts"] = efforts
+    return Model(cfg)
+
+
+def test_apply_effort_uses_nearest_supported_level():
+    from gateway import _apply_effort
+
+    body = {"reasoning_effort": "minimal"}
+    _apply_effort(_effort_runtime("xhigh"), _effort_model(["low", "high"]),
+                  body, {"preset": "team"})
+    assert body["reasoning_effort"] == "high"
+
+
+def test_apply_effort_keeps_the_client_level_without_a_preset_setting():
+    from gateway import _apply_effort
+
+    body = {"reasoning_effort": "low"}
+    _apply_effort(_effort_runtime(), _effort_model(["medium"]), body,
+                  {"preset": "team"})
+    assert body["reasoning_effort"] == "low"
+    # Non-preset routes never inherit some preset's effort.
+    _apply_effort(_effort_runtime("high"), _effort_model(["medium"]), body,
+                  {"preset": "canonical"})
+    assert body["reasoning_effort"] == "low"
+
+
+def test_apply_effort_removes_the_parameter_from_non_reasoning_models():
+    from gateway import _apply_effort
+
+    body = {"reasoning_effort": "low"}
+    _apply_effort(_effort_runtime("high"), _effort_model([]), body,
+                  {"preset": "team"})
+    assert "reasoning_effort" not in body
+
+
+def test_apply_effort_sends_the_level_to_models_with_unknown_support():
+    from gateway import _apply_effort
+
+    body = {}
+    _apply_effort(_effort_runtime("high"), _effort_model(), body,
+                  {"preset": "team"})
+    assert body["reasoning_effort"] == "high"
+
+
+def test_preset_effort_reaches_upstream_and_overrides_the_client(
+        tmp_path, stub, monkeypatch):
+    monkeypatch.setenv("FAKE_KEY", "k1")
+    (tmp_path / "catalog.yaml").write_text(
+        EFFORT_CATALOG.replace("PLACEHOLDER", stub.base_url))
+    (tmp_path / ".env").write_text("")
+    c = build_client(tmp_path)
+    try:
+        r = run(c.post("/v1/chat/completions", json={
+            "model": "high",
+            "reasoning_effort": "minimal",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 200
+    received = stub.httpd.state["received"][0]
+    assert received["model"] == "strong"
+    # xhigh is not supported; medium is the nearest advertised level.
+    assert received["reasoning_effort"] == "medium"

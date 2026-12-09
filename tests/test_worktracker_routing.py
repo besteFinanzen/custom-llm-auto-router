@@ -145,7 +145,7 @@ class FakeBudgetStore:
         self.result = result
         self.calls = 0
 
-    def budget_check(self, project_key, branch):
+    def budget_check(self, project_key, branch=None, **kwargs):
         self.calls += 1
         return self.result
 

@@ -45,6 +45,8 @@ from selector import (
     context_error,
     context_requirement,
     effective,
+    efforts_for,
+    nearest_effort,
     preset_estimate,
     rank_for_request,
 )
@@ -62,6 +64,7 @@ from worktracker.budgets import payload as budget_payload
 from worktracker.catalog_admin import catalog_digest, load_yaml
 from worktracker.config import Settings as WorktrackerSettings
 from worktracker.refresh_scheduler import start_alerts, start_scheduler
+from worktracker.router_admin import apply_sections
 from worktracker.secrets import SecretStore
 from worktracker.security_headers import install_security_headers
 from worktracker.store import TrackerStore
@@ -423,6 +426,7 @@ class Runtime:
             self.discovered = {}
         self.models = {**self.discovered, **self.catalog.models}  # curated wins
         self.catalog.apply_overrides(self.models)
+        self._remap_candidate_ids()
         self.model_index = ModelIndex(
             self.models, self.catalog.presets, self.ranks,
             providers=self.catalog.providers,
@@ -468,34 +472,64 @@ class Runtime:
 
         The image ships catalog.yaml read-only, so the admin UI persists its
         presets, policy, blocklist, model overrides and provider balance caps in
-        PostgreSQL instead. Stored edits only apply while the shipped file is
-        unchanged; a new release that ships different defaults supersedes them.
-        Providers are merged per id so a stored balance cap keeps the shipped
-        base_url, key env and discovery.
+        PostgreSQL instead. A digest change carries custom routers and other
+        operator additions forward while the new shipped defaults win; providers
+        always merge per id so a stored balance cap keeps the shipped base_url,
+        key env and discovery.
         """
         path = self.config_dir / "catalog.yaml"
         store = getattr(self, "worktracker", None)
         if store is not None:
             try:
                 stored = store.router_overrides()
-                if stored and stored["base_digest"] == catalog_digest(path):
-                    raw = load_yaml(path)
-                    sections = stored["sections"]
-                    raw.update({key: value for key, value in sections.items()
-                                if key != "providers"})
-                    patch = sections.get("providers")
-                    if isinstance(patch, dict) and patch:
-                        providers = dict(raw.get("providers") or {})
-                        for provider_id, record in patch.items():
-                            if isinstance(record, dict):
-                                merged = dict(providers.get(provider_id) or {})
-                                merged.update(record)
-                                providers[provider_id] = merged
-                        raw["providers"] = providers
-                    return Catalog(raw)
+                if stored:
+                    digest = catalog_digest(path)
+                    merged, migrated = apply_sections(
+                        load_yaml(path), stored.get("sections") or {},
+                        stale=stored.get("base_digest") != digest)
+                    if migrated is not None:
+                        # Persist the compacted edits with the current digest so
+                        # the control plane and the next reload agree. A write
+                        # failure is harmless: the same migration runs again.
+                        try:
+                            store.save_router_overrides(migrated, digest)
+                        except Exception:
+                            pass
+                    return Catalog(merged)
             except Exception as exc:
                 self.worktracker_error = f"{type(exc).__name__}: {exc}"
         return Catalog.load(path)
+
+    def _remap_candidate_ids(self) -> None:
+        """Point pinned routers at the discovery-pool ids.
+
+        Discovery exposes provider-namespaced upstreams
+        (``openrouter/deepseek/deepseek-v4.1-flash``) while older curated
+        entries were ``provider/upstream`` (``openrouter/deepseek-v4.1-flash``).
+        Without this, every candidate in a UI-created router would count as
+        missing after the pool became discovery-driven. An ambiguous suffix is
+        left alone so the dashboard can flag it; the stored list is only
+        rewritten when the operator saves the router again.
+        """
+        by_provider: dict[str, list[Model]] = {}
+        for model in self.models.values():
+            by_provider.setdefault(model.provider, []).append(model)
+        for preset in self.catalog.presets.values():
+            candidates = preset.get("candidates") if isinstance(preset, dict) else None
+            if not isinstance(candidates, list):
+                continue
+            remapped: list[str] = []
+            for raw in candidates:
+                model_id = str(raw)
+                if model_id in self.models:
+                    remapped.append(model_id)
+                    continue
+                provider, _, rest = model_id.partition("/")
+                matches = [model.id for model in by_provider.get(provider, [])
+                           if rest and (model.upstream == rest or
+                                        model.upstream.endswith("/" + rest))]
+                remapped.append(matches[0] if len(matches) == 1 else model_id)
+            preset["candidates"] = remapped
 
     def reload(self) -> None:
         self.catalog = self._load_catalog()
@@ -932,6 +966,32 @@ def _unknown_model_message(rt: Runtime, requested: str) -> str:
             f"({canonical}), an alias ({aliases}), or direct/<provider>/<upstream>")
 
 
+def _apply_effort(rt: Runtime, model: Model, body: dict, rec: dict) -> None:
+    """Apply the routed preset's reasoning effort to the upstream request.
+
+    A preset without an effort leaves a client-supplied value untouched. Models
+    that publish supported levels get the nearest one; models known not to
+    support effort never receive the parameter, and unknown models pass the
+    requested level through so providers with implicit support still work.
+    """
+    preset = rt.catalog.presets.get(str(rec.get("preset") or "")) or {}
+    requested = str(preset.get("effort") or "").strip().lower()
+    if not requested:
+        return
+    supported = efforts_for(model, rt.ranks)
+    if supported == []:
+        body.pop("reasoning_effort", None)
+        return
+    if supported is None:
+        body["reasoning_effort"] = requested
+        return
+    chosen = nearest_effort(requested, supported)
+    if chosen:
+        body["reasoning_effort"] = chosen
+    else:
+        body.pop("reasoning_effort", None)
+
+
 async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: dict) -> Response:
     prov = rt.catalog.providers[model.provider]
     t0 = time.time()
@@ -945,6 +1005,7 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
             raise UpstreamFail(503, f"provider {prov.id} excluded after consecutive failures")
 
     upstream_body = dict(body)
+    _apply_effort(rt, model, upstream_body, rec)
     if stream and prov.stream_usage:
         options = dict(upstream_body.get("stream_options") or {})
         options["include_usage"] = True

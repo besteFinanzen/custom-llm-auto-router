@@ -71,9 +71,26 @@ def test_model_record_extracts_costs_limits_tools_and_image():
         "output": 8192,
         "tools": True,
         "image": True,
+        "efforts": None,
         "release_date": None,
     }
     assert provider_models(DATA, "openrouter") == [rec]
+
+
+def test_model_record_reads_reasoning_effort_levels():
+    explicit = model_record({
+        "id": "effort-model",
+        "reasoning": True,
+        "reasoning_options": [
+            {"type": "toggle"},
+            {"type": "effort", "values": ["low", "high", "max"]},
+        ],
+    })
+    assert explicit["efforts"] == ["low", "high", "max"]
+    assert model_record({"id": "toggle", "reasoning": True})["efforts"] == [
+        "low", "medium", "high"]
+    assert model_record({"id": "no-effort", "reasoning": False})["efforts"] == []
+    assert model_record({"id": "unknown"})["efforts"] is None
 
 
 def test_search_is_case_insensitive_and_can_include_native():

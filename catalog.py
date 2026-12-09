@@ -10,6 +10,38 @@ ROOT = pathlib.Path(__file__).resolve().parent
 
 DATA_POLICY_VALUES = ("no", "yes", "unknown")
 
+# Reasoning effort is a first-class routing knob. The five levels are ordered
+# from cheapest/shallowest to deepest; providers that publish a superset (e.g.
+# "max") are folded into this scale so a router setting always maps somewhere.
+EFFORT_LEVELS = ("minimal", "low", "medium", "high", "xhigh")
+DEFAULT_EFFORTS = ("low", "medium", "high")
+_EFFORT_ALIASES = {"max": "xhigh", "maximum": "xhigh", "x-high": "xhigh",
+                   "extra-high": "xhigh", "xhigh": "xhigh"}
+
+
+def normalize_efforts(value: object) -> list[str] | None:
+    """Canonical supported-effort list, or ``None`` when the data is unknown.
+
+    ``True`` means the model can reason but publishes no level list; the OpenAI
+    low/medium/high trio is the safest common subset.  ``False`` and an empty
+    list mean the model cannot select an effort level at all.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return list(DEFAULT_EFFORTS) if value else []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple, set)):
+        return None
+    out: list[str] = []
+    for item in value:
+        level = str(item or "").strip().lower()
+        level = _EFFORT_ALIASES.get(level, level)
+        if level in EFFORT_LEVELS and level not in out:
+            out.append(level)
+    return out
+
 
 def normalize_flag(value: object, default: bool = True) -> bool:
     """Parse a YAML/JSON boolean, tolerating the strings the admin API sends."""
@@ -133,6 +165,9 @@ class Model:
         self.canonical = None
         self.alias_only = False
         self.source = "curated"
+        # None = unknown, [] = model cannot select an effort level, otherwise
+        # the levels the provider accepts (see EFFORT_LEVELS).
+        self.efforts: list[str] | None = None
         for k, v in cfg.items():
             setattr(self, k, v)
         self.enabled = cfg.get("enabled", True)
@@ -143,6 +178,7 @@ class Model:
         self.seed_rank = float(cfg.get("seed_rank", 0))
         self.context = int(cfg.get("context", 32768))
         self.tools = bool(cfg.get("tools", True))
+        self.efforts = normalize_efforts(self.efforts)
         if self.canonical is not None:
             self.canonical = str(self.canonical).strip() or None
         self.alias_only = bool(self.alias_only)

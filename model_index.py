@@ -30,6 +30,7 @@ from selector import (
     blended_cost,
     context_requirement,
     effective,
+    efforts_for,
     eligibility_reason,
     score,
 )
@@ -390,6 +391,7 @@ class ModelIndex:
             pinned = [str(x).strip() for x in (preset_cfg.get("candidates") or [])
                       if str(x).strip()]
             router["on_no_match"] = str(preset_cfg.get("on_no_match") or "fallback")
+            router["effort"] = str(preset_cfg.get("effort") or "") or None
             if pinned:
                 router["ordered"] = True
                 router["candidate_ids"] = pinned
@@ -448,6 +450,7 @@ class ModelIndex:
             "context": None,
             "output": None,
             "tools": None,
+            "efforts": None,
             "image": None,
             "alias_only": None,
             "trains_on_data": None,
@@ -477,6 +480,7 @@ class ModelIndex:
             "context": context,
             "output": int(getattr(model, "output", 8192) or 0),
             "tools": tools,
+            "efforts": efforts_for(model, self.ranks),
             "image": bool(getattr(model, "image", False)),
             "alias_only": bool(getattr(model, "alias_only", False)),
             "trains_on_data": str(getattr(

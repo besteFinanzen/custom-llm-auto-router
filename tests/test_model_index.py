@@ -211,6 +211,18 @@ def test_preset_entries_keep_a_cooling_router_available(tmp_path):
     assert by_id["medium"]["available"] is False and by_id["medium"]["cooling"] is False
 
 
+def test_model_entries_expose_reasoning_efforts(tmp_path):
+    model = _model("pa/flash", "pa", "vendor/flash", alias_only=True,
+                   efforts=["low", "max"])
+    index = _index(tmp_path, [model], presets={
+        "low": {**PRESETS["low"], "effort": "xhigh"},
+        "medium": PRESETS["medium"],
+    })
+    by_id = {e["id"]: e for e in index.list_models(State(tmp_path / "state"))}
+    assert by_id["pa/flash"]["router"]["efforts"] == ["low", "xhigh"]
+    assert by_id["low"]["router"]["effort"] == "xhigh"
+
+
 def test_model_entries_expose_the_provider_data_policy(tmp_path):
     model = _model("pa/flash", "pa", "vendor/flash", alias_only=True)
     providers = {"pa": Provider("pa", {"base_url": "https://pa.example",

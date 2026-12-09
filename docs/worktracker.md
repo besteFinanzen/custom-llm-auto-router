@@ -37,6 +37,7 @@ number drills into a row, page or right-side inspector.
 | `/projects` | Project table with budget health, local filter (`?q=`), create dialog. |
 | `/p?key=…` | Project tabs: Overview, Requests (individual usage rows), Commits, Features, Sessions, Budgets; daily/weekly/monthly chart and feature buckets (`?bucket=`); share dialog. |
 | `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding (models.dev), custom ordered routers, presets/policy/blocklist, catalog editor and benchmarks. Model detail: `?model=…`; tabs: `?tab=usage|models|providers|presets|catalog|benchmarks`. |
+| `/health` | Router health: every known model with its first eligibility rejection reason, cooldown countdown and failure count, provider balance/cap state, router availability and recent decision-log failures. |
 | `/settings` | General, Security, Alerts, Sharing, Backup, API keys, Jobs, Attribution, Runtime. |
 | `/share/<token>` | Standalone read-only project summary: daily/weekly/monthly spend and feature breakdowns. |
 
@@ -349,10 +350,17 @@ presets:
     max_cost: 2.0
     min_context: 131072
     require_tools: true
+    effort: high                # minimal | low | medium | high | xhigh; blank = model default
     weights: {aa_coding: 0.60, aa_agentic: 0.20, aa_intelligence: 0.20}
     candidates: [provider-a/model-one, provider-b/model-two]
     on_no_match: fallback  # or error
 ```
+
+Reasoning effort is applied per selected model: discovery, models.dev and a
+catalog `efforts:` list provide the levels a model accepts, and an unsupported
+requested level falls back to the nearest supported one (ties prefer the lower,
+cheaper level). A model that cannot select an effort never receives
+`reasoning_effort`; an empty preset setting leaves a client-sent value alone.
 
 A request that carries `tools` is only routed to a model that can call them,
 even when the preset does not set `require_tools` (that flag makes tool support
@@ -437,7 +445,9 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   redacted), `GET/PUT /settings/alerts`, `POST /settings/alerts/test`,
   `POST /settings/alerts/send`, `GET /benchmarks`
 - Router control plane (`APP_MODE=all`): `GET /settings/router` (overview),
-  `GET /settings/router/models`, `PUT /settings/router/settings` (presets,
+  `GET /settings/router/models`, `GET /settings/router/health`
+  (per-model status/reason/cooldown, provider balance and failure state, router
+  availability and recent decision-log failures for the Health page), `PUT /settings/router/settings` (presets,
   policy, blocklist, model overrides; with a tracker store the sections are
   persisted in PostgreSQL and layered over the read-only shipped
   `catalog.yaml`, and if the resulting catalog will not load the previous

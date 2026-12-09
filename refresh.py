@@ -25,7 +25,7 @@ import tempfile
 
 import httpx
 
-from catalog import Catalog, load_dotenv
+from catalog import DEFAULT_EFFORTS, Catalog, load_dotenv, normalize_efforts
 from discovery import load_discovered, sync_discovered
 from matching import best_match
 
@@ -120,6 +120,21 @@ def mdev_record(mdev, provider: str, model, catalog: Catalog | None = None) -> d
     return prov_models.get(mid) or prov_models.get(mid + ":free")
 
 
+def mdev_efforts(rec: dict) -> list[str] | None:
+    """Reasoning effort levels from a models.dev record, if it publishes any."""
+    options = rec.get("reasoning_options")
+    if isinstance(options, list):
+        for option in options:
+            if isinstance(option, dict) and option.get("type") == "effort":
+                values = option.get("values")
+                if isinstance(values, list) and values:
+                    return normalize_efforts(values)
+    reasoning = rec.get("reasoning")
+    if isinstance(reasoning, bool):
+        return list(DEFAULT_EFFORTS) if reasoning else []
+    return None
+
+
 def match_model(model, aa_recs, aa_i, aa_q, oc_i, oc_r) -> tuple[dict, dict[str, dict]]:
     """Return (components, match audit) for one model."""
     comps: dict[str, float] = {}
@@ -208,6 +223,12 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
                 data["output"] = int(limit["output"])
             if rec.get("tool_call") is not None:
                 data["tools"] = bool(rec["tool_call"])
+            # Provider discovery wins; models.dev only fills models whose
+            # provider did not report effort support.
+            if getattr(m, "efforts", None) is None:
+                efforts = mdev_efforts(rec)
+                if efforts is not None:
+                    data["efforts"] = efforts
             canonical = str(rec.get("canonical_model_id") or "").strip()
             if canonical:
                 data["canonical"] = canonical
