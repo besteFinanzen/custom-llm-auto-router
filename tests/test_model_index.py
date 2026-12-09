@@ -194,6 +194,23 @@ def test_list_models_orders_and_exposes_router_metadata(tmp_path):
     assert alias["provider"] == "openrouter"
 
 
+def test_preset_entries_keep_a_cooling_router_available(tmp_path):
+    index = _index(tmp_path, [_model("pa/flash", "pa", "vendor/flash")])
+    estimates = {
+        "low": {"candidates": 0, "available": True, "cooling": True},
+        "medium": {"candidates": 0, "available": False, "cooling": False},
+    }
+
+    data = index.list_models(State(tmp_path / "state"), preset_estimates=estimates)
+    by_id = {entry["id"]: entry["router"] for entry in data}
+
+    # Cooldowns are temporary: the client keeps the router selectable and the
+    # models tab can label it instead of disabling it.
+    assert by_id["low"]["available"] is True and by_id["low"]["cooling"] is True
+    # A preset whose candidates do not fit stays unavailable.
+    assert by_id["medium"]["available"] is False and by_id["medium"]["cooling"] is False
+
+
 def test_model_entries_expose_the_provider_data_policy(tmp_path):
     model = _model("pa/flash", "pa", "vendor/flash", alias_only=True)
     providers = {"pa": Provider("pa", {"base_url": "https://pa.example",

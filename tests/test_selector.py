@@ -12,9 +12,11 @@ from selector import (
     cache_input_cost,
     context_requirement,
     effective,
+    preset_estimate,
     rank_candidates,
     rank_for_request,
     score,
+    transient_rejection,
 )
 from state import State
 
@@ -158,6 +160,38 @@ def test_balance_exhausted_excluded(cat, st, rk):
     cands, rej = rank_candidates(cat, "low", rk, st)
     assert "p1/free" not in [m.id for m in cands]
     assert any("balance exhausted" in r["reason"] for r in rej)
+
+
+def test_preset_estimate_keeps_a_cooling_router_available(cat, st, rk):
+    """A router with nothing but cooling candidates must not vanish from the
+    model list: clients would disable it exactly when it is about to recover."""
+    for model_id in ("p1/free", "p1/paid", "p2/small"):
+        st.data["cooldowns"][model_id] = 9e12
+    est = preset_estimate(cat, "high", rk, st)
+    assert est["candidates"] == 0
+    assert est["available"] is True
+    assert est["cooling"] is True
+
+
+def test_preset_estimate_hides_a_router_whose_candidates_do_not_fit(cat, st, rk):
+    """Mismatches are permanent until the preset changes, so the router really is
+    unavailable and should not be advertised as merely cooling."""
+    cat.presets["low"]["min_context"] = 10 ** 9
+    est = preset_estimate(cat, "low", rk, st)
+    assert est["candidates"] == 0
+    assert est["available"] is False
+    assert est["cooling"] is False
+
+
+def test_transient_rejection_matches_only_self_clearing_reasons():
+    assert transient_rejection("cooling down (42s left)") is True
+    assert transient_rejection("model excluded after consecutive failures") is True
+    assert transient_rejection("provider p1 excluded after consecutive failures") is True
+    assert transient_rejection("daily token budget reached (60/60)") is True
+    assert transient_rejection("over cost ceiling (3.00 > 0)") is False
+    assert transient_rejection("no tool calling") is False
+    assert transient_rejection("balance exhausted") is False
+    assert transient_rejection(None) is False
 
 
 def test_budget_cap_excludes_provider(cat, st, rk):

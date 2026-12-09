@@ -258,6 +258,24 @@ def eligibility_reason(
     return None
 
 
+# Rejections that clear themselves: a cooldown expires, a daily cap resets at
+# midnight, and a failure exclusion is dropped once the model succeeds again.
+_TRANSIENT_REASONS = (
+    "cooling down",
+    "daily token budget reached",
+    "daily cost budget reached",
+    "daily request cap reached",
+)
+
+
+def transient_rejection(reason: str | None) -> bool:
+    """True when a rejection reason is self-clearing rather than a mismatch."""
+    if not reason:
+        return False
+    return (reason.startswith(_TRANSIENT_REASONS)
+            or reason.endswith("excluded after consecutive failures"))
+
+
 def _text_length(value: Any) -> int:
     if isinstance(value, str):
         return len(value)
@@ -568,12 +586,20 @@ def preset_estimate(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                     metrics: Mapping[str, Mapping] | None = None) -> dict:
     """Approximate cost of the preset: what the top eligible model costs per 1M tokens."""
     preset = catalog.presets[preset_name]
-    candidates, _ = rank_candidates(catalog, preset_name, ranks, state, models,
-                                    job=job, metrics=metrics)
+    candidates, rejected = rank_candidates(catalog, preset_name, ranks, state, models,
+                                           job=job, metrics=metrics)
+    recovering = sum(1 for item in rejected
+                     if transient_rejection(str(item.get("reason") or "")))
     est = {
         "preset": preset_name,
         "max_cost": preset["max_cost"],           # ceiling ($/1M blended)
         "candidates": len(candidates),
+        # A router whose every candidate is merely cooling down is still worth
+        # offering: the cooldown expires and the next request can use it, so the
+        # model list keeps advertising it.  Only a preset whose candidates fail
+        # on their merits (cost ceiling, context, tools, config) disappears.
+        "available": bool(candidates) or recovering > 0,
+        "cooling": not candidates and recovering > 0,
         "top_model": None,
         "approx_cost_per_1m": None,
         "approx_cost_in": None,

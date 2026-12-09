@@ -382,7 +382,7 @@ async function renderRouterModels(host, ctx) {
     });
     const rows = entries.map(({ item, meta, provider: providerName }) => {
       const blocked = item.blocked;
-      const tone = blocked ? "bad" : (meta.available ? "good" : "warn");
+      const tone = blocked ? "bad" : (meta.available ? (meta.cooling ? "warn" : "good") : "warn");
       const free = freeState(item);
       let actions = "";
       if (meta.kind === "alias") {
@@ -407,7 +407,9 @@ async function renderRouterModels(host, ctx) {
         esc(providerName),
         meta.blended_cost != null ? `<span class="num">${usd(meta.blended_cost)}</span>` : "—",
         meta.context ? `<span class="num">${compact(meta.context)}</span>` : "—",
-        `<span class="pill ${tone}">${blocked ? "blocked" : (meta.available ? "available" : "unavailable")}</span>`,
+        `<span class="pill ${tone}">${blocked
+          ? "blocked"
+          : (meta.cooling ? "cooling down" : (meta.available ? "available" : "unavailable"))}</span>`,
         actions,
       ];
     });

@@ -385,6 +385,14 @@ capped provider shows as unavailable in the model list. On a deployment the cap
 is stored in PostgreSQL (it is a provider field of `catalog.yaml`, which ships
 read-only) and cleared by setting the cap back to the shipped value.
 
+A **router** (preset) is only hidden from `/v1/models` when its candidates fail
+on their merits — cost ceiling, context window, tool support, disabled provider.
+When every candidate is merely cooling down, excluded after consecutive
+failures or over a daily cap, the preset stays `available: true` with
+`cooling: true`, because a client that dropped the model would have to be
+reconfigured by hand for a condition that clears itself. OpenCode disables
+models whose entry reports `available: false`.
+
 Each provider also carries `trains_on_data: no | yes | unknown` (default
 `unknown`), editable in the provider form. With `policy.only_no_train: true`,
 every preset, canonical model, alias and `direct/` request is restricted to

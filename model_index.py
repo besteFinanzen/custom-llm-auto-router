@@ -398,7 +398,11 @@ class ModelIndex:
                 router["trains_on_data"] = "no"
             if estimate:
                 router["preset_estimate"] = estimate
-                router["available"] = bool(estimate.get("candidates"))
+                # A router that only lost its candidates to cooldowns or daily
+                # caps keeps advertising itself; hiding it would disable the
+                # model in clients at the one moment it is about to recover.
+                router["available"] = bool(
+                    estimate.get("available", estimate.get("candidates")))
             data.append({"id": name, "object": "model", "created": now,
                          "owned_by": "router", "router": router})
             seen.add(name)
