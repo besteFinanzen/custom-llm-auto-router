@@ -230,6 +230,12 @@ domain and no published port.
    `Target = skills-internal` and `Aliases = skills-scanner`. The alias is part
    of the service definition, so Dokploy re-applies it on every deploy and
    `http://skills-scanner:8080` stays valid across rebuilds.
+
+   Note: an explicit Swarm network list **replaces** Dokploy's automatic one
+   (`dokploy-network` plus the networks attached under
+   **Advanced → Networks**). For the scanner that is what you want — it ends up
+   on `skills-internal` only. On an application that serves a domain, list
+   `dokploy-network` in the same table, or Traefik can no longer reach it.
 4. **Scanner environment:**
 
    ```dotenv
@@ -254,8 +260,11 @@ domain and no published port.
 
    `skills-scanner` is the alias from step 3, not an application or container
    name, and never `localhost` (loopback points at the app container itself).
-   Attach that application to `skills-internal` too and keep it on
-   `dokploy-network` for its public domain, then redeploy.
+   Attach that application to `skills-internal` under **Advanced → Networks**
+   and keep it on `dokploy-network` for its public domain, then redeploy. If you
+   instead declare the networks through **Swarm Settings → Network** here, keep
+   both rows (`dokploy-network` and `skills-internal`) so the public domain
+   keeps working.
 6. **Verify.** From the app container terminal:
    `curl -s http://skills-scanner:8080/healthz` must return
    `{"ok":true,"engine":"skillspector",...}`. Upload a test skill and check that
