@@ -318,9 +318,10 @@ function scanReport(version) {
   const issues = Array.isArray(report.issues) ? report.issues : [];
   const issueRows = issues.map((issue) => [
     esc(issue.severity || "—"),
-    esc(issue.code || issue.id || "—"),
-    esc(issue.message || issue.title || issue.detail || "—"),
-    esc(issue.path || issue.file || ""),
+    esc(issue.id || "—"),
+    `${esc(issue.message || "—")}${issue.snippet ? `<br><code>${esc(issue.snippet)}</code>` : ""}`,
+    esc([issue.path, issue.line].filter((value) => value !== null && value !== undefined
+      && value !== "").join(":") || "—"),
   ]);
   return `<div class="row" style="gap:8px;flex-wrap:wrap">
       ${scanPill(version.scan_status)}
@@ -412,9 +413,37 @@ async function activate(id, version, ctx) {
   if (ok) await sendActivate(id, version.version, "", ctx);
 }
 
-async function sendActivate(id, version, reason, ctx) {
+async function forceActivate(id, version, ctx) {
+  const report = version.scan_report || {};
+  const reason = await new Promise((resolve) => {
+    modal({
+      title: "Force activate blocked version",
+      subtitle: `${short(version.version)} · risk ${report.risk_score ?? "?"} · ${report.engine || "scanner"}`,
+      body: htmlTag`<p class="muted">The scanner blocked this version. Activating it serves
+        this content to every client that reads the catalog. The reason is written to the
+        audit log.</p>
+        <label class="field"><span class="label">Reason (required)</span>
+          <textarea id="force-reason" class="input" rows="3"
+            placeholder="Reviewed the findings; they are documentation examples"></textarea></label>`,
+      actions: [
+        { label: "Cancel", onClick: () => resolve("") },
+        {
+          label: "Force activate",
+          class: "danger",
+          onClick: (dialog) => resolve(
+            (dialog.querySelector("#force-reason").value || "").trim()),
+        },
+      ],
+      onClose: () => resolve(""),
+    });
+  });
+  if (!reason) return;
+  await sendActivate(id, version.version, reason, ctx, true);
+}
+
+async function sendActivate(id, version, reason, ctx, force = false) {
   try {
-    await api.post(`/skills/${encodeURIComponent(id)}/activate`, { version, reason });
+    await api.post(`/skills/${encodeURIComponent(id)}/activate`, { version, reason, force });
     toast("Version activated", "good");
     ctx.reload();
   } catch (error) {
@@ -459,8 +488,11 @@ async function renderDetail(host, ctx, id) {
         <button class="btn sm" data-action="files" data-version="${attr(version.version)}">Files</button>
         <button class="btn sm" data-action="report" data-version="${attr(version.version)}">Report</button>
         <button class="btn sm" data-action="rescan" data-version="${attr(version.version)}">Rescan</button>
-        ${active ? "" : `<button class="btn sm primary" data-action="activate"
-          data-version="${attr(version.version)}" ${blocked ? "disabled" : ""}>Activate</button>`}
+        ${active ? "" : (version.status === "blocked"
+          ? `<button class="btn sm danger" data-action="force"
+            data-version="${attr(version.version)}">Force activate</button>`
+          : `<button class="btn sm primary" data-action="activate"
+            data-version="${attr(version.version)}" ${blocked ? "disabled" : ""}>Activate</button>`)}
       </div>`,
     ];
   });
@@ -509,6 +541,7 @@ async function renderDetail(host, ctx, id) {
       if (button.dataset.action === "report") openReport(version);
       if (button.dataset.action === "rescan") rescan(data.id, version.version, ctx);
       if (button.dataset.action === "activate") activate(data.id, version, ctx);
+      if (button.dataset.action === "force") forceActivate(data.id, version, ctx);
     });
   });
   host.querySelector("[data-bootstrap]").addEventListener("click", async () => {

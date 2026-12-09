@@ -282,7 +282,8 @@ async def activate_version(request: Request, skill_id: str):
         raise HTTPException(status_code=400, detail="version is required")
     try:
         row = await _run(_store(request).skill_activate, skill_id, version,
-                         actor=_actor(request), reason=str(body.get("reason") or ""))
+                         actor=_actor(request), reason=str(body.get("reason") or ""),
+                         force=bool(body.get("force")))
     except (skills.SkillError, KeyError) as exc:
         raise _bad(exc) from exc
     return {"skill": row}

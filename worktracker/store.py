@@ -3655,21 +3655,29 @@ class TrackerStore:
         return self.skill_version(skill_id, version) or {}
 
     def skill_activate(self, skill_id: str, version: str, *, actor: str = "",
-                       reason: str = "") -> dict[str, Any]:
+                       reason: str = "", force: bool = False) -> dict[str, Any]:
         row = self.skill_version(skill_id, version)
         if row is None:
             raise KeyError(f"version {version!r} not found for skill {skill_id!r}")
         status = str(row.get("status") or "pending")
-        if (status not in skills.ACTIVATABLE
-                and not (status in skills.OVERRIDABLE and reason.strip())):
+        has_reason = bool(reason.strip())
+        allowed = (
+            status in skills.ACTIVATABLE
+            or (status in skills.OVERRIDABLE and has_reason)
+            or (status in skills.FORCEABLE and force and has_reason)
+        )
+        if not allowed:
             raise skills.SkillError(
-                f"version {version[:12]} is {status}; only clean versions can be "
-                "activated (quarantined needs an explicit override reason)")
+                f"version {version[:12]} is {status}; clean versions activate directly, "
+                "quarantined versions need an override reason, blocked versions need "
+                "force plus a reason, and failed versions cannot be activated")
         self._execute(
             """UPDATE skills SET active_version = %s, status = 'active', updated_at = now()
                 WHERE id = %s""", (version, skill_id))
         self._skill_audit(actor, "skill.activate", skill_id, version,
-                          {"override": status != "clean", "reason": reason[:500]})
+                          {"override": status != "clean",
+                           "forced": status in skills.FORCEABLE,
+                           "reason": reason[:500]})
         return self.skill_get(skill_id) or {}
 
     def skill_archive(self, skill_id: str, *, actor: str = "") -> bool:

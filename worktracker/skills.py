@@ -343,12 +343,24 @@ def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
     for item in issues or []:
         if not isinstance(item, dict):
             continue
+        location = item.get("location")
+        inline_path = ""
+        if isinstance(location, str):
+            inline_path, location = location, {}
+        elif not isinstance(location, dict):
+            location = {}
+        path = (item.get("path") or location.get("file") or item.get("file")
+                or inline_path or "")
         normalized_issues.append({
             "id": str(item.get("id") or item.get("rule") or "?"),
             "severity": str(item.get("severity") or "medium").lower(),
-            "message": str(item.get("message") or item.get("finding") or "")[:500],
-            "path": str(item.get("path") or item.get("location") or "")[:MAX_PATH],
-            "line": item.get("line") or item.get("start_line"),
+            "message": str(item.get("explanation") or item.get("message")
+                           or item.get("finding") or "")[:500],
+            "path": str(path)[:MAX_PATH],
+            "line": item.get("line") or item.get("start_line")
+            or location.get("start_line"),
+            "snippet": str(item.get("snippet") or item.get("finding") or "")[:200],
+            "category": str(item.get("category") or "")[:80],
         })
     score = raw.get("risk_score", assessment.get("score", 0)) if isinstance(raw, dict) else 0
     try:
@@ -356,11 +368,18 @@ def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError):
         risk_score = 0
     severity = str(
-        raw.get("severity", assessment.get("severity", "none")) if isinstance(raw, dict)
-        else "none").lower()
+        raw.get("severity", raw.get("risk_severity", assessment.get("severity", "none")))
+        if isinstance(raw, dict) else "none").lower()
     if severity not in _SEVERITY_RANK:
         severity = "none"
-    complete = bool(raw.get("complete", True)) if isinstance(raw, dict) else False
+    completeness = raw.get("analysis_completeness") if isinstance(raw, dict) else None
+    completeness = completeness if isinstance(completeness, dict) else {}
+    complete = raw.get("complete") if isinstance(raw, dict) else None
+    if complete is None:
+        complete = completeness.get(
+            "is_complete", raw.get("execution_successful", True) if isinstance(raw, dict)
+            else False)
+    complete = bool(complete)
     safe = raw.get("safe_to_install") if isinstance(raw, dict) else None
     if safe is None:
         safe = risk_score <= 20 and _SEVERITY_RANK.get(severity, 0) < 3
@@ -390,6 +409,7 @@ def verdict(report: dict[str, Any]) -> str:
 
 ACTIVATABLE = frozenset({"clean"})
 OVERRIDABLE = frozenset({"quarantined"})
+FORCEABLE = frozenset({"blocked"})
 
 
 def scan_files(files: dict[str, str], *, scanner_url: str = "", scanner_token: str = "",

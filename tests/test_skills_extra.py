@@ -109,6 +109,27 @@ def test_scanner_parse_normalizes_assessment():
     assert report["issues"][0]["path"] == "SKILL.md"
 
 
+def test_scanner_parse_reads_nested_location_and_completeness():
+    scanner = _load_scanner()
+    report = scanner._parse({
+        "risk_score": 100,
+        "risk_severity": "high",
+        "analysis_completeness": {"is_complete": True, "status": "complete"},
+        "findings": [{
+            "id": "PE3", "severity": "HIGH",
+            "finding": "/etc/passwd", "explanation": "Reads a credential file",
+            "location": {"file": "SKILL.md", "start_line": 12},
+            "category": "credential_access",
+        }],
+    })
+    issue = report["issues"][0]
+    assert report["complete"] is True and report["severity"] == "high"
+    assert issue["message"] == "Reads a credential file"
+    assert issue["path"] == "SKILL.md" and issue["line"] == 12
+    assert issue["snippet"] == "/etc/passwd"
+    assert issue["category"] == "credential_access"
+
+
 def test_scanner_safe_extract_rejects_traversal(tmp_path):
     scanner = _load_scanner()
     buffer = io.BytesIO()

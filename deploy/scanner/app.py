@@ -83,12 +83,17 @@ def _parse(report: dict[str, Any]) -> dict[str, Any]:
         score = max(0, min(100, int(raw_score)))
     except (TypeError, ValueError):
         score = 0
-    severity = str(first(report.get("severity"), assessment.get("severity"),
-                         summary.get("severity"), "none")).lower()
+    severity = str(first(report.get("severity"), report.get("risk_severity"),
+                         assessment.get("severity"), summary.get("severity"), "none")).lower()
     if severity not in {"none", "low", "medium", "high", "critical"}:
         severity = ("critical" if score >= 81 else "high" if score >= 51
                     else "medium" if score >= 21 else "low" if score else "none")
-    complete = report.get("complete", report.get("scan_complete", True))
+    completeness = report.get("analysis_completeness")
+    completeness = completeness if isinstance(completeness, dict) else {}
+    complete = report.get("complete", report.get("scan_complete"))
+    if complete is None:
+        complete = completeness.get("is_complete",
+                                    report.get("execution_successful", True))
     if isinstance(complete, str):
         complete = complete.lower() in {"true", "1", "yes", "complete"}
     safe = first(report.get("safe_to_install"), assessment.get("safe_to_install"))
@@ -101,13 +106,23 @@ def _parse(report: dict[str, Any]) -> dict[str, Any]:
     for item in raw_issues if isinstance(raw_issues, list) else []:
         if not isinstance(item, dict):
             continue
+        location = item.get("location")
+        inline_path = ""
+        if isinstance(location, str):
+            inline_path, location = location, {}
+        elif not isinstance(location, dict):
+            location = {}
         issues.append({
             "id": str(first(item.get("id"), item.get("rule_id"), item.get("rule"), "?")),
             "severity": str(first(item.get("severity"), "medium")).lower(),
-            "message": str(first(item.get("message"), item.get("title"),
-                                 item.get("finding"), ""))[:500],
-            "path": str(first(item.get("path"), item.get("file"), ""))[:200],
-            "line": first(item.get("line"), item.get("start_line")),
+            "message": str(first(item.get("explanation"), item.get("message"),
+                                 item.get("finding"), item.get("title"), ""))[:500],
+            "path": str(first(location.get("file"), item.get("path"),
+                              item.get("file"), inline_path, ""))[:200],
+            "line": first(location.get("start_line"), item.get("line"),
+                          item.get("start_line")),
+            "snippet": str(first(item.get("finding"), item.get("code_snippet"), ""))[:200],
+            "category": str(first(item.get("category"), item.get("pattern"), ""))[:80],
         })
     return {
         "engine": "skillspector",

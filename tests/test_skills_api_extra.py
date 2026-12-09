@@ -36,7 +36,8 @@ def api(app):
 
 
 def _folder(api, skill_id="demo-skill", extra=True):
-    files = [("files", (f"{skill_id}/SKILL.md", CLEAN.encode(), "text/markdown"))]
+    body = CLEAN.replace("name: demo-skill", f"name: {skill_id}")
+    files = [("files", (f"{skill_id}/SKILL.md", body.encode(), "text/markdown"))]
     if extra:
         files.append(("files", (f"{skill_id}/references/policy.md",
                                 b"policy text", "text/markdown")))
@@ -115,6 +116,39 @@ def test_version_endpoint_requires_matching_id(api):
     assert response.status_code == 400
 
 
+def test_blocked_version_needs_force_and_reason(api, app):
+    version = _folder(api).json()["version"]["version"]
+    blocked = {
+        "engine": "skillspector", "scanner_version": "2.13.8", "complete": True,
+        "risk_score": 100, "severity": "high", "safe_to_install": False,
+        "issues": [{"id": "PE3", "severity": "high", "message": "/etc/passwd",
+                    "path": "SKILL.md", "line": 3}],
+    }
+    assert app.state.wt_store.skill_set_scan("demo-skill", version, blocked)["status"] == "blocked"
+    url = "/worktracker/api/skills/demo-skill/activate"
+    assert api.post(url, json={"version": version}, headers=ADMIN).status_code == 400
+    assert api.post(url, json={"version": version, "reason": "reviewed"},
+                    headers=ADMIN).status_code == 400
+    forced = api.post(url, json={"version": version, "reason": "docs example", "force": True},
+                      headers=ADMIN)
+    assert forced.status_code == 200, forced.text
+    detail = api.get("/worktracker/api/skills/demo-skill", headers=ADMIN).json()
+    assert detail["active_version"] == version
+    event = detail["audit"][0]
+    assert event["action"] == "skill.activate" and event["detail"]["forced"] is True
+
+
+def test_failed_version_cannot_be_forced(api, app):
+    version = _folder(api, "other-skill").json()["version"]["version"]
+    assert app.state.wt_store.skill_set_scan(
+        "other-skill", version, {}, error="scanner down")["status"] == "failed"
+    response = api.post("/worktracker/api/skills/other-skill/activate",
+                        json={"version": version, "reason": "x", "force": True},
+                        headers=ADMIN)
+    assert response.status_code == 400
+    assert "failed" in response.text
+
+
 def test_audit_catalog_settings_and_archive_flow(api):
     version = _folder(api).json()["version"]["version"]
     _folder(api, "other-skill")
@@ -131,4 +165,5 @@ def test_audit_catalog_settings_and_archive_flow(api):
     assert settings["scanner"]["configured"] is False
     archived = api.post("/worktracker/api/skills/demo-skill/archive", headers=ADMIN)
     assert archived.status_code == 200
-    assert api.get("/worktracker/api/skills", headers=ADMIN).json()["skills"] == []
+    remaining = api.get("/worktracker/api/skills", headers=ADMIN).json()["skills"]
+    assert [skill["id"] for skill in remaining] == ["other-skill"]

@@ -392,7 +392,7 @@ scanned before it can be activated:
 | --- | --- |
 | `clean` (complete, score ≤ 20, no high/critical) | one click to activate |
 | `quarantined` (21–50 or any high) | activate with a typed, audited reason |
-| `blocked` (≥ 51, critical, or a hard rule) | never activatable |
+| `blocked` (≥ 51, critical, or a hard rule) | force-activate with a typed, audited reason |
 | `failed` (scanner down, timeout, incomplete) | not activatable |
 
 Point each device at the read-only catalog in `opencode.json`:
