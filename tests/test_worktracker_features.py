@@ -813,8 +813,9 @@ def test_settings_alerts_catalog_benchmarks_and_pages(api):
     assert "models" in benchmarks.json()
 
     for path, expected in (("/", "NikTrack"), ("/live", "NikTrack"),
-                           ("/spend", "NikTrack"), ("/projects", "NikTrack"),
-                           ("/p", "NikTrack"), ("/models", "NikTrack"),
+                           ("/health", "NikTrack"), ("/spend", "NikTrack"),
+                           ("/projects", "NikTrack"), ("/p", "NikTrack"),
+                           ("/models", "NikTrack"), ("/skills", "NikTrack"),
                            ("/settings", "NikTrack")):
         page = run(client.get(path))
         assert page.status_code == 200, path

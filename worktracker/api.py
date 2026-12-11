@@ -380,6 +380,11 @@ async def ui_live():
     return _page_response()
 
 
+@page.get("/health", include_in_schema=False)
+async def ui_health():
+    return _page_response()
+
+
 @page.get("/spend", include_in_schema=False)
 async def ui_spend():
     return _page_response()
@@ -397,6 +402,11 @@ async def ui_project():
 
 @page.get("/models", include_in_schema=False)
 async def ui_models():
+    return _page_response()
+
+
+@page.get("/skills", include_in_schema=False)
+async def ui_skills():
     return _page_response()
 
 
