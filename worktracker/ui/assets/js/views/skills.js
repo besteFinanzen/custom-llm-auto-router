@@ -335,19 +335,39 @@ function limitText(limits) {
   return parts.length ? parts.join(", ") : "—";
 }
 
+function lineText(lines, more) {
+  if (!Array.isArray(lines) || !lines.length) return "";
+  const parts = lines.map((pair) => {
+    const [start, end] = Array.isArray(pair) ? pair : [pair, pair];
+    return end && end !== start ? `${start}–${end}` : `${start}`;
+  });
+  return `:${parts.join(", ")}${more ? ", …" : ""}`;
+}
+
+function exceptionTableRows(exceptions) {
+  return exceptions.map((row) => {
+    const limits = limitText(row.limits);
+    const detail = [
+      row.message ? esc(row.message) : "",
+      limits !== "—" ? `<span class="muted">${esc(limits)}</span>` : "",
+    ].filter(Boolean).join("<br>");
+    return [
+      `${esc(row.reason || "—")}${row.count > 1 ? ` <span class="muted">×${integer(row.count)}</span>` : ""}`,
+      esc(`${row.path || "—"}${lineText(row.lines, row.lines_more)}`),
+      esc((row.analyzers || []).join(", ") || "—"),
+      detail || "—",
+    ];
+  });
+}
+
 function scanReport(version) {
   const report = version.scan_report || {};
   const issues = Array.isArray(report.issues) ? report.issues : [];
   const analyzers = Array.isArray(report.analyzers) ? report.analyzers : [];
   const degraded = analyzers.filter((row) =>
-    row.status && row.status !== "completed" && row.status !== "not_applicable");
+    ["degraded", "failed", "skipped", "partial"].includes(row.status));
   const exceptions = Array.isArray(report.exceptions) ? report.exceptions : [];
-  const exceptionRows = exceptions.map((row) => [
-    esc(row.reason || "—"),
-    esc(row.path || "—"),
-    esc((row.analyzers || []).join(", ") || "—"),
-    esc(limitText(row.limits)),
-  ]);
+  const exceptionRows = exceptionTableRows(exceptions);
   const issueRows = issues.map((issue) => [
     esc(issue.severity || "—"),
     `${esc(issue.id || "—")}${issue.count > 1 ? ` ×${issue.count}` : ""}`,
@@ -368,7 +388,7 @@ function scanReport(version) {
       · safe_to_install: ${report.safe_to_install === undefined ? "unknown" : String(report.safe_to_install)}</p>
     ${report.completeness_status === "partial"
       ? `<p class="muted">Partial coverage: the scan ran but did not inspect every artifact.
-        Review the limits below, then <strong>Force activate</strong> to accept the incomplete result.</p>`
+        Review the reasons below, then <strong>Force activate</strong> to accept the incomplete result.</p>`
       : ""}
     ${report.completeness_status === "partial" && !exceptionRows.length && !degraded.length
       ? `<p class="muted">This report has no analyzer details. <strong>Rescan</strong> the
@@ -379,11 +399,12 @@ function scanReport(version) {
       : ""}
     ${degraded.length
       ? `<p class="muted">Degraded analyzers: ${degraded.map((row) =>
-        `${esc(row.id || "?")} (${esc(row.status)}${row.partial ? `, ${integer(row.partial)} partial` : ""})`
+        `${esc(row.id || "?")} (${esc(row.status)}${row.partial
+          ? `, ${integer(row.partial)} of ${integer(row.planned)} partial` : ""})`
       ).join(" · ")}</p>`
       : ""}
     ${exceptionRows.length ? table({
-      columns: [{ label: "Reason" }, { label: "File" }, { label: "Analyzer" }, { label: "Limit" }],
+      columns: [{ label: "Reason" }, { label: "Where" }, { label: "Analyzer" }, { label: "Detail" }],
       rows: exceptionRows,
       compact: true,
     }).html : ""}

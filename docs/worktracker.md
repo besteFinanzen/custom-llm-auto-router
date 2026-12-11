@@ -496,8 +496,10 @@ every deploy. A configured scanner is authoritative: if it is down, the version
 is `failed`; the built-in deterministic rules are used only when no scanner is
 configured. Every new hash is scanned again. The report keeps SkillSpector's
 per-analyzer work counts and the ledger reason for each partial work item
-(`RUNTIME_LIMIT`, `READ_ERROR`, …) with observed and limit values, so a degraded
-analyzer is distinguishable from an unreachable one.
+(`RUNTIME_LIMIT`, `static_parse_limit`, `reference_missing`, …) with its
+explanation, line numbers and any observed/limit values. Repeated reasons are
+grouped with a count, so a noisy reason cannot hide the one that degraded an
+analyzer.
 
 The public catalog is active-versions-only:
 

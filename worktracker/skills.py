@@ -338,13 +338,17 @@ def _scan_count(value: Any) -> int:
 
 def _scan_exceptions(raw: dict[str, Any],
                      completeness: dict[str, Any]) -> list[dict[str, Any]]:
-    """Keep the SkillSpector ledger rows that explain partial coverage."""
+    """Keep the SkillSpector ledger rows that explain partial coverage.
+
+    Repeated causes are collapsed into one row with a count and line list, so a
+    noisy ``reference_missing`` reason cannot push the real limit out of view.
+    """
     if not isinstance(raw, dict):
         raw = {}
     rows = raw.get("exceptions")
     if not isinstance(rows, list):
         rows = completeness.get("ledger_exceptions")
-    result: list[dict[str, Any]] = []
+    groups: dict[tuple[Any, ...], dict[str, Any]] = {}
     for item in rows if isinstance(rows, list) else []:
         if not isinstance(item, dict):
             continue
@@ -354,16 +358,51 @@ def _scan_exceptions(raw: dict[str, Any],
             for name, value in raw_limits.items()
             if isinstance(value, (int, float)) and not isinstance(value, bool)
         } if isinstance(raw_limits, dict) else {})
+        limits = dict(list(limits.items())[:8])
         raw_analyzers = item.get("analyzers")
-        result.append({
-            "reason": str(item.get("reason") or item.get("reason_code") or "")[:64],
-            "phase": str(item.get("phase") or "")[:64],
-            "path": str(item.get("path") or "")[:MAX_PATH],
-            "analyzers": ([str(name)[:80] for name in raw_analyzers
-                           if isinstance(name, str)][:8]
-                          if isinstance(raw_analyzers, list) else []),
-            "limits": dict(list(limits.items())[:8]),
-        })
+        analyzers = ([str(name)[:80] for name in raw_analyzers
+                      if isinstance(name, str)][:8]
+                     if isinstance(raw_analyzers, list) else [])
+        reason = str(item.get("reason") or item.get("reason_code") or "")[:64]
+        path = str(item.get("path") or "")[:MAX_PATH]
+        message = str(item.get("message") or "")[:240]
+        key = (reason, path, tuple(analyzers), message, tuple(sorted(limits.items())))
+        group = groups.get(key)
+        if group is None:
+            group = {
+                "reason": reason,
+                "phase": str(item.get("phase") or "")[:64],
+                "path": path,
+                "analyzers": analyzers,
+                "limits": limits,
+                "message": message,
+                "count": 0,
+                "lines": [],
+                "lines_more": False,
+            }
+            groups[key] = group
+        group["count"] += _scan_count(item.get("count")) or 1
+        existing = item.get("lines")
+        pairs = [pair for pair in existing if isinstance(pair, list) and pair] \
+            if isinstance(existing, list) else []
+        if not pairs:
+            start = _scan_count(item.get("start_line")) or None
+            end = _scan_count(item.get("end_line")) or start
+            pairs = [[start, end]] if start is not None else []
+        if bool(item.get("lines_more")):
+            group["lines_more"] = True
+        for pair in pairs:
+            start = _scan_count(pair[0])
+            end = _scan_count(pair[1]) or start
+            if not start:
+                continue
+            if len(group["lines"]) < 8:
+                group["lines"].append([start, end])
+            else:
+                group["lines_more"] = True
+    result = list(groups.values())
+    result.sort(key=lambda row: (row["reason"] == "reference_missing",
+                                 row["reason"], row["path"]))
     return result[:20]
 
 

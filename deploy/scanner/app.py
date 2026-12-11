@@ -69,6 +69,78 @@ def _count(value: Any) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else 0
 
 
+def _text(*values: Any) -> str:
+    for value in values:
+        if value is not None and str(value).strip():
+            return str(value)
+    return ""
+
+
+def _first_int(*values: Any) -> int | None:
+    for value in values:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def _exception_rows(items: Any) -> list[dict[str, Any]]:
+    """Group ledger exceptions so one repeated reason cannot hide the others."""
+    groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
+            continue
+        raw_limits = item.get("limits")
+        limits = ({
+            str(name)[:40]: value
+            for name, value in raw_limits.items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        } if isinstance(raw_limits, dict) else {})
+        limits = dict(list(limits.items())[:8])
+        raw_analyzers = item.get("analyzers")
+        analyzers = ([str(name)[:80] for name in raw_analyzers
+                      if isinstance(name, str)][:8]
+                     if isinstance(raw_analyzers, list) else [])
+        reason = str(_text(item.get("reason_code"), item.get("reason")))[:64]
+        path = str(_text(item.get("path")))[:200]
+        message = str(_text(item.get("message")))[:240]
+        key = (reason, path, tuple(analyzers), message, tuple(sorted(limits.items())))
+        group = groups.get(key)
+        if group is None:
+            group = {
+                "reason": reason,
+                "phase": str(_text(item.get("phase")))[:64],
+                "path": path,
+                "analyzers": analyzers,
+                "limits": limits,
+                "message": message,
+                "count": 0,
+                "lines": [],
+                "lines_more": False,
+            }
+            groups[key] = group
+        group["count"] += _count(item.get("count")) or 1
+        start = _first_int(item.get("start_line"))
+        end = _first_int(item.get("end_line"))
+        existing = item.get("lines")
+        if start is None and isinstance(existing, list) and existing:
+            pair = existing[0]
+            if isinstance(pair, list) and pair:
+                start = _first_int(pair[0])
+                end = _first_int(pair[1]) if len(pair) > 1 else start
+        if bool(item.get("lines_more")):
+            group["lines_more"] = True
+        if start is not None:
+            if len(group["lines"]) < 8:
+                group["lines"].append([start, end if end is not None else start])
+            else:
+                group["lines_more"] = True
+    rows = list(groups.values())
+    # Reasons that degrade an analyzer matter more than missing runtime references.
+    rows.sort(key=lambda row: (row["reason"] == "reference_missing",
+                               row["reason"], row["path"]))
+    return rows[:20]
+
+
 def _parse(report: dict[str, Any]) -> dict[str, Any]:
     assessment = report.get("risk_assessment")
     assessment = assessment if isinstance(assessment, dict) else {}
@@ -111,26 +183,7 @@ def _parse(report: dict[str, Any]) -> dict[str, Any]:
     limitations = ([str(item)[:300] for item in limitations if isinstance(item, str)]
                    if isinstance(limitations, list) else [])
     raw_exceptions = completeness.get("ledger_exceptions")
-    exceptions = []
-    for item in raw_exceptions if isinstance(raw_exceptions, list) else []:
-        if not isinstance(item, dict):
-            continue
-        raw_limits = item.get("limits")
-        limits = ({
-            str(name)[:40]: value
-            for name, value in raw_limits.items()
-            if isinstance(value, (int, float)) and not isinstance(value, bool)
-        } if isinstance(raw_limits, dict) else {})
-        raw_analyzers = item.get("analyzers")
-        exceptions.append({
-            "reason": str(first(item.get("reason_code"), item.get("reason"), ""))[:64],
-            "phase": str(first(item.get("phase"), ""))[:64],
-            "path": str(first(item.get("path"), ""))[:200],
-            "analyzers": ([str(name)[:80] for name in raw_analyzers
-                           if isinstance(name, str)][:8]
-                          if isinstance(raw_analyzers, list) else []),
-            "limits": dict(list(limits.items())[:8]),
-        })
+    exceptions = _exception_rows(raw_exceptions)
     raw_statuses = completeness.get("analyzer_statuses")
     analyzers = []
     for item in raw_statuses if isinstance(raw_statuses, list) else []:

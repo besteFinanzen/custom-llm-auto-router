@@ -417,8 +417,9 @@ published port and no network beyond the internal scanner network. A configured
 scanner is authoritative: if it is down, uploads are stored as `failed` rather
 than silently falling back. The scan report keeps SkillSpector's per-analyzer
 work counts and the ledger reason for every partial work item (`RUNTIME_LIMIT`,
-`READ_ERROR`, …) with the observed and limit values, so a degraded analyzer is
-distinguishable from an outage.
+`static_parse_limit`, `reference_missing`, …) with its explanation, line numbers
+and any observed/limit values. Repeated reasons are grouped with a count, so a
+noisy reason cannot hide the one that degraded an analyzer.
 
 When attribution is missing and `TRACKER_ATTRIBUTION_MODE=warn`, the gateway
 injects a compact setup skill once per session/device/IP per hour and adds

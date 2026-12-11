@@ -155,10 +155,40 @@ def test_scanner_parse_keeps_ledger_details():
         "path": "validate-findings.cjs",
         "analyzers": ["static_patterns_tool_misuse"],
         "limits": {"observed_seconds": 0.25, "limit_seconds": 0.25},
+        "message": "", "count": 1, "lines": [], "lines_more": False,
     }]
     assert report["analyzers"][0]["id"] == "static_patterns_tool_misuse"
     assert report["analyzers"][0]["status"] == "degraded"
     assert report["analyzers"][0]["partial"] == 1
+
+
+def test_scanner_parse_collapses_repeated_reference_exceptions():
+    scanner = _load_scanner()
+    missing = {"outcome": "partial", "phase": "reference_resolution",
+               "reason_code": "reference_missing",
+               "message": "A local path-like reference does not match any artifact.",
+               "path": "SKILL.md"}
+    limit = {"outcome": "partial", "phase": "static", "reason_code": "static_parse_limit",
+             "message": "A security-relevant expression could not be fully resolved.",
+             "path": "validate-findings.cjs", "analyzers": ["static_patterns_tool_misuse"]}
+    report = scanner._parse({
+        "execution_successful": True,
+        "analysis_completeness": {
+            "is_complete": False, "status": "partial",
+            "ledger_exceptions": [
+                dict(missing, start_line=58, end_line=58),
+                dict(missing, start_line=60, end_line=64),
+                dict(missing, start_line=86, end_line=86),
+                limit,
+            ],
+        },
+    })
+    rows = report["exceptions"]
+    assert [row["reason"] for row in rows] == ["static_parse_limit", "reference_missing"]
+    assert rows[1]["count"] == 3
+    assert rows[1]["lines"] == [[58, 58], [60, 64], [86, 86]]
+    assert rows[1]["message"].startswith("A local path-like reference")
+    assert rows[0]["message"].startswith("A security-relevant expression")
 
 
 def test_scanner_safe_extract_rejects_traversal(tmp_path):

@@ -254,9 +254,12 @@ domain and no published port.
    # SKILLSPECTOR_MAX_WORKFLOW_SECONDS=1080
    ```
 
-   These cover per-file and whole-workflow time. SkillSpector's per-pattern
-   regex allowance (0.25 s) and reference budgets are hard-coded in 2.13.8, so
-   a `RUNTIME_LIMIT` on a single dense regex cannot be raised by environment.
+   These cover per-file and whole-workflow time. Two limits are compiled into
+   2.13.8 and cannot be raised by environment: `RUNTIME_LIMIT` (the 0.25 s
+   per-pattern regex allowance) and `static_parse_limit` (the bounded static
+   parser giving up on a command boundary). A partial report names which one
+   fired in its Reason column; `reference_missing` is usually benign (the skill
+   writes the file at runtime).
 
    Do not attach a domain and do not publish ports. Under **Advanced →
    Networks** attach only `skills-internal` (detach `dokploy-network`). Where
