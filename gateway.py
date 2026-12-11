@@ -1437,6 +1437,14 @@ def create_app(config_dir: pathlib.Path | None = None,
         # A catalog without curated models boots empty; discovery fills it here
         # so the first request can route instead of waiting for the daily run.
         await asyncio.to_thread(rt.bootstrap_models)
+        if mode == "all" and rt.worktracker is not None:
+            # Skills that ship with the image: seed once, never fail startup.
+            try:
+                from worktracker import builtin_skills
+                await asyncio.to_thread(builtin_skills.seed, rt.worktracker)
+            except Exception as exc:
+                logging.getLogger("uvicorn.error").warning(
+                    "builtin skills could not be seeded: %s", exc)
         if mode == "all":
             scheduler_task = start_scheduler(app)
             alert_task = start_alerts(app)

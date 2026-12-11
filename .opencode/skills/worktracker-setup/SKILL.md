@@ -1,6 +1,9 @@
 ---
-name: Worktracker Setup
-description: Onboard an existing project to the llm-auto-router and Worktracker: install the OpenCode router provider/attribution plugin, install the git hook, verify connectivity, and send a zero-cost presence event
+name: worktracker-setup
+description: >-
+  Onboard an existing project to the router and tracker: install the OpenCode
+  plugin, the git hook and the WakaTime plugin, verify connectivity, and send a
+  zero-cost presence event.
 ---
 
 # Onboard a project
@@ -30,6 +33,11 @@ python3 .opencode/skills/worktracker-setup/scripts/onboard.py \
   --project /path/to/project
 ```
 
+When the skill is loaded from the tracker catalog instead of a checkout, save
+`scripts/onboard.py` beside this file and run it there; the helper needs the
+plugin and git installer, or explicit `--plugin-source`/`--hook-installer`
+paths.
+
 The helper:
 
 1. Detects the git root and the existing OpenCode config.
@@ -44,16 +52,19 @@ The helper:
    `--plugin-source`; it never downloads a model list or plugin.
 6. Installs the git `post-commit` hook through the local
    `integrations/git/install-hook.sh` (or an explicit `--hook-installer`).
-7. Sends a zero-cost presence event and reports whether it is visible.
-8. Prints manual steps instead of guessing when the checkout, plugin source or
+7. Registers the pinned `opencode-wakatime` plugin and points
+   `~/.wakatime.cfg` at `<tracker>/api/v1`, unless it already reports to another
+   WakaTime server.
+8. Sends a zero-cost presence event and reports whether it is visible.
+9. Prints manual steps instead of guessing when the checkout, plugin source or
    installer is missing.
 
 It supports `--url`, `--project`, `--repo`, `--plugin-source`, `--hook-installer`,
 `--scope global|project`, `--config`, `--plugin-dir`, `--token-file`,
 `--api-key-env`, `--router-token`, `--hook-token`, `--no-config`, `--no-plugin`,
-`--no-provider`, `--no-hook`, `--no-presence`, `--with-completion`,
-`--allow-unreachable`, `--interactive`, `--yes`, `--no-prompt`, `--dry-run`,
-`--json`, `--self-test` and `--version`.
+`--no-provider`, `--no-hook`, `--no-wakatime`, `--wakatime-config`,
+`--no-presence`, `--with-completion`, `--allow-unreachable`, `--interactive`,
+`--yes`, `--no-prompt`, `--dry-run`, `--json`, `--self-test` and `--version`.
 
 ## Credentials
 
@@ -90,6 +101,35 @@ never includes the secret value.
   the provider itself.
 - JSONC comments outside the rewritten provider block are preserved; unrelated
   settings are never replaced.
+
+## WakaTime
+
+The helper registers the pinned `opencode-wakatime@1.4.0` plugin when the
+OpenCode config has no WakaTime entry, and writes `~/.wakatime.cfg` so the
+official `wakatime-cli` reports to this tracker instead of wakatime.com:
+
+```ini
+[settings]
+api_key = <editor or hook token>
+api_url = https://tracker.example.com/api/v1
+```
+
+- Both OpenCode config spellings are understood (`plugin` and `plugins`). An
+  existing `opencode-wakatime` or `opencode-wakatime@<version>` entry is left
+  alone, so a user's own version is not downgraded.
+- The plugin passes no key or URL to the CLI; `~/.wakatime.cfg` is the only
+  place the destination is set. If that file already has an `api_key` pointing
+  at a different `api_url`, the helper leaves both untouched and prints the
+  server it found — it never silently redirects an existing WakaTime account.
+- Existing unrelated keys and comments in both files are preserved; the helper
+  writes a backup and uses mode 0600 for the config.
+- `--no-wakatime` skips the step; `--wakatime-config <path>` writes a different
+  file; `--dry-run` prints the change without touching either file.
+- Restart OpenCode after the plugin entry is added. Verify the endpoint with
+  `curl -H "Authorization: Bearer <token>" https://tracker.example.com/api/v1/users/current`
+  and check that coding activity appears in the tracker within a minute.
+- VS Code users can skip the plugin: point the official WakaTime extension at
+  the same `/api/v1` URL with the same token.
 
 ## Safety
 

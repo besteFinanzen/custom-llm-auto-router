@@ -322,7 +322,11 @@ python -m worktracker recompute --days 90   # re-derive commit -> AI attribution
 python -m worktracker status       # connectivity check + row counts (JSON)
 ```
 
-## 7. Track OpenCode, git commits and VS Code
+## 7. Track OpenCode, git commits, WakaTime and VS Code
+
+The `worktracker-setup` skill ships in the registry by default (seeded and
+activated at startup) and automates the steps below; open `/worktracker/skills`
+or ask OpenCode to run it.
 
 1. **OpenCode plugin** — install `integrations/opencode/plugins/router-tags`
    (see its README). It adds session, project, worktree and job headers to every
@@ -343,7 +347,21 @@ python -m worktracker status       # connectivity check + row counts (JSON)
 
    See `integrations/git/README.md` for `--interactive`, `--no-prompt`, and the
    non-interactive `--url` / `--token` flags.
-3. **VS Code** — point the official WakaTime extension at `https://<domain>/api/v1`
+3. **OpenCode WakaTime** — the setup helper registers the pinned
+   `opencode-wakatime@1.4.0` plugin in the OpenCode config when it is absent and
+   writes `~/.wakatime.cfg`:
+
+   ```ini
+   [settings]
+   api_key = <editor or hook token>
+   api_url = https://<domain>/api/v1
+   ```
+
+   Restart OpenCode afterwards. A config that already reports to another
+   WakaTime server is left untouched, so nothing is redirected silently; pass
+   `--no-wakatime` to skip the step. Verify with
+   `curl -H "Authorization: Bearer <token>" https://<domain>/api/v1/users/current`.
+4. **VS Code** — point the official WakaTime extension at `https://<domain>/api/v1`
    with a tracker token. Heartbeats feed presence, heatmaps and time accounting.
 
 ## 8. Budgets and job profiles

@@ -379,8 +379,10 @@ Tracking is plugin-first (OpenCode plugin tags each request with session,
 project, device, tool and job identity); an interactive
 `sh integrations/git/install-hook.sh` adds an optional stdlib `post-commit` hook
 that validates the token before writing, never blocks a commit and queues
-reports during outages. VS Code uses the WakaTime-compatible API at
-`https://<host>/api/v1`.
+reports during outages. The same helper registers the pinned
+`opencode-wakatime@1.4.0` plugin and points `~/.wakatime.cfg` at
+`https://<host>/api/v1` when that file is not already reporting to another
+WakaTime server; VS Code uses the same WakaTime-compatible API.
 
 ### Skills catalog
 
@@ -395,6 +397,11 @@ scanned before it can be activated:
 | `blocked` (≥ 51, critical, or a hard rule) | force-activate with a typed, audited reason |
 | `failed` (scanner down, timeout, execution failed) | not activatable |
 | `failed` (scan ran but coverage was partial) | force-activate with a typed, audited reason |
+
+The registry ships **worktracker-setup** by default: it is seeded as an active
+version on startup (a forced activation with an audited reason, because its own
+instructions mention credentials and `curl | sh`), and a user-owned skill with
+the same id is never overwritten.
 
 Point each device at the read-only catalog in `opencode.json`:
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import pathlib
 from contextlib import asynccontextmanager
@@ -10,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from . import builtin_skills
 from .api import page, router, waka
 from .budgets import BudgetGate
 from .config import Settings
@@ -38,6 +40,14 @@ def create_tracker_app(settings: Settings | None = None,
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         nonlocal alert_task
+        if app.state.wt_store is not None:
+            # The builtin skills ship in the image; seeding is idempotent and
+            # must never keep the app from starting.
+            try:
+                await asyncio.to_thread(builtin_skills.seed, app.state.wt_store)
+            except Exception as exc:
+                logging.getLogger("uvicorn.error").warning(
+                    "builtin skills could not be seeded: %s", exc)
         alert_task = start_alerts(app)
         yield
         if alert_task:

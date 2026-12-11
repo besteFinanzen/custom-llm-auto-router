@@ -3685,6 +3685,40 @@ class TrackerStore:
                            "reason": reason[:500]})
         return self.skill_get(skill_id) or {}
 
+    def skill_seed_builtin(self, skill_id: str, files: dict[str, str],
+                           *, display_name: str = "",
+                           actor: str = "builtin") -> dict[str, Any]:
+        """Install a skill that ships with the image and activate it once.
+
+        Idempotent: the version is content-addressed, so a rebuilt image with
+        unchanged files is a no-op.  A skill with the same id that a user
+        uploaded is never touched.  The stored scan is the real deterministic
+        report, and activation is audited as a forced override of the
+        application's own code.
+        """
+        existing = self.skill_get(skill_id)
+        if existing is not None and str(existing.get("created_by") or "") != actor:
+            return {"id": skill_id, "skipped": "owned by a user"}
+        if existing is not None and str(existing.get("status") or "") == "archived":
+            # Creating a version would revive it; an explicit archive wins.
+            return {"id": skill_id, "skipped": "archived"}
+        row = self.skill_create_version(skill_id, files, display_name=display_name,
+                                        actor=actor)
+        version = str(row["version"])
+        if str(row.get("scan_status") or "pending") in {"", "pending"}:
+            self.skill_set_scan(skill_id, version, skills.builtin_scan(files),
+                                actor=actor)
+            row = self.skill_version(skill_id, version) or row
+        current = self.skill_get(skill_id) or {}
+        if not current.get("active_version"):
+            self.skill_activate(
+                skill_id, version, actor=actor, force=True,
+                reason="builtin skill shipped with the application image")
+            current = self.skill_get(skill_id) or current
+        return {"id": skill_id, "version": version,
+                "active_version": current.get("active_version"),
+                "status": current.get("status")}
+
     def skill_archive(self, skill_id: str, *, actor: str = "") -> bool:
         changed = self._execute_count(
             """UPDATE skills SET status = 'archived', active_version = NULL,

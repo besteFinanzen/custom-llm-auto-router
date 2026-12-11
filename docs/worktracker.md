@@ -249,6 +249,37 @@ summaries, weekly/monthly intervals, spend grouped by feature, and a commit list
 `Referrer-Policy: no-referrer`. Create and revoke links under Settings → Sharing
 or from a project header; the full URL is shown once at creation.
 
+## WakaTime
+
+The tracker implements the WakaTime API at `/api/v1`, so an editor can report
+coding activity directly to it instead of wakatime.com. The `worktracker-setup`
+skill does this automatically; the manual steps are:
+
+1. OpenCode: add `opencode-wakatime@1.4.0` to the `plugin` (v1) or `plugins`
+   (v2) array in the OpenCode config, or run
+   `npm i -g opencode-wakatime && opencode-wakatime --install`. Restart OpenCode
+   afterwards.
+2. Point the client at the tracker in `~/.wakatime.cfg` (mode 0600):
+
+   ```ini
+   [settings]
+   api_key = <editor or hook token>
+   api_url = https://<tracker>/api/v1
+   ```
+
+The plugin spawns the official `wakatime-cli` with only file/entity arguments;
+the config file is what selects the server, and an `editor` or `hook` token is
+enough. Heartbeats carry entity path, project, branch, language, category,
+`is_write` and AI line changes — no file contents or prompts. The official VS
+Code WakaTime extension uses the same URL and token.
+
+Verify with
+`curl -H "Authorization: Bearer <token>" https://<tracker>/api/v1/users/current`
+and watch the live feed (`GET /worktracker/api/events`) or the Activity page.
+Query-string `?api_key=` is accepted only on this `/api/v1` prefix. Do not
+repoint a `~/.wakatime.cfg` that already reports to another WakaTime server
+unless that is intended; the setup helper leaves such a file untouched.
+
 ## WakaTime backup import/export
 
 Settings → Backup moves existing editor history into or out of NikTrack.

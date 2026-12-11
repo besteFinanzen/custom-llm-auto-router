@@ -37,6 +37,9 @@ VERSION = "1.0.0"
 USER_AGENT = f"llm-auto-router-setup/{VERSION}"
 TIMEOUT = 12
 MARKER = "# >>> worktracker hook >>>"
+WAKATIME_PLUGIN = "opencode-wakatime"
+WAKATIME_PINNED = "opencode-wakatime@1.4.0"
+WAKATIME_DEFAULT_CONFIG = "~/.wakatime.cfg"
 DEFAULT_MODEL_CONFIG: dict[str, Any] = {
     "name": "Auto Router (llm-auto-router)",
     "package": "@opencode/ai/providers/openai-compatible",
@@ -527,6 +530,155 @@ def _plugin_entry_value(
     options.pop("apiKey", None)
     options.update(copy.deepcopy(dict(plugin_options)))
     return {"package": plugin_entry, "options": options}
+
+
+def _plugin_basename(entry: Any) -> str:
+    package = _plugin_package(entry) or ""
+    if package.startswith(("http://", "https://", "git+", "github:")):
+        return ""
+    return re.sub(r"@[^@/]+$", "", package.strip()).rstrip("/").split("/")[-1]
+
+
+def has_wakatime_plugin(values: Sequence[Any]) -> bool:
+    return any(_plugin_basename(value) == WAKATIME_PLUGIN for value in values)
+
+
+def merge_wakatime_plugin(text: str) -> tuple[str, bool]:
+    """Register the WakaTime OpenCode plugin, keeping existing plugin entries.
+
+    OpenCode installs the pinned npm package on start; older hand-copied
+    ``wakatime.js`` bundles are detected and left alone.
+    """
+    if not text.strip():
+        text = '{\n  "$schema": "https://opencode.ai/config.json"\n}\n'
+    root = parse_jsonc(text)
+    if root.kind != "object":
+        raise SetupError("OpenCode config root must be an object")
+    key = "plugins"
+    member = find_member(root, "plugins")
+    if member is None:
+        member = find_member(root, "plugin")
+        key = "plugin"
+    if member is None:
+        return insert_member(text, root, "plugins", [WAKATIME_PINNED]), True
+    if member.value.kind != "array":
+        raise SetupError(f"OpenCode '{key}' setting must be an array")
+    values = to_python(member.value)
+    if has_wakatime_plugin(values):
+        return text, False
+    return append_array(text, member.value, WAKATIME_PINNED), True
+
+
+def read_wakatime_settings(text: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    in_settings = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_settings = stripped == "[settings]"
+            continue
+        if in_settings and "=" in stripped and not stripped.startswith(("#", ";")):
+            name, _, value = stripped.partition("=")
+            values[name.strip().lower()] = value.strip()
+    return values
+
+
+def merge_wakatime_config(text: str, api_url: str, api_key: str) -> tuple[str, bool]:
+    lines = text.splitlines()
+    out: list[str] = []
+    in_settings = False
+    seen_section = False
+    seen_key = False
+    seen_url = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_settings and not seen_url:
+                out.append(f"api_url = {api_url}")
+                seen_url = True
+            if in_settings and not seen_key:
+                out.append(f"api_key = {api_key}")
+                seen_key = True
+            in_settings = stripped == "[settings]"
+            seen_section = seen_section or in_settings
+            out.append(line)
+            continue
+        if in_settings and "=" in stripped and not stripped.startswith(("#", ";")):
+            name = stripped.partition("=")[0].strip().lower()
+            if name == "api_key":
+                line = f"api_key = {api_key}"
+                seen_key = True
+            elif name in {"api_url", "apiurl"}:
+                line = f"api_url = {api_url}"
+                seen_url = True
+        out.append(line)
+    if in_settings:
+        if not seen_url:
+            out.append(f"api_url = {api_url}")
+        if not seen_key:
+            out.append(f"api_key = {api_key}")
+    elif not seen_section:
+        out.extend(["", "[settings]", f"api_url = {api_url}", f"api_key = {api_key}"])
+    merged = "\n".join(out).rstrip() + "\n"
+    return merged, merged != text
+
+
+def install_wakatime(reporter: Reporter, config: pathlib.Path, base_url: str,
+                     token: str, wakatime_config: pathlib.Path,
+                     *, dry_run: bool = False) -> dict[str, Any]:
+    """Register the plugin and point wakatime-cli at the tracker.
+
+    A ``~/.wakatime.cfg`` that already sends to another server (WakaTime cloud
+    or a different tracker) is never redirected silently.
+    """
+    state: dict[str, str] = {}
+    existing_text = read_text(config) if config.exists() else ""
+    merged, changed = merge_wakatime_plugin(existing_text)
+    if changed and not dry_run:
+        backup = backup_config(config)
+        mode = (0o600 if config.exists()
+                and stat.S_IMODE(config.stat().st_mode) & 0o077 == 0 else 0o644)
+        atomic_write(config, merged, mode)
+        reporter.detail(
+            f"wakatime: registered {WAKATIME_PINNED} in {config}"
+            + (f" (backup {backup.name})" if backup else ""))
+        state["plugin"] = "registered"
+    elif changed:
+        reporter.detail(f"wakatime: would register {WAKATIME_PINNED} in {config}")
+        state["plugin"] = "would register"
+    else:
+        reporter.detail("wakatime: OpenCode plugin already registered")
+        state["plugin"] = "already registered"
+
+    api_url = base_url.rstrip("/") + "/api/v1"
+    if not token:
+        state["config"] = "manual"
+        reporter.warn(
+            "wakatime: no editor token; set api_key in ~/.wakatime.cfg manually")
+        return state
+    current_text = read_text(wakatime_config) if wakatime_config.exists() else ""
+    current = read_wakatime_settings(current_text)
+    remote = (current.get("api_url") or current.get("apiurl") or "").rstrip("/")
+    if current.get("api_key") and remote != api_url:
+        state["config"] = "kept (other server)"
+        target = remote or "WakaTime cloud"
+        reporter.warn(
+            f"wakatime: {wakatime_config} already sends to {target}; leaving it unchanged. "
+            f"To use this tracker, set api_url = {api_url} and a tracker token manually.")
+        return state
+    merged_config, changed_config = merge_wakatime_config(current_text, api_url, token)
+    if not changed_config:
+        reporter.detail(f"wakatime: {wakatime_config} is up to date")
+        state["config"] = "up to date"
+    elif dry_run:
+        reporter.detail(f"wakatime: would write mode-0600 {wakatime_config}")
+        state["config"] = "would write"
+    else:
+        write_private(wakatime_config, merged_config)
+        reporter.detail(
+            f"wakatime: wrote mode-0600 {wakatime_config} (api_url {api_url})")
+        state["config"] = "written"
+    return state
 
 
 def merge_opencode_config(
@@ -1516,6 +1668,15 @@ def setup(args: argparse.Namespace) -> int:
             summary["config_changed"] = False
             reporter.detail("config: nothing to change (--no-provider and no plugin)")
 
+        if not args.no_wakatime and not args.no_config:
+            wakatime_config = pathlib.Path(os.path.expanduser(
+                args.wakatime_config or WAKATIME_DEFAULT_CONFIG))
+            summary["wakatime"] = install_wakatime(
+                reporter, config, base_url, credentials["hook_token"],
+                wakatime_config, dry_run=args.dry_run)
+        else:
+            summary["wakatime"] = "skipped"
+
         if not args.no_hook:
             installer = (
                 pathlib.Path(os.path.expanduser(args.hook_installer)).resolve()
@@ -1624,6 +1785,11 @@ def setup(args: argparse.Namespace) -> int:
         )
         reporter.detail(f"provider: {summary.get('provider', 'skipped')}")
         reporter.detail(f"git hook: {summary.get('hook', 'skipped')}")
+        wakatime = summary.get("wakatime", "skipped")
+        if isinstance(wakatime, Mapping):
+            wakatime = (f"plugin {wakatime.get('plugin')}, "
+                        f"config {wakatime.get('config')}")
+        reporter.detail(f"wakatime: {wakatime}")
         presence = summary.get("presence", "skipped")
         if isinstance(presence, Mapping) and presence.get("ok"):
             presence = f"visible (session {presence.get('session')})"
@@ -1875,6 +2041,22 @@ def self_test() -> int:
         assert MARKER in MARKER + "\n"
         checks += 1
 
+        waka_plugin, waka_plugin_changed = merge_wakatime_plugin(sample)
+        assert waka_plugin_changed and WAKATIME_PINNED in waka_plugin
+        assert '"existing-plugin"' in waka_plugin
+        waka_plugin_again, waka_plugin_changed_again = merge_wakatime_plugin(waka_plugin)
+        assert not waka_plugin_changed_again and waka_plugin_again == waka_plugin
+        assert has_wakatime_plugin([{"package": "opencode-wakatime@1.4.0"}])
+        waka_text, waka_changed = merge_wakatime_config(
+            "", "https://tracker.example.com/api/v1", "wt_test")
+        assert waka_changed
+        assert "api_url = https://tracker.example.com/api/v1" in waka_text
+        assert "api_key = wt_test" in waka_text
+        waka_again, waka_changed_again = merge_wakatime_config(
+            waka_text, "https://tracker.example.com/api/v1", "wt_test")
+        assert not waka_changed_again and waka_again == waka_text
+        checks += 1
+
         print(f"SELF-TEST OK ({checks} checks)")
         return 0
 
@@ -1901,6 +2083,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-plugin", action="store_true", help="do not install/configure the plugin; write the preset model fallback")
     parser.add_argument("--no-provider", action="store_true", help="skip the router provider block")
     parser.add_argument("--no-hook", action="store_true", help="skip the git post-commit hook")
+    parser.add_argument("--no-wakatime", action="store_true", help="do not register the OpenCode WakaTime plugin")
+    parser.add_argument("--wakatime-config", help="wakatime-cli config file (default ~/.wakatime.cfg)")
     parser.add_argument("--no-presence", action="store_true", help="skip the zero-cost presence event")
     parser.add_argument("--with-completion", action="store_true", help="allow one tiny paid completion")
     parser.add_argument("--dry-run", action="store_true", help="show actions without writing or POSTing")
