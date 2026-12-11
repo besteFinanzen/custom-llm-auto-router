@@ -332,6 +332,65 @@ def builtin_scan(files: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def _scan_count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _scan_exceptions(raw: dict[str, Any],
+                     completeness: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep the SkillSpector ledger rows that explain partial coverage."""
+    if not isinstance(raw, dict):
+        raw = {}
+    rows = raw.get("exceptions")
+    if not isinstance(rows, list):
+        rows = completeness.get("ledger_exceptions")
+    result: list[dict[str, Any]] = []
+    for item in rows if isinstance(rows, list) else []:
+        if not isinstance(item, dict):
+            continue
+        raw_limits = item.get("limits")
+        limits = ({
+            str(name)[:40]: value
+            for name, value in raw_limits.items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        } if isinstance(raw_limits, dict) else {})
+        raw_analyzers = item.get("analyzers")
+        result.append({
+            "reason": str(item.get("reason") or item.get("reason_code") or "")[:64],
+            "phase": str(item.get("phase") or "")[:64],
+            "path": str(item.get("path") or "")[:MAX_PATH],
+            "analyzers": ([str(name)[:80] for name in raw_analyzers
+                           if isinstance(name, str)][:8]
+                          if isinstance(raw_analyzers, list) else []),
+            "limits": dict(list(limits.items())[:8]),
+        })
+    return result[:20]
+
+
+def _scan_analyzers(raw: dict[str, Any],
+                    completeness: dict[str, Any]) -> list[dict[str, Any]]:
+    """Keep per-analyzer work counts so a degraded analyzer is visible."""
+    if not isinstance(raw, dict):
+        raw = {}
+    rows = raw.get("analyzers")
+    if not isinstance(rows, list):
+        rows = completeness.get("analyzer_statuses")
+    result: list[dict[str, Any]] = []
+    for item in rows if isinstance(rows, list) else []:
+        if not isinstance(item, dict):
+            continue
+        result.append({
+            "id": str(item.get("analyzer_id") or item.get("id") or "")[:80],
+            "status": str(item.get("status") or "")[:32],
+            "planned": _scan_count(item.get("planned_work", item.get("planned"))),
+            "completed": _scan_count(item.get("completed")),
+            "partial": _scan_count(item.get("partial")),
+            "skipped": _scan_count(item.get("skipped")),
+            "failed": _scan_count(item.get("failed")),
+        })
+    return result[:50]
+
+
 def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
     """Normalize a SkillSpector (or scanner-wrapper) report into one shape."""
     assessment = raw.get("risk_assessment") if isinstance(raw, dict) else None
@@ -414,6 +473,8 @@ def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
         "completeness_status": completeness_status,
         "coverage_percent": coverage if isinstance(coverage, (int, float)) else None,
         "limitations": limitations[:10],
+        "exceptions": _scan_exceptions(raw, completeness),
+        "analyzers": _scan_analyzers(raw, completeness),
         "risk_score": risk_score,
         "severity": severity,
         "safe_to_install": bool(safe),

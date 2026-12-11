@@ -415,7 +415,10 @@ set. The optional isolated container lives in `deploy/scanner` and is wired into
 `deploy/compose.yaml`; it runs pinned `skillspector` with `--no-llm`, has no
 published port and no network beyond the internal scanner network. A configured
 scanner is authoritative: if it is down, uploads are stored as `failed` rather
-than silently falling back.
+than silently falling back. The scan report keeps SkillSpector's per-analyzer
+work counts and the ledger reason for every partial work item (`RUNTIME_LIMIT`,
+`READ_ERROR`, …) with the observed and limit values, so a degraded analyzer is
+distinguishable from an outage.
 
 When attribution is missing and `TRACKER_ATTRIBUTION_MODE=warn`, the gateway
 injects a compact setup skill once per session/device/IP per hour and adds

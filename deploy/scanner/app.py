@@ -65,6 +65,10 @@ def _root(folder: Path) -> Path:
     return folder
 
 
+def _count(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
 def _parse(report: dict[str, Any]) -> dict[str, Any]:
     assessment = report.get("risk_assessment")
     assessment = assessment if isinstance(assessment, dict) else {}
@@ -106,6 +110,41 @@ def _parse(report: dict[str, Any]) -> dict[str, Any]:
         limitations = completeness.get("notices")
     limitations = ([str(item)[:300] for item in limitations if isinstance(item, str)]
                    if isinstance(limitations, list) else [])
+    raw_exceptions = completeness.get("ledger_exceptions")
+    exceptions = []
+    for item in raw_exceptions if isinstance(raw_exceptions, list) else []:
+        if not isinstance(item, dict):
+            continue
+        raw_limits = item.get("limits")
+        limits = ({
+            str(name)[:40]: value
+            for name, value in raw_limits.items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        } if isinstance(raw_limits, dict) else {})
+        raw_analyzers = item.get("analyzers")
+        exceptions.append({
+            "reason": str(first(item.get("reason_code"), item.get("reason"), ""))[:64],
+            "phase": str(first(item.get("phase"), ""))[:64],
+            "path": str(first(item.get("path"), ""))[:200],
+            "analyzers": ([str(name)[:80] for name in raw_analyzers
+                           if isinstance(name, str)][:8]
+                          if isinstance(raw_analyzers, list) else []),
+            "limits": dict(list(limits.items())[:8]),
+        })
+    raw_statuses = completeness.get("analyzer_statuses")
+    analyzers = []
+    for item in raw_statuses if isinstance(raw_statuses, list) else []:
+        if not isinstance(item, dict):
+            continue
+        analyzers.append({
+            "id": str(first(item.get("analyzer_id"), item.get("id"), ""))[:80],
+            "status": str(first(item.get("status"), ""))[:32],
+            "planned": _count(item.get("planned_work")),
+            "completed": _count(item.get("completed")),
+            "partial": _count(item.get("partial")),
+            "skipped": _count(item.get("skipped")),
+            "failed": _count(item.get("failed")),
+        })
     safe = first(report.get("safe_to_install"), assessment.get("safe_to_install"))
     if safe is None:
         safe = score <= 20 and severity not in {"high", "critical"}
@@ -142,6 +181,8 @@ def _parse(report: dict[str, Any]) -> dict[str, Any]:
         "completeness_status": completeness_status,
         "coverage_percent": coverage if isinstance(coverage, (int, float)) else None,
         "limitations": limitations[:10],
+        "exceptions": exceptions[:20],
+        "analyzers": analyzers[:50],
         "risk_score": score,
         "severity": severity,
         "safe_to_install": bool(safe),

@@ -314,9 +314,25 @@ export async function render(host, ctx) {
   bindTokens(host, ctx);
 }
 
+function limitText(limits) {
+  if (!limits || typeof limits !== "object") return "—";
+  const parts = Object.entries(limits).map(([key, value]) => `${key}=${value}`);
+  return parts.length ? parts.join(", ") : "—";
+}
+
 function scanReport(version) {
   const report = version.scan_report || {};
   const issues = Array.isArray(report.issues) ? report.issues : [];
+  const analyzers = Array.isArray(report.analyzers) ? report.analyzers : [];
+  const degraded = analyzers.filter((row) =>
+    row.status && row.status !== "completed" && row.status !== "not_applicable");
+  const exceptions = Array.isArray(report.exceptions) ? report.exceptions : [];
+  const exceptionRows = exceptions.map((row) => [
+    esc(row.reason || "—"),
+    esc(row.path || "—"),
+    esc((row.analyzers || []).join(", ") || "—"),
+    esc(limitText(row.limits)),
+  ]);
   const issueRows = issues.map((issue) => [
     esc(issue.severity || "—"),
     `${esc(issue.id || "—")}${issue.count > 1 ? ` ×${issue.count}` : ""}`,
@@ -342,6 +358,16 @@ function scanReport(version) {
     ${Array.isArray(report.limitations) && report.limitations.length
       ? `<ul class="muted">${report.limitations.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`
       : ""}
+    ${degraded.length
+      ? `<p class="muted">Degraded analyzers: ${degraded.map((row) =>
+        `${esc(row.id || "?")} (${esc(row.status)}${row.partial ? `, ${integer(row.partial)} partial` : ""})`
+      ).join(" · ")}</p>`
+      : ""}
+    ${exceptionRows.length ? table({
+      columns: [{ label: "Reason" }, { label: "File" }, { label: "Analyzer" }, { label: "Limit" }],
+      rows: exceptionRows,
+      compact: true,
+    }).html : ""}
     ${issueRows.length ? table({
       columns: [{ label: "Severity" }, { label: "Rule" }, { label: "Message" }, { label: "File" }],
       rows: issueRows,

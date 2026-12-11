@@ -494,7 +494,10 @@ network only). Point it at a stable DNS alias — a Compose service name, or a
 Dokploy Swarm network alias — never at a container ID, because names change on
 every deploy. A configured scanner is authoritative: if it is down, the version
 is `failed`; the built-in deterministic rules are used only when no scanner is
-configured. Every new hash is scanned again.
+configured. Every new hash is scanned again. The report keeps SkillSpector's
+per-analyzer work counts and the ledger reason for each partial work item
+(`RUNTIME_LIMIT`, `READ_ERROR`, …) with observed and limit values, so a degraded
+analyzer is distinguishable from an unreachable one.
 
 The public catalog is active-versions-only:
 

@@ -130,6 +130,37 @@ def test_scanner_parse_reads_nested_location_and_completeness():
     assert issue["category"] == "credential_access"
 
 
+def test_scanner_parse_keeps_ledger_details():
+    scanner = _load_scanner()
+    report = scanner._parse({
+        "execution_successful": True,
+        "analysis_completeness": {
+            "is_complete": False, "status": "partial", "coverage_percent": 77.3,
+            "ledger_exceptions": [{
+                "reason_code": "RUNTIME_LIMIT", "phase": "analysis",
+                "path": "validate-findings.cjs",
+                "analyzers": ["static_patterns_tool_misuse"],
+                "limits": {"observed_seconds": 0.25, "limit_seconds": 0.25},
+            }],
+            "analyzer_statuses": [{
+                "analyzer_id": "static_patterns_tool_misuse", "status": "degraded",
+                "planned_work": 3, "completed": 2, "partial": 1,
+                "skipped": 0, "failed": 0,
+            }],
+        },
+    })
+    assert report["completeness_status"] == "partial"
+    assert report["exceptions"] == [{
+        "reason": "RUNTIME_LIMIT", "phase": "analysis",
+        "path": "validate-findings.cjs",
+        "analyzers": ["static_patterns_tool_misuse"],
+        "limits": {"observed_seconds": 0.25, "limit_seconds": 0.25},
+    }]
+    assert report["analyzers"][0]["id"] == "static_patterns_tool_misuse"
+    assert report["analyzers"][0]["status"] == "degraded"
+    assert report["analyzers"][0]["partial"] == 1
+
+
 def test_scanner_safe_extract_rejects_traversal(tmp_path):
     scanner = _load_scanner()
     buffer = io.BytesIO()

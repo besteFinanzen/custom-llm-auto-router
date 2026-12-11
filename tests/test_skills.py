@@ -132,6 +132,42 @@ def test_normalize_scan_keeps_partial_coverage_details():
     assert skills.partial_coverage(report) is True
 
 
+def test_normalize_scan_keeps_ledger_details():
+    report = skills.normalize_scan({
+        "execution_successful": True,
+        "exceptions": [{
+            "reason": "RUNTIME_LIMIT", "phase": "analysis",
+            "path": "validate-findings.cjs",
+            "analyzers": ["static_patterns_tool_misuse"],
+            "limits": {"observed_seconds": 0.25, "limit_seconds": 0.25},
+        }],
+        "analyzers": [{
+            "id": "static_patterns_tool_misuse", "status": "degraded",
+            "planned": 3, "completed": 2, "partial": 1, "skipped": 0, "failed": 0,
+        }],
+    })
+    assert report["exceptions"][0]["reason"] == "RUNTIME_LIMIT"
+    assert report["exceptions"][0]["limits"]["observed_seconds"] == 0.25
+    assert report["analyzers"][0]["status"] == "degraded"
+    assert report["analyzers"][0]["partial"] == 1
+
+
+def test_normalize_scan_reads_ledger_from_analysis_completeness():
+    report = skills.normalize_scan({
+        "execution_successful": True,
+        "analysis_completeness": {
+            "is_complete": False, "status": "partial",
+            "ledger_exceptions": [{"reason_code": "RUNTIME_LIMIT",
+                                   "path": "SKILL.md", "analyzers": ["static_yara"]}],
+            "analyzer_statuses": [{"analyzer_id": "static_yara", "status": "degraded",
+                                   "planned_work": 2, "completed": 1, "partial": 1}],
+        },
+    })
+    assert report["exceptions"][0]["reason"] == "RUNTIME_LIMIT"
+    assert report["analyzers"][0]["id"] == "static_yara"
+    assert report["analyzers"][0]["planned"] == 2
+
+
 def test_build_index_and_bootstrap_render():
     index = skills.build_index([
         {"id": "demo-skill", "version": "v1", "description": "Demo",

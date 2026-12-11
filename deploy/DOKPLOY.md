@@ -242,7 +242,15 @@ domain and no published port.
    SCANNER_TOKEN=<openssl rand -hex 32>
    SKILLSPECTOR_VERSION=2.13.8
    SCAN_TIMEOUT_SECONDS=110
+   # Optional analyzer budgets, in seconds. Raise SCAN_TIMEOUT_SECONDS above
+   # SKILLSPECTOR_MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT before changing it.
+   # SKILLSPECTOR_MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT=300
+   # SKILLSPECTOR_MAX_WORKFLOW_SECONDS=1080
    ```
+
+   These cover per-file and whole-workflow time. SkillSpector's per-pattern
+   regex allowance (0.25 s) and reference budgets are hard-coded in 2.13.8, so
+   a `RUNTIME_LIMIT` on a single dense regex cannot be raised by environment.
 
    Do not attach a domain and do not publish ports. Under **Advanced →
    Networks** attach only `skills-internal` (detach `dokploy-network`). Where
@@ -257,6 +265,9 @@ domain and no published port.
    SKILLS_SCANNER_TOKEN=<same value as SCANNER_TOKEN>
    SKILLS_SCANNER_TIMEOUT=120
    ```
+
+   Keep the app timeout slightly above the scanner's `SCAN_TIMEOUT_SECONDS`;
+   otherwise the app gives up while the scanner is still working.
 
    `skills-scanner` is the alias from step 3, not an application or container
    name, and never `localhost` (loopback points at the app container itself).
