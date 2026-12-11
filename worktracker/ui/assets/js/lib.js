@@ -312,6 +312,19 @@ export function spendPath(extra = {}) {
   return `/spend${qs(extra)}`;
 }
 
+// Keep exactly one attention badge on the Live nav item. loadSidebar runs on a
+// timer and after reloads, so appending blindly leaves a stack of "1"s.
+export function syncNavCount(root, count) {
+  const item = root && root.querySelector
+    ? root.querySelector('.nav-item[href="/live"]')
+    : null;
+  if (!item) return;
+  for (const badge of item.querySelectorAll(".nav-count")) badge.remove();
+  if (count > 0) {
+    item.insertAdjacentHTML("beforeend", `<span class="nav-count">${Number(count)}</span>`);
+  }
+}
+
 export function modelPath(model, extra = {}) {
   return `/models${qs({ model, ...extra })}`;
 }

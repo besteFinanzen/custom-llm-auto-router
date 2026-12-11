@@ -2,6 +2,7 @@ import { api } from "./api.js";
 import { startRouter, onRoute, navigate, currentLocation } from "./router.js";
 import {
   parseQuery, readRange, shortKey, qs, usd, pct, projectPath, esc, html as htmlTag,
+  syncNavCount,
 } from "./lib.js";
 import { empty, errorBox, pageHead, toast } from "./ui.js";
 import * as home from "./views/home.js";
@@ -197,12 +198,7 @@ async function loadSidebar() {
         <span class="right">${monthPct != null ? `${pct(monthPct)} of budget` : "no budget"}</span>
       </div>
     </a>`;
-    const badge = document.querySelector(".nav-item.active .nav-count");
-    if (badge) badge.remove();
-    if (report.items && report.items.length) {
-      const liveItem = document.querySelector('.nav-item[href="/live"]');
-      if (liveItem) liveItem.insertAdjacentHTML("beforeend", `<span class="nav-count">${report.items.length}</span>`);
-    }
+    syncNavCount(document, report.items ? report.items.length : 0);
   } catch {
     foot.innerHTML = "";
   }

@@ -420,7 +420,7 @@ table.tbl { width: 100%; border-collapse: separate; border-spacing: 0; font-size
 .alert .a-value { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; }
 
 /* tabs */
-.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-bottom: 16px; overflow-x: auto; }
+.tabs { display: flex; flex-wrap: wrap; gap: 2px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
 .tabs a {
   padding: 9px 13px; color: var(--muted); font-size: 12.5px; font-weight: 550;
   border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap;

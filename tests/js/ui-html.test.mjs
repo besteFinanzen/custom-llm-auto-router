@@ -70,6 +70,32 @@ function findAll(root, predicate) {
   return found;
 }
 
+test("syncNavCount replaces the Live badge instead of stacking", () => {
+  let badges = [];
+  const item = {
+    querySelectorAll: () => badges.slice(),
+    insertAdjacentHTML: (_position, html) => {
+      const badge = {
+        html,
+        remove() { badges = badges.filter((candidate) => candidate !== badge); },
+      };
+      badges.push(badge);
+    },
+  };
+  const root = {
+    querySelector: (selector) => (selector === '.nav-item[href="/live"]' ? item : null),
+  };
+
+  lib.syncNavCount(root, 1);
+  lib.syncNavCount(root, 1);
+  lib.syncNavCount(root, 2);
+  assert.equal(badges.length, 1);
+  assert.match(badges[0].html, />2<\/span>/);
+
+  lib.syncNavCount(root, 0);
+  assert.equal(badges.length, 0);
+});
+
 test("esc escapes every HTML-significant character", () => {
   assert.equal(lib.esc(IMG_PAYLOAD),
     "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;");
