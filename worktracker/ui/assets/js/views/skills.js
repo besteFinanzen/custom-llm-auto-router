@@ -69,6 +69,7 @@ function openUpload(ctx, data) {
           const archive = dialog.querySelector("#skill-archive");
           const markdown = dialog.querySelector("#skill-markdown").value || "";
           if (!id) { toast("Skill ID is required", "bad"); return false; }
+          toast("Uploading and scanning — this can take up to a minute", "");
           let result = null;
           try {
             if (!folder.files.length && !archive.files.length && markdown.trim()) {
@@ -334,6 +335,10 @@ function scanReport(version) {
       ${report.coverage_percent !== null && report.coverage_percent !== undefined
         ? ` · coverage: ${report.coverage_percent}%` : ""}
       · safe_to_install: ${report.safe_to_install === undefined ? "unknown" : String(report.safe_to_install)}</p>
+    ${report.completeness_status === "partial"
+      ? `<p class="muted">Partial coverage: the scan ran but did not inspect every artifact.
+        Review the limits below, then <strong>Force activate</strong> to accept the incomplete result.</p>`
+      : ""}
     ${Array.isArray(report.limitations) && report.limitations.length
       ? `<ul class="muted">${report.limitations.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`
       : ""}
@@ -468,10 +473,11 @@ async function sendActivate(id, version, reason, ctx, force = false) {
 }
 
 async function rescan(id, version, ctx) {
+  toast("Scan started — this can take up to a minute", "");
   try {
     const result = await api.post(
       `/skills/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}/scan`, {});
-    toast("Rescanned", "good");
+    toast("Rescan finished", "good");
     await ctx.reload();
     if (result && result.version) openReport(result.version);
   } catch (error) {
