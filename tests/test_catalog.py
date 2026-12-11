@@ -1,5 +1,12 @@
 """Provider catalog activation and authentication tests."""
-from catalog import ROOT, Catalog, Provider
+from catalog import ROOT, Catalog, Provider, normalize_data_policy
+
+
+def test_data_policy_maps_yaml_booleans():
+    assert normalize_data_policy(False) == "no"
+    assert normalize_data_policy(True) == "yes"
+    assert normalize_data_policy(" NO ") == "no"
+    assert normalize_data_policy("maybe") == "unknown"
 
 
 def test_provider_stream_usage_defaults_true_and_can_be_disabled():
@@ -23,3 +30,21 @@ def test_google_provider_uses_gemini_api_key(monkeypatch):
     assert enabled.enabled is True
     assert enabled.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
     assert enabled.auth_headers() == {"Authorization": "Bearer test-google-key"}
+
+
+def test_saia_provider_uses_gwdg_key_and_free_tier(monkeypatch):
+    monkeypatch.delenv("SAIA_API_KEY", raising=False)
+    disabled = Catalog.load(ROOT / "catalog.yaml").providers["saia"]
+
+    assert disabled.enabled is False
+    assert disabled.api_key_env == "SAIA_API_KEY"
+    assert disabled.base_url == "https://saia.gwdg.de/v1"
+    assert disabled.trains_on_data == "unknown"
+    assert disabled.balance == {"type": "rate_only", "daily_requests": 800}
+    assert disabled.auth_headers() == {}
+
+    monkeypatch.setenv("SAIA_API_KEY", "test-saia-key")
+    enabled = Catalog.load(ROOT / "catalog.yaml").providers["saia"]
+
+    assert enabled.enabled is True
+    assert enabled.auth_headers() == {"Authorization": "Bearer test-saia-key"}

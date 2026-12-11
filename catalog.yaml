@@ -83,6 +83,24 @@ providers:
       type: budget               # no known balance API -> budget accounting
       daily_tokens: 50000000     # seed cap (input+output), tune to your quota
 
+  saia:
+    base_url: https://saia.gwdg.de/v1
+    api_key_env: SAIA_API_KEY
+    # Locally hosted open-weight models are documented as not used for training,
+    # but the same endpoint can serve external commercial models under their own
+    # terms, so keep the provider-level declaration at the safe default.
+    trains_on_data: unknown
+    # Free academic allocation: locally hosted open-weight models bill no real
+    # spend, so keep the catalog price (zero) even if the gateway reports a
+    # nominal usage.cost. If your institution also enables external commercial
+    # models on this endpoint, pin their prices or disable them — the zero
+    # discovery default would otherwise treat them as free.
+    trust_reported_cost: false
+    discovery: {default_cost_in: 0, default_cost_out: 0, default_context: 131072}
+    balance:
+      type: rate_only
+      daily_requests: 800        # documented free tier: 1/s, 400/h, 800/day
+
   opencode:
     enabled: true
     base_url: https://opencode.ai/inference/openai/v1

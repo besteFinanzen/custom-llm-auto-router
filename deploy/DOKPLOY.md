@@ -30,10 +30,10 @@ PORT=4141
 ```
 
 Also configure the provider keys used by `catalog.yaml`, such as
-`OPENROUTER_API_KEY`, `E_INFRA_API_KEY`, `OPENCODE_API_KEY`, `DEEPSEEK_API_KEY`,
-and `GEMINI_API_KEY`. Only configured providers are enabled. `AA_API_KEY` is
-optional for scheduled rank refreshes; rank/discovery snapshots are persisted
-separately.
+`OPENROUTER_API_KEY`, `E_INFRA_API_KEY`, `SAIA_API_KEY`, `OPENCODE_API_KEY`,
+`DEEPSEEK_API_KEY`, and `GEMINI_API_KEY`. Only configured providers are enabled.
+`AA_API_KEY` is optional for scheduled rank refreshes; rank/discovery snapshots
+are persisted separately.
 
 Provider keys can also be added in **Models → Providers** in the tracker. They
 are encrypted at rest and never returned by the API. To enable that flow, mount a

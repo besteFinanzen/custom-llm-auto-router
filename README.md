@@ -14,7 +14,7 @@ OpenCode ──► router/low|medium|high|orchestrator|coder
           ranks  ← Artificial Analysis + opencode.ai/data + models.dev (daily)
           state  ← 429 cooldowns, token/request budgets, balance cache
               ▼
-        e-Infra · OpenCode free · OpenRouter · DeepSeek · Google AI
+        e-Infra · SAIA · OpenCode free · OpenRouter · DeepSeek · Google AI
 ```
 
 ## Quick start
@@ -536,6 +536,7 @@ source.
 | Provider | Mechanism |
 |---|---|
 | e-Infra | no known API → local daily token budget (`budget.daily_tokens`). Its free key also caps **parallel** requests (currently 4); the router learns the cap from the 429 body, queues excess preset work, and skips a saturated model for explicit requests instead of cooling it down for the full upstream `Retry-After`. |
+| SAIA (GWDG) | free academic tier with documented rate limits (1/s, 400/h, 800/day) → local daily request cap (`rate_only.daily_requests`); upstream 429s still cooldown/failover. |
 | OpenCode | local daily request cap (`rate_only.daily_requests`); key required even for free models. Free models also have an undisclosed upstream quota (`Retry-After` on 429); paid models use the per-model prices published by `/models`. |
 | OpenRouter | `GET /auth/key` credits check (+ price data from models.dev) |
 | DeepSeek | `GET /user/balance` real balance check (`min_balance`) |

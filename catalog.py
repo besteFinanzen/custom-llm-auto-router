@@ -62,8 +62,14 @@ def normalize_data_policy(value: object) -> str:
 
     Only an explicit ``no`` counts as safe for the "no training data" routing
     switch; anything missing or unrecognized is treated as ``unknown`` so a
-    typo can never silently opt a provider into the safe set.
+    typo can never silently opt a provider into the safe set. YAML parses the
+    bare words ``no``/``yes`` as booleans, so map those back before the text
+    check; otherwise a documented ``trains_on_data: no`` would read ``unknown``.
     """
+    if value is False:
+        return "no"
+    if value is True:
+        return "yes"
     text = str(value or "").strip().lower()
     return text if text in DATA_POLICY_VALUES else "unknown"
 
