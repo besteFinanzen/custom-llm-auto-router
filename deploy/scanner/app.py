@@ -96,6 +96,16 @@ def _parse(report: dict[str, Any]) -> dict[str, Any]:
                                     report.get("execution_successful", True))
     if isinstance(complete, str):
         complete = complete.lower() in {"true", "1", "yes", "complete"}
+    execution_successful = report.get("execution_successful",
+                                      completeness.get("execution_successful", True))
+    completeness_status = str(completeness.get("status")
+                              or completeness.get("scan_status") or "").lower()
+    coverage = completeness.get("coverage_percent", completeness.get("coveragePercent"))
+    limitations = completeness.get("limitations")
+    if not isinstance(limitations, list):
+        limitations = completeness.get("notices")
+    limitations = ([str(item)[:300] for item in limitations if isinstance(item, str)]
+                   if isinstance(limitations, list) else [])
     safe = first(report.get("safe_to_install"), assessment.get("safe_to_install"))
     if safe is None:
         safe = score <= 20 and severity not in {"high", "critical"}
@@ -128,6 +138,10 @@ def _parse(report: dict[str, Any]) -> dict[str, Any]:
         "engine": "skillspector",
         "scanner_version": SCANNER_VERSION,
         "complete": bool(complete),
+        "execution_successful": bool(execution_successful),
+        "completeness_status": completeness_status,
+        "coverage_percent": coverage if isinstance(coverage, (int, float)) else None,
+        "limitations": limitations[:10],
         "risk_score": score,
         "severity": severity,
         "safe_to_install": bool(safe),

@@ -88,8 +88,11 @@ backup.
   supply-chain checks, and never mount the Docker socket or the app's data
   volume into it. A configured scanner fails closed, so an outage blocks new
   activations rather than degrading to the built-in rules.
-- Activating a `blocked` version (`force` plus a typed reason) and overriding a
-  `quarantined` one are the only bypasses, both recorded in the skill audit log
-  with actor and reason. Review that log before promising a version to clients;
-  static scanners produce false positives on documentation that merely mentions
-  credential paths or shell patterns, so check the rule, file and line first.
+- Activating a `blocked` version (`force` plus a typed reason), overriding a
+  `quarantined` one, and force-activating a `failed` version whose scan ran but
+  reported partial coverage are the only bypasses, all recorded in the skill
+  audit log with actor and reason. A scan that never completed (unreachable,
+  timeout, crashed engine) stays unactivatable. Review that log before promising
+  a version to clients; static scanners produce false positives on documentation
+  that merely mentions credential paths or shell patterns, so check the rule,
+  file and line first.

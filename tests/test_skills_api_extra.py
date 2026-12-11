@@ -149,6 +149,36 @@ def test_failed_version_cannot_be_forced(api, app):
     assert "failed" in response.text
 
 
+def test_partially_scanned_version_can_be_forced(api, app):
+    version = _folder(api, "partial-skill").json()["version"]["version"]
+    report = {"complete": False, "execution_successful": True,
+              "completeness_status": "partial", "risk_score": 0, "severity": "none",
+              "issues": []}
+    assert app.state.wt_store.skill_set_scan(
+        "partial-skill", version, report)["status"] == "failed"
+    url = "/worktracker/api/skills/partial-skill/activate"
+    assert api.post(url, json={"version": version, "force": True},
+                    headers=ADMIN).status_code == 400
+    assert api.post(url, json={"version": version, "reason": "reviewed docs",
+                               "force": True}, headers=ADMIN).status_code == 200
+    detail = api.get("/worktracker/api/skills/partial-skill", headers=ADMIN).json()
+    assert detail["active_version"] == version
+    event = detail["audit"][0]
+    assert event["detail"]["incomplete"] is True
+    assert event["detail"]["forced"] is True
+
+
+def test_partial_scan_without_execution_cannot_be_forced(api, app):
+    version = _folder(api, "broken-skill").json()["version"]["version"]
+    report = {"complete": False, "execution_successful": False,
+              "completeness_status": "failed", "risk_score": 0, "issues": []}
+    app.state.wt_store.skill_set_scan("broken-skill", version, report)
+    response = api.post("/worktracker/api/skills/broken-skill/activate",
+                        json={"version": version, "reason": "x", "force": True},
+                        headers=ADMIN)
+    assert response.status_code == 400
+
+
 def test_audit_catalog_settings_and_archive_flow(api):
     version = _folder(api).json()["version"]["version"]
     _folder(api, "other-skill")

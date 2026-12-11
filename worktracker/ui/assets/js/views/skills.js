@@ -330,7 +330,13 @@ function scanReport(version) {
     </div>
     ${version.scan_error ? `<p class="muted">${esc(version.scan_error)}</p>` : ""}
     <p class="muted">complete: ${report.complete === undefined ? "unknown" : String(report.complete)}
+      ${report.completeness_status ? ` · status: ${esc(report.completeness_status)}` : ""}
+      ${report.coverage_percent !== null && report.coverage_percent !== undefined
+        ? ` · coverage: ${report.coverage_percent}%` : ""}
       · safe_to_install: ${report.safe_to_install === undefined ? "unknown" : String(report.safe_to_install)}</p>
+    ${Array.isArray(report.limitations) && report.limitations.length
+      ? `<ul class="muted">${report.limitations.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`
+      : ""}
     ${issueRows.length ? table({
       columns: [{ label: "Severity" }, { label: "Rule" }, { label: "Message" }, { label: "File" }],
       rows: issueRows,
@@ -413,13 +419,23 @@ async function activate(id, version, ctx) {
   if (ok) await sendActivate(id, version.version, "", ctx);
 }
 
+function partialCoverage(version) {
+  const report = version.scan_report || {};
+  if ((report.completeness_status || "") === "partial") return true;
+  return report.complete === false && report.execution_successful === true;
+}
+
 async function forceActivate(id, version, ctx) {
   const report = version.scan_report || {};
+  const partial = version.status === "failed";
   const reason = await new Promise((resolve) => {
     modal({
-      title: "Force activate blocked version",
+      title: partial ? "Force activate partially scanned version"
+        : "Force activate blocked version",
       subtitle: `${short(version.version)} · risk ${report.risk_score ?? "?"} · ${report.engine || "scanner"}`,
-      body: htmlTag`<p class="muted">The scanner blocked this version. Activating it serves
+      body: htmlTag`<p class="muted">${partial
+        ? "The scan finished but did not inspect every referenced artifact, so the risk score is incomplete."
+        : "The scanner blocked this version."} Activating it serves
         this content to every client that reads the catalog. The reason is written to the
         audit log.</p>
         <label class="field"><span class="label">Reason (required)</span>
@@ -477,6 +493,8 @@ async function renderDetail(host, ctx, id) {
   const versions = data.versions || [];
   const versionRows = versions.map((version) => {
     const active = version.version === data.active_version;
+    const forceable = version.status === "blocked"
+      || (version.status === "failed" && partialCoverage(version));
     const blocked = version.status === "blocked" || version.status === "failed";
     return [
       `<code>${esc(short(version.version))}</code>${active ? ` ${pill("active", "good")}` : ""}`,
@@ -488,7 +506,7 @@ async function renderDetail(host, ctx, id) {
         <button class="btn sm" data-action="files" data-version="${attr(version.version)}">Files</button>
         <button class="btn sm" data-action="report" data-version="${attr(version.version)}">Report</button>
         <button class="btn sm" data-action="rescan" data-version="${attr(version.version)}">Rescan</button>
-        ${active ? "" : (version.status === "blocked"
+        ${active ? "" : (forceable
           ? `<button class="btn sm danger" data-action="force"
             data-version="${attr(version.version)}">Force activate</button>`
           : `<button class="btn sm primary" data-action="activate"

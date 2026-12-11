@@ -57,9 +57,11 @@ detailed map.
   `<TRACKER_REMOTE_URL>/worktracker/api/usage` and checks
   `<TRACKER_REMOTE_URL>/worktracker/api/budget/check`.
 - **Skill gate**: `clean` activates, `quarantined` needs an audited reason,
-  `blocked` needs `force` plus an audited reason, `failed` never activates. The
-  catalog `version` is the content hash and must change whenever bytes change. A
-  configured scanner is authoritative and fails closed; never fall back silently.
+  `blocked` needs `force` plus an audited reason, `failed` needs `force` plus a
+  reason only when the scan ran but coverage was partial; a scan that never
+  completed never activates. The catalog `version` is the content hash and must
+  change whenever bytes change. A configured scanner is authoritative and fails
+  closed; never fall back silently.
 
 ## Project agent roster
 

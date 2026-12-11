@@ -485,7 +485,8 @@ Scanning happens inline before a version can be activated:
 | `clean` | complete, score ≤ 20, no high/critical | allowed |
 | `quarantined` | 21–50 or any high finding | allowed only with an audited reason |
 | `blocked` | ≥ 51, critical, or a hard rule | allowed only with `force` plus an audited reason |
-| `failed` | scanner unreachable, timeout, incomplete | never |
+| `failed` | scanner unreachable, timeout, or execution failed | never |
+| `failed` | scan ran but coverage was partial | allowed only with `force` plus an audited reason |
 
 `SKILLS_SCANNER_URL` selects the external container in `deploy/scanner`
 (pinned `skillspector`, static `--no-llm` scan, token-authenticated, internal

@@ -3661,22 +3661,27 @@ class TrackerStore:
             raise KeyError(f"version {version!r} not found for skill {skill_id!r}")
         status = str(row.get("status") or "pending")
         has_reason = bool(reason.strip())
+        report = row.get("scan_report") or {}
+        partial = status in skills.PARTIAL and skills.partial_coverage(report)
         allowed = (
             status in skills.ACTIVATABLE
             or (status in skills.OVERRIDABLE and has_reason)
             or (status in skills.FORCEABLE and force and has_reason)
+            or (partial and force and has_reason)
         )
         if not allowed:
             raise skills.SkillError(
                 f"version {version[:12]} is {status}; clean versions activate directly, "
                 "quarantined versions need an override reason, blocked versions need "
-                "force plus a reason, and failed versions cannot be activated")
+                "force plus a reason, and failed versions need force plus a reason only "
+                "when the scan ran but could not inspect every file")
         self._execute(
             """UPDATE skills SET active_version = %s, status = 'active', updated_at = now()
                 WHERE id = %s""", (version, skill_id))
         self._skill_audit(actor, "skill.activate", skill_id, version,
                           {"override": status != "clean",
-                           "forced": status in skills.FORCEABLE,
+                           "forced": status in skills.FORCEABLE or partial,
+                           "incomplete": partial,
                            "reason": reason[:500]})
         return self.skill_get(skill_id) or {}
 

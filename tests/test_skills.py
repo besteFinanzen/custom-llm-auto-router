@@ -116,6 +116,22 @@ def test_normalize_scan_merges_repeated_findings():
     assert report["issues"][0]["path"] == "SKILL.md"
 
 
+def test_normalize_scan_keeps_partial_coverage_details():
+    report = skills.normalize_scan({
+        "analysis_completeness": {"is_complete": False, "status": "partial",
+                                  "coverage_percent": 82.5,
+                                  "limitations": ["Reference deadline exceeded"]},
+        "execution_successful": True,
+        "findings": [],
+    })
+    assert report["complete"] is False
+    assert report["execution_successful"] is True
+    assert report["completeness_status"] == "partial"
+    assert report["coverage_percent"] == 82.5
+    assert report["limitations"] == ["Reference deadline exceeded"]
+    assert skills.partial_coverage(report) is True
+
+
 def test_build_index_and_bootstrap_render():
     index = skills.build_index([
         {"id": "demo-skill", "version": "v1", "description": "Demo",

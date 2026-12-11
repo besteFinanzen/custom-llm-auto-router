@@ -389,6 +389,20 @@ def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
             "is_complete", raw.get("execution_successful", True) if isinstance(raw, dict)
             else False)
     complete = bool(complete)
+    execution_successful = raw.get("execution_successful") if isinstance(raw, dict) else None
+    if execution_successful is None:
+        execution_successful = completeness.get("execution_successful", True)
+    completeness_status = str(
+        (raw.get("completeness_status") if isinstance(raw, dict) else "")
+        or completeness.get("status") or "").lower()
+    coverage = raw.get("coverage_percent") if isinstance(raw, dict) else None
+    if coverage is None:
+        coverage = completeness.get("coverage_percent", completeness.get("coveragePercent"))
+    limitations = raw.get("limitations") if isinstance(raw, dict) else None
+    if not isinstance(limitations, list):
+        limitations = completeness.get("limitations")
+    limitations = ([str(item)[:300] for item in limitations if isinstance(item, str)]
+                   if isinstance(limitations, list) else [])
     safe = raw.get("safe_to_install") if isinstance(raw, dict) else None
     if safe is None:
         safe = risk_score <= 20 and _SEVERITY_RANK.get(severity, 0) < 3
@@ -396,6 +410,10 @@ def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
         "engine": str(raw.get("engine") or "skillspector"),
         "scanner_version": str(raw.get("scanner_version") or "")[:64],
         "complete": complete,
+        "execution_successful": bool(execution_successful),
+        "completeness_status": completeness_status,
+        "coverage_percent": coverage if isinstance(coverage, (int, float)) else None,
+        "limitations": limitations[:10],
         "risk_score": risk_score,
         "severity": severity,
         "safe_to_install": bool(safe),
@@ -419,6 +437,17 @@ def verdict(report: dict[str, Any]) -> str:
 ACTIVATABLE = frozenset({"clean"})
 OVERRIDABLE = frozenset({"quarantined"})
 FORCEABLE = frozenset({"blocked"})
+# A scan that ran but could not inspect every artifact is stored as `failed`.
+# It stays behind a force, while a scan that never ran cannot be overridden.
+PARTIAL = frozenset({"failed"})
+
+
+def partial_coverage(report: dict[str, Any]) -> bool:
+    """True when the scanner finished but reported incomplete coverage."""
+    if str(report.get("completeness_status") or "") == "partial":
+        return True
+    return (report.get("complete") is False
+            and report.get("execution_successful", False) is True)
 
 
 def scan_files(files: dict[str, str], *, scanner_url: str = "", scanner_token: str = "",
