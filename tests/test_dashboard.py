@@ -136,6 +136,7 @@ def test_assets_are_typed_and_path_traversal_is_blocked(spend_client):
     js = run(spend_client.get("/assets/js/app.js"))
     assert js.status_code == 200
     assert js.headers["content-type"].startswith("text/javascript")
+    assert js.headers["cache-control"] == "no-store"
     for path in ("/assets/../api.py", "/assets/%2e%2e/api.py", "/assets/js/../../api.py"):
         assert run(spend_client.get(path)).status_code == 404, path
     assert run(spend_client.get("/assets/missing.js")).status_code == 404

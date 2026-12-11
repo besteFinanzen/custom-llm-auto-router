@@ -30,6 +30,17 @@ function go(path, ctx) {
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
+function busy(button, label) {
+  if (!button) return () => {};
+  const previous = button.textContent;
+  button.disabled = true;
+  button.textContent = label;
+  return () => {
+    button.disabled = false;
+    button.textContent = previous;
+  };
+}
+
 function sourceHelp() {
   return `<div class="muted" style="font-size:12px;line-height:1.5">
     Folder uploads keep relative paths. Zip is handy for CI. The editor creates a single
@@ -69,6 +80,8 @@ function openUpload(ctx, data) {
           const archive = dialog.querySelector("#skill-archive");
           const markdown = dialog.querySelector("#skill-markdown").value || "";
           if (!id) { toast("Skill ID is required", "bad"); return false; }
+          const restore = busy(dialog.querySelector(".modal-foot .btn.primary"),
+            "Uploading…");
           toast("Uploading and scanning — this can take up to a minute", "");
           let result = null;
           try {
@@ -97,6 +110,8 @@ function openUpload(ctx, data) {
           } catch (error) {
             toast(error.message || "Upload failed", "bad");
             return false;
+          } finally {
+            restore();
           }
           return true;
         },
@@ -355,6 +370,10 @@ function scanReport(version) {
       ? `<p class="muted">Partial coverage: the scan ran but did not inspect every artifact.
         Review the limits below, then <strong>Force activate</strong> to accept the incomplete result.</p>`
       : ""}
+    ${report.completeness_status === "partial" && !exceptionRows.length && !degraded.length
+      ? `<p class="muted">This report has no analyzer details. <strong>Rescan</strong> the
+        version with the current scanner to see which limit fired.</p>`
+      : ""}
     ${Array.isArray(report.limitations) && report.limitations.length
       ? `<ul class="muted">${report.limitations.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`
       : ""}
@@ -498,7 +517,8 @@ async function sendActivate(id, version, reason, ctx, force = false) {
   }
 }
 
-async function rescan(id, version, ctx) {
+async function rescan(id, version, ctx, button) {
+  const restore = busy(button, "Scanning…");
   toast("Scan started — this can take up to a minute", "");
   try {
     const result = await api.post(
@@ -508,6 +528,8 @@ async function rescan(id, version, ctx) {
     if (result && result.version) openReport(result.version);
   } catch (error) {
     toast(error.message || "Rescan failed", "bad");
+  } finally {
+    restore();
   }
 }
 
@@ -589,7 +611,7 @@ async function renderDetail(host, ctx, id) {
       if (!version) return;
       if (button.dataset.action === "files") openFiles(data.id, version.version);
       if (button.dataset.action === "report") openReport(version);
-      if (button.dataset.action === "rescan") rescan(data.id, version.version, ctx);
+      if (button.dataset.action === "rescan") rescan(data.id, version.version, ctx, button);
       if (button.dataset.action === "activate") activate(data.id, version, ctx);
       if (button.dataset.action === "force") forceActivate(data.id, version, ctx);
     });

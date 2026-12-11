@@ -348,8 +348,11 @@ async def ui_asset(path: str):
     if root not in target.parents or not target.is_file():
         raise HTTPException(status_code=404, detail="asset not found")
     media = ASSET_TYPES.get(target.suffix, "application/octet-stream")
+    # The UI is a handful of small modules. `max-age=0, must-revalidate` is not
+    # enough behind a CDN that rewrites max-age (Cloudflare's Browser Cache TTL
+    # pinned the old modules for hours after a deploy), so do not store at all.
     return FileResponse(target, media_type=media,
-                        headers={"Cache-Control": "public, max-age=0, must-revalidate"})
+                        headers={"Cache-Control": "no-store"})
 
 
 @page.get("/worktracker", include_in_schema=False)

@@ -166,6 +166,12 @@ at creation. Use a `router`-scoped key as the OpenCode plugin's
 - Health (includes tracker status): `https://<domain>/healthz`
 - WakaTime-compatible API for the official VS Code extension: `https://<domain>/api/v1`
 
+If the domain sits behind Cloudflare, set **Caching → Browser Cache TTL** to
+*Respect Existing Headers*. Cloudflare otherwise rewrites the UI asset
+`max-age` to 4 hours, and a deploy can leave browsers running the previous
+JavaScript for hours (assets are served `no-store`; purge the cache once after
+upgrading past that change).
+
 ## 5. Work tracker: split deployment (APP_MODE=router | tracker)
 
 Run two Dokploy applications from the same image when the router and tracker must
