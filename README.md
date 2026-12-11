@@ -430,8 +430,10 @@ noisy reason cannot hide the one that degraded an analyzer.
 
 When attribution is missing and `TRACKER_ATTRIBUTION_MODE=warn`, the gateway
 injects a compact setup skill once per session/device/IP per hour and adds
-`x-worktracker-setup: required`. In `enforce` mode the same text is included in
-the `400` payload under `setup`. Clients can opt out with
+`x-worktracker-setup: required`. The text points at the bundled
+`worktracker-setup` skill, which completes the onboarding (router-tags plugin,
+git hook and WakaTime) when the client can load it. In `enforce` mode the same
+text is included in the `400` payload under `setup`. Clients can opt out with
 `x-oc-no-bootstrap: 1`.
 
 - Full reference: `docs/worktracker.md`

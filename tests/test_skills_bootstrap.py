@@ -71,3 +71,10 @@ def test_append_bootstrap_is_once_per_request():
     assert body["messages"][-1]["role"] == "system"
     assert _append_bootstrap(body, "Router setup required: again") is False
     assert _append_bootstrap({"input": "not chat"}, "x") is False
+
+
+def test_default_bootstrap_points_at_the_setup_skill():
+    text = skills.render_bootstrap("", router_url="https://tracker.example.com")
+    assert "worktracker-setup" in text
+    assert "WakaTime" in text
+    assert "post-commit" in text

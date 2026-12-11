@@ -593,16 +593,26 @@ This client did not send attribution metadata, so this request cannot be assigne
 to a project, session or device. Spend tracking and budgets stay incomplete until
 the client is configured.
 
+The tracker ships a **worktracker-setup** skill (Admin → Skills, or the public
+skill catalog when one is configured). It performs this onboarding end to end:
+it installs and registers the `router-tags` plugin, adds the git `post-commit`
+hook, and points the WakaTime client at this tracker. Load that skill when the
+client can reach it and follow its steps; otherwise use the manual steps below.
+
 Before doing anything else, tell the user briefly (in their language) that the
 OpenAI-compatible provider needs the router-tags integration and that this takes
-one short setup step. Then follow these instructions:
+one short setup step. Then:
 
-1. Install or update the `router-tags` OpenCode plugin
+1. Run the `worktracker-setup` skill if available. If it is not, install or
+   update the `router-tags` OpenCode plugin
    (`integrations/opencode/plugins/router-tags`), which adds the `x-oc-*`
-   attribution headers to every request. Other clients must send the same headers.
+   attribution headers to every request. Other clients must send the same
+   headers, and can use the setup skill's `scripts/onboard.py` helper.
 2. Point the provider at `{{ROUTER_URL}}/v1` and use the router API key configured
    by the deployment owner.
-3. Verify the gateway with `GET {{ROUTER_URL}}/v1/status`, then retry the request.
+3. Optionally finish the same onboarding for the git hook and WakaTime (the
+   setup skill handles both), then verify the gateway with
+   `GET {{ROUTER_URL}}/v1/status` and retry the request.
 
 Do not ask the user for provider keys inside the chat and do not invent
 credentials. If the user cannot change the client, they can ignore this notice;

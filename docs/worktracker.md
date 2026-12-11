@@ -545,8 +545,10 @@ When attribution fields are missing and the mode is `warn`, the gateway appends
 the active bootstrap skill (or built-in text) once per session/device/IP per
 `SKILLS_BOOTSTRAP_THROTTLE_SECONDS` for primary requests, adds
 `x-worktracker-setup: required` and `x-worktracker-bootstrap: <id>@<hash>`, and
-records `bootstrap_injected` in the routing log. `enforce` instead returns the
-same text in the `400` body as `setup`. Scanner traffic and
+records `bootstrap_injected` in the routing log. The built-in text points at the
+bundled `worktracker-setup` skill so an unconfigured client can complete the
+plugin, git hook and WakaTime onboarding in one step. `enforce` instead returns
+the same text in the `400` body as `setup`. Scanner traffic and
 `x-oc-no-bootstrap: 1` are exempt.
 
 ## API surface
