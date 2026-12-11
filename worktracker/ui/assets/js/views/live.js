@@ -17,6 +17,20 @@ export function destroy() {
   paused = false;
 }
 
+// The Live page used to chart cost only, which stays flat at $0 for free
+// models. Tokens are the activity signal there, so the chart is token-first.
+function tokenChart(buckets) {
+  return lineChart((buckets || []).map((bucket) => ({
+    date: bucket.t, tokens: bucket.tokens,
+  })), {
+    series: [{ key: "tokens", color: "#7c8cff", label: "Tokens", fill: true }],
+    yFormat: compact,
+    xFormat: (value) => new Date(value).toLocaleTimeString(undefined, {
+      hour: "2-digit", minute: "2-digit",
+    }),
+  });
+}
+
 function eventRow(event) {
   const when = new Date(event.ts);
   return [
@@ -175,6 +189,7 @@ export async function render(host) {
   ]);
   const sessions = sessionsData.sessions || [];
   const totals = windowData.totals || {};
+  const today = presence.today || {};
   const live = presence.presence || [];
   const events = windowData.recent || [];
   const failures = windowData.failures || [];
@@ -206,11 +221,14 @@ export async function render(host) {
       <span class="pill good">${dot("live")} streaming</span>`,
   }) + `
   <div class="stat-grid">
-    ${stat({ label: "Last hour", value: usd(totals.cost), sub: `${integer(totals.requests)} requests · ${compact(totals.tokens)} tokens` })}
+    ${stat({ label: "Tokens · last hour", value: `<span id="live-hour-tokens">${compact(totals.tokens)}</span>`,
+      sub: `<span id="live-hour-token-detail">${integer(totals.requests)} requests · ${usd(totals.cost)}</span>`,
+      spark: sparkline((windowData.buckets || []).map((bucket) => bucket.tokens)) })}
     ${stat({ label: "Errors", value: integer(totals.errors), sub: totals.errors ? "check the request outcomes" : "all requests succeeded" })}
     ${stat({ label: "Failed attempts", value: integer(failedCalls), sub: failedCalls ? "upstream failures · reasons below" : "no upstream failures" })}
     ${stat({ label: "Active sessions", value: integer(live.length), sub: live.length ? `last ${ago(live[0].last_seen)}` : "idle" })}
-    ${stat({ label: "Today", value: usd((presence.today || {}).cost || 0), sub: `${integer((presence.today || {}).requests || 0)} requests` })}
+    ${stat({ label: "Tokens today", value: `<span id="live-token-count">${compact(today.tokens)}</span>`,
+      sub: `<span id="live-token-detail">${integer(today.requests)} requests · ${usd(today.cost)}</span>` })}
     ${stat({ label: "Burn rate", value: `${usd(totals.cost)}/h`, sub: "based on the last hour" })}
   </div>
 
@@ -229,9 +247,8 @@ export async function render(host) {
             <div class="li-sub">${esc(item.branch || "no branch")} · ${esc(item.device || "unknown device")} · ${esc(item.tool || "tool")}</div></div>
           <div class="right mono">${usd((item.today || {}).cost || 0)}</div>
         </div>`).join("")}</div>` : empty({ title: "Nothing active", sub: "Presence appears when a client sends heartbeats." }) })}
-      ${card({ title: "Last hour", body: lineChart(windowData.buckets.map((bucket) => ({
-        date: bucket.t, cost: bucket.cost, requests: bucket.requests, tokens: bucket.tokens,
-      })), { xFormat: (value) => new Date(value).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) }) })}
+      ${card({ title: "Token flow", meta: "tokens per minute · last hour",
+        body: `<div id="token-chart">${tokenChart(windowData.buckets || [])}</div>` })}
     </div>
   </div>
 
@@ -310,6 +327,15 @@ export async function render(host) {
       if (failureFeed) failureFeed.innerHTML = failureRowsHtml(next.failures || []);
       const latencyPanel = host.querySelector("#latency-panel");
       if (latencyPanel) latencyPanel.innerHTML = latencyTablesHtml(next.latency || {});
+      const chart = host.querySelector("#token-chart");
+      if (chart) chart.innerHTML = tokenChart(next.buckets || []);
+      const nextTotals = next.totals || {};
+      const hourTokens = host.querySelector("#live-hour-tokens");
+      if (hourTokens) hourTokens.textContent = compact(nextTotals.tokens || 0);
+      const hourDetail = host.querySelector("#live-hour-token-detail");
+      if (hourDetail) {
+        hourDetail.textContent = `${integer(nextTotals.requests || 0)} requests · ${usd(nextTotals.cost || 0)}`;
+      }
     } catch { /* transient */ }
   };
   timer = window.setInterval(refresh, 6000);
@@ -318,6 +344,14 @@ export async function render(host) {
     source = new EventSource(apiPath("/events"));
     source.addEventListener("presence", (message) => {
       const data = JSON.parse(message.data);
+      if (!paused && data.today) {
+        const count = host.querySelector("#live-token-count");
+        if (count) count.textContent = compact(data.today.tokens || 0);
+        const detail = host.querySelector("#live-token-detail");
+        if (detail) {
+          detail.textContent = `${integer(data.today.requests || 0)} requests · ${usd(data.today.cost || 0)}`;
+        }
+      }
       const badge = host.querySelector(".page-head .pill");
       if (badge && !paused) badge.innerHTML = `${dot("live")} ${data.presence.length} live`;
     });
