@@ -331,7 +331,7 @@ async function renderRouterModels(host, ctx) {
       ${stat({ label: "Exposed models", value: integer(all.length), sub: `${presetCounts} canonical · ${aliasCounts} aliases` })}
       ${stat({ label: "Providers", value: integer(providers.length), sub: `${integer((router.providers || []).filter((item) => item.has_key).length)} with a key` })}
       ${stat({ label: "Discovered", value: integer(router.models ? router.models.discovered : 0), sub: router.discovery?.fetched_at ? `refreshed ${ago(router.discovery.fetched_at)}` : "not refreshed yet" })}
-      ${stat({ label: "Encryption", value: router.encryption?.configured ? "ready" : "locked", sub: router.encryption?.configured ? "write-only provider keys" : "mount the master key to save keys" })}
+      ${stat({ label: "Encryption", value: router.encryption?.configured ? "ready" : "locked", sub: router.encryption?.configured ? "write-only provider keys" : (router.encryption?.error || "mount the master key to save keys") })}
     </div>
     ${card({
       title: "Model inventory",
@@ -843,7 +843,7 @@ function openKeyForm(ctx, provider) {
   const body = el("div", {},
     el("p", { class: "muted", text: "The key is encrypted at rest and never returned by the API. Only its configured/locked status is visible." }),
     fieldNode("API key", input, "Writing a new key replaces the old one."),
-    provider.key_locked ? el("p", { class: "warn", text: "The master key is missing; this provider key cannot be decrypted." }) : null,
+    provider.key_locked ? el("p", { class: "warn", text: provider.key_error || "The master key is missing; this provider key cannot be decrypted." }) : null,
   );
   modal({
     title: `Key for ${provider.id}`,
@@ -899,14 +899,16 @@ async function renderProviders(host, ctx) {
   host.innerHTML = `
     ${!router.encryption?.configured ? card({
       title: "Master key not configured",
-      body: `<p class="muted">Provider keys cannot be written until the master key file is mounted. Generate it with <span class="mono">python -m worktracker.secrets_cli generate --path ./router_master_key</span>, store it outside <span class="mono">/data</span>, and mount it at <span class="mono">/run/secrets/router_master_key</span>.</p>`,
+      body: router.encryption?.error
+        ? `<p class="warn">${esc(router.encryption.error)}</p><p class="muted">The key file is present but could not be used. Check that the gateway user can read it and that it contains 32 raw bytes, base64, or hex.</p>`
+        : `<p class="muted">Provider keys cannot be written until the master key file is mounted. Generate it with <span class="mono">python -m worktracker.secrets_cli generate --path ./router_master_key</span>, store it outside <span class="mono">/data</span>, and mount it at <span class="mono">/run/secrets/router_master_key</span>.</p>`,
       class: "pad",
     }) : ""}
     <div class="stat-grid">
       ${stat({ label: "Providers", value: integer(providers.length), sub: `${providers.filter((item) => item.enabled).length} enabled` })}
       ${stat({ label: "With keys", value: integer(providers.filter((item) => item.has_key).length), sub: `${providers.filter((item) => item.key_locked).length} locked` })}
       ${stat({ label: "Discovery", value: router.discovery?.enabled ? "on" : "off", sub: router.discovery?.fetched_at ? ago(router.discovery.fetched_at) : "never refreshed" })}
-      ${stat({ label: "Encryption", value: router.encryption?.configured ? "ready" : "locked", sub: "AES-256-GCM" })}
+      ${stat({ label: "Encryption", value: router.encryption?.configured ? "ready" : "locked", sub: router.encryption?.error || "AES-256-GCM" })}
     </div>
     ${card({
       title: "Providers",
@@ -1275,7 +1277,7 @@ async function renderRouterPresets(host, ctx) {
         <div class="row" style="gap:6px;margin-left:auto;flex-wrap:wrap">
           <button class="btn sm primary" data-add-candidates ${writable ? "" : "disabled"}>Add models…</button>
           <select class="btn sm" data-benchmark-select ${writable ? "" : "disabled"} aria-label="Benchmark to sort by" title="Choose which benchmark to sort by">
-            <option value="">Preset weights</option>
+            <option value="">Overall score</option>
             ${benchmarks.map((item) => `<option value="${attr(item)}" ${benchmarkSelection[name] === item ? "selected" : ""}>${esc(item)}</option>`).join("")}
           </select>
           <button class="btn sm" data-benchmark-order ${writable ? "" : "disabled"}>Sort by benchmark</button>
@@ -1289,8 +1291,10 @@ async function renderRouterPresets(host, ctx) {
       <details style="margin:4px 0 8px">
         <summary class="muted" style="cursor:pointer">Benchmark weights — only used for automatic order and fallback</summary>
         <p class="muted" style="margin:8px 0">An ordered router follows the list above exactly, so these
-          weights never change its order. They only seed <strong>Sort by benchmark</strong> and rank the
-          fallback when the list is empty (or when nothing in it is available, unless you fail closed below).</p>
+          weights never change its order. They only rank the automatic order and the fallback when the
+          list is empty (or when nothing in it is available, unless you fail closed below).
+          <strong>Sort by benchmark</strong> uses the score shown on each row (overall score or one
+          benchmark), so the reordered list is always sorted by the numbers you see.</p>
         ${field("Weights (JSON)", `<textarea data-preset-field="weights" style="min-height:70px">${esc(JSON.stringify(preset.weights || {}, null, 0))}</textarea>`)}
       </details>
       <label class="row" style="gap:8px">
@@ -1380,39 +1384,25 @@ async function renderRouterPresets(host, ctx) {
       candidateState[name] = [];
       drawCandidates(name);
     });
-    node.querySelector("[data-benchmark-order]")?.addEventListener("click", async () => {
+    node.querySelector("[data-benchmark-order]")?.addEventListener("click", () => {
       const current = candidateState[name] || [];
       if (!current.length) {
         toast("Add models first, then sort them by benchmark", "err");
         return;
       }
-      const component = benchmarkSelection[name] || "";
-      if (component) {
-        // Sort the listed models by one explicit benchmark, highest first. Models
-        // missing that benchmark sink to the bottom, then keep catalog order.
-        const rank = new Map(choices.map((item, index) => [item.id, index]));
-        const value = (id) => benchmarkValue(id, component) ?? -Infinity;
-        candidateState[name] = current.slice().sort((left, right) =>
-          value(right) - value(left)
-          || (rank.get(left) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right) ?? Number.MAX_SAFE_INTEGER));
-        drawCandidates(name);
-        toast(`Sorted ${current.length} selected models by ${component}`, "good");
-        return;
-      }
       // Sort only the models already in this router; never reintroduce the rest
-      // of the catalog. Prefer the preset's own benchmark ranking and fall back
-      // to the inventory order for a preset that has not been saved yet.
-      let rank = new Map(choices.map((item, index) => [item.id, index]));
-      try {
-        const result = await api.get(`/settings/router/presets/${encodeURIComponent(name)}/candidates`);
-        rank = new Map((result.candidates || []).map((item, index) => [item.id, index]));
-      } catch {
-        // No server-side ranking yet (unsaved router); keep the inventory order.
-      }
-      const position = (id) => (rank.has(id) ? rank.get(id) : Number.MAX_SAFE_INTEGER);
-      candidateState[name] = current.slice().sort((left, right) => position(left) - position(right));
+      // of the catalog. Sort by the same number the row shows (the overall score
+      // or the selected benchmark), highest first, so the list is visibly sorted.
+      // Models missing the chosen benchmark sink to the bottom, then keep the
+      // catalog order; ties also keep the catalog order.
+      const component = benchmarkSelection[name] || "";
+      const rank = new Map(choices.map((item, index) => [item.id, index]));
+      const value = (id) => benchmarkValue(id, component) ?? -Infinity;
+      candidateState[name] = current.slice().sort((left, right) =>
+        value(right) - value(left)
+        || (rank.get(left) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right) ?? Number.MAX_SAFE_INTEGER));
       drawCandidates(name);
-      toast(`Sorted ${current.length} selected models by preset weights`, "good");
+      toast(`Sorted ${current.length} selected models by ${component || "overall score"}`, "good");
     });
     drawCandidates(name);
   };
