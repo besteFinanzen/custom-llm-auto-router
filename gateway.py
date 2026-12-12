@@ -1077,15 +1077,23 @@ def _unknown_model_message(rt: Runtime, requested: str) -> str:
 
 
 def _apply_effort(rt: Runtime, model: Model, body: dict, rec: dict) -> None:
-    """Apply the routed preset's reasoning effort to the upstream request.
+    """Apply reasoning effort to the upstream request.
 
+    An explicit client value wins over the routed preset's default, so a client
+    that offers variants (``router/coder#high``) can pick the level per request.
     A preset without an effort leaves a client-supplied value untouched. Models
     that publish supported levels get the nearest one; models known not to
     support effort never receive the parameter, and unknown models pass the
     requested level through so providers with implicit support still work.
     """
     preset = rt.catalog.presets.get(str(rec.get("preset") or "")) or {}
-    requested = str(preset.get("effort") or "").strip().lower()
+    client = body.get("reasoning_effort")
+    # A client-sent level (an OpenCode variant) overrides the preset default, but
+    # only on preset routes: explicit model requests keep their level untouched.
+    requested = (str(client).strip().lower()
+                 if preset and isinstance(client, str) else "")
+    if not requested:
+        requested = str(preset.get("effort") or "").strip().lower()
     if not requested:
         return
     supported = efforts_for(model, rt.ranks)

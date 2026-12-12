@@ -668,20 +668,42 @@ def _effort_model(efforts=None) -> object:
 def test_apply_effort_uses_nearest_supported_level():
     from gateway import _apply_effort
 
-    body = {"reasoning_effort": "minimal"}
+    body = {}
     _apply_effort(_effort_runtime("xhigh"), _effort_model(["low", "high"]),
                   body, {"preset": "team"})
     assert body["reasoning_effort"] == "high"
 
 
-def test_apply_effort_keeps_the_client_level_without_a_preset_setting():
+def test_apply_effort_prefers_a_client_variant_over_the_preset_default():
     from gateway import _apply_effort
 
+    # OpenCode sends the selected variant as `reasoning_effort`; the preset
+    # effort is only its default, and the level is still clamped to support.
+    body = {"reasoning_effort": "low"}
+    _apply_effort(_effort_runtime("xhigh"), _effort_model(["low", "medium"]),
+                  body, {"preset": "team"})
+    assert body["reasoning_effort"] == "low"
+    body = {"reasoning_effort": "xhigh"}
+    _apply_effort(_effort_runtime("low"), _effort_model(["low", "medium"]),
+                  body, {"preset": "team"})
+    assert body["reasoning_effort"] == "medium"
+    # An explicit model request keeps its own level, unclamped.
+    body = {"reasoning_effort": "minimal"}
+    _apply_effort(_effort_runtime("xhigh"), _effort_model(["low"]), body,
+                  {"preset": "canonical"})
+    assert body["reasoning_effort"] == "minimal"
+
+
+def test_apply_effort_resolves_a_client_level_without_a_preset_setting():
+    from gateway import _apply_effort
+
+    # A client variant still gets the nearest level the routed model accepts.
     body = {"reasoning_effort": "low"}
     _apply_effort(_effort_runtime(), _effort_model(["medium"]), body,
                   {"preset": "team"})
-    assert body["reasoning_effort"] == "low"
+    assert body["reasoning_effort"] == "medium"
     # Non-preset routes never inherit some preset's effort.
+    body = {"reasoning_effort": "low"}
     _apply_effort(_effort_runtime("high"), _effort_model(["medium"]), body,
                   {"preset": "canonical"})
     assert body["reasoning_effort"] == "low"
@@ -705,8 +727,7 @@ def test_apply_effort_sends_the_level_to_models_with_unknown_support():
     assert body["reasoning_effort"] == "high"
 
 
-def test_preset_effort_reaches_upstream_and_overrides_the_client(
-        tmp_path, stub, monkeypatch):
+def test_client_variant_overrides_the_preset_effort(tmp_path, stub, monkeypatch):
     monkeypatch.setenv("FAKE_KEY", "k1")
     (tmp_path / "catalog.yaml").write_text(
         EFFORT_CATALOG.replace("PLACEHOLDER", stub.base_url))
@@ -718,11 +739,18 @@ def test_preset_effort_reaches_upstream_and_overrides_the_client(
             "reasoning_effort": "minimal",
             "messages": [{"role": "user", "content": "hi"}],
         }))
+        # Without a client variant the preset's own effort still applies.
+        r2 = run(c.post("/v1/chat/completions", json={
+            "model": "high",
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
     finally:
         run(c.aclose())
 
-    assert r.status_code == 200
-    received = stub.httpd.state["received"][0]
-    assert received["model"] == "strong"
-    # xhigh is not supported; medium is the nearest advertised level.
-    assert received["reasoning_effort"] == "medium"
+    assert r.status_code == 200 and r2.status_code == 200
+    received = stub.httpd.state["received"]
+    assert received[0]["model"] == "strong"
+    # The client asked for minimal; only low/medium are advertised.
+    assert received[0]["reasoning_effort"] == "low"
+    # The preset's xhigh maps to the nearest advertised level.
+    assert received[1]["reasoning_effort"] == "medium"

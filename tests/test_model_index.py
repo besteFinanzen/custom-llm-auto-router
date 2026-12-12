@@ -223,6 +223,9 @@ def test_model_entries_expose_reasoning_efforts(tmp_path):
     by_id = {e["id"]: e for e in index.list_models(State(tmp_path / "state"))}
     assert by_id["pa/flash"]["router"]["efforts"] == ["low", "xhigh"]
     assert by_id["low"]["router"]["effort"] == "xhigh"
+    # Presets accept every level; the gateway picks the nearest supported one.
+    assert by_id["low"]["router"]["efforts"] == [
+        "minimal", "low", "medium", "high", "xhigh"]
 
 
 def test_model_entries_expose_the_provider_data_policy(tmp_path):

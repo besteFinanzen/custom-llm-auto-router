@@ -163,6 +163,19 @@ opencode --model router/high
 #   "model": "router/coder"          // execution subagent
 ```
 
+Every preset also appears with reasoning variants built from the gateway's
+`router.efforts` list (`minimal`, `low`, `medium`, `high`, `xhigh`), so the
+level can be chosen per run, session, agent or command:
+
+```bash
+opencode run --model router/coder#high "Refactor parseToken"
+```
+
+Canonical and alias models only advertise the levels their provider publishes;
+presets accept every level because the gateway maps it to the nearest level the
+model it routes to supports. The selected level overrides the preset's own
+**Reasoning effort** default.
+
 If the plugin is not installed, the static preset provider still works — the
 gateway treats every call as a `primary` request and cannot attribute spend to
 a session or project. Recopy the plugin after upgrading to enable dynamic model

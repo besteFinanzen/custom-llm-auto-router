@@ -416,7 +416,8 @@ Reasoning effort is applied per selected model: discovery, models.dev and a
 catalog `efforts:` list provide the levels a model accepts, and an unsupported
 requested level falls back to the nearest supported one (ties prefer the lower,
 cheaper level). A model that cannot select an effort never receives
-`reasoning_effort`; an empty preset setting leaves a client-sent value alone.
+`reasoning_effort`; a client-sent level (an OpenCode variant such as
+`router/coder#high`) overrides the preset default and is mapped the same way.
 
 A request that carries `tools` is only routed to a model that can call them,
 even when the preset does not set `require_tools` (that flag makes tool support

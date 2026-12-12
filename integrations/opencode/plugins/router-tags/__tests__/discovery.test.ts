@@ -214,8 +214,30 @@ describe("toModelInfo", () => {
     expect(model.enabled).toBe(true)
   })
 
-  it("uses the exact gateway ID as modelID while keeping a safe selectable id", () => {
-    const used = new Set<string>()
+  it("exposes reasoning levels as OpenCode variants", () => {
+    const presetModel = toModelInfo(preset("coder"), PROVIDER)
+    expect(presetModel.variants.map((item) => String(item.id))).toEqual([
+      "minimal",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+    ])
+    expect(presetModel.variants[4].settings).toEqual({ reasoningEffort: "xhigh" })
+
+    const reasoning = toModelInfo(canonical("deepseek-v4", { efforts: ["low", "high"] }), PROVIDER)
+    expect(reasoning.variants.map((item) => String(item.id))).toEqual(["low", "high"])
+
+    expect(toModelInfo(canonical("plain", { efforts: [] }), PROVIDER).variants).toEqual([])
+    expect(toModelInfo(canonical("unknown"), PROVIDER).variants).toEqual([])
+  })
+
+  it("prefers the gateway effort list for a preset and ignores unknown levels", () => {
+    const model = toModelInfo(preset("low", { efforts: ["low", "medium", "bogus"] }), PROVIDER)
+    expect(model.variants.map((item) => String(item.id))).toEqual(["low", "medium"])
+  })
+
+  it("uses the exact gateway ID as modelID while keeping a safe selectable id", () => {    const used = new Set<string>()
     const model = toModelInfo(alias("openrouter/deepseek-v4"), PROVIDER, used)
     expect(model.id).toBe("openrouter--deepseek-v4")
     expect(model.modelID).toBe("openrouter/deepseek-v4")

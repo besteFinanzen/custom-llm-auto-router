@@ -24,7 +24,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from catalog import Model
+from catalog import EFFORT_LEVELS, Model
 from selector import (
     Ranks,
     blended_cost,
@@ -392,6 +392,10 @@ class ModelIndex:
                       if str(x).strip()]
             router["on_no_match"] = str(preset_cfg.get("on_no_match") or "fallback")
             router["effort"] = str(preset_cfg.get("effort") or "") or None
+            # A preset accepts every level: the gateway maps the requested one to
+            # the nearest level the model it routes to supports. Clients build
+            # per-request effort variants from this list.
+            router["efforts"] = list(EFFORT_LEVELS)
             if pinned:
                 router["ordered"] = True
                 router["candidate_ids"] = pinned

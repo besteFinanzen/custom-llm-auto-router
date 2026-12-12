@@ -140,8 +140,8 @@ Each selected model advertises the levels it accepts (from its `/models`
 metadata, models.dev, or a catalog `efforts:` override); the router sends the
 nearest supported level, so a router set to `xhigh` still works on a model that
 only offers `low`/`medium`/`high`. Models that cannot reason never receive the
-parameter, and a router that leaves effort empty passes a client-sent
-`reasoning_effort` through unchanged.
+parameter. A client-sent level — for example an OpenCode variant such as
+`router/coder#high` — overrides the router default and is mapped the same way.
 
 Weights are irrelevant to an ordered router: when `candidates` is set, the list
 defines the order and weights never reorder it. They only seed **Load benchmark

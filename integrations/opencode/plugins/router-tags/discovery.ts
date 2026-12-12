@@ -34,6 +34,15 @@ export const PRESET_DEFAULTS: Readonly<Record<string, PresetDefault>> = {
 
 export const PRESET_ORDER = ["low", "medium", "high", "orchestrator", "coder"] as const
 
+/**
+ * Reasoning levels the gateway understands, cheapest/shallowest first.
+ *
+ * A router preset accepts all of them and maps the requested level to the
+ * nearest one the model it routes to actually supports, so every preset can
+ * expose the same variant names in OpenCode (`router/coder#high`).
+ */
+export const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh"] as const
+
 /** How the plugin orders models in OpenCode's model picker. */
 export type ModelSort = "recommended" | "cost" | "name" | "context"
 
@@ -553,12 +562,43 @@ export function toModelInfo(
       input: imageInput ? ["text", "image"] : ["text"],
       output: imageOutput ? ["image"] : ["text"],
     },
+    variants: effortVariants(meta, kind),
     time: { released: releasedAt(entry, meta) },
     cost,
     status: statusOf(meta),
     enabled,
     limit: { context, output },
   }
+}
+
+/**
+ * OpenCode variants for the reasoning levels a model accepts.
+ *
+ * The gateway advertises `router.efforts` (a list, `[]` for a model that cannot
+ * select effort, `null`/missing when unknown). Presets always accept any level
+ * because the gateway maps it to whatever the selected model supports, so they
+ * fall back to the full level list when the gateway does not send one.
+ */
+function effortVariants(
+  meta: Record<string, unknown> | undefined,
+  kind: ModelKind,
+): Model.Info["variants"] {
+  const raw = meta?.efforts
+  const declared: string[] = Array.isArray(raw)
+    ? raw.map((item) => String(item).trim().toLowerCase())
+    : kind === "preset"
+      ? [...EFFORT_LEVELS]
+      : []
+  const levels = new Set<string>()
+  for (const level of declared) {
+    if ((EFFORT_LEVELS as readonly string[]).includes(level)) levels.add(level)
+  }
+  // `reasoningEffort` is what the OpenAI-compatible package turns into the
+  // `reasoning_effort` body field the gateway reads.
+  return [...levels].map((level) => ({
+    id: Model.VariantID.make(level),
+    settings: { reasoningEffort: level },
+  }))
 }
 
 function fallbackPresetModel(
