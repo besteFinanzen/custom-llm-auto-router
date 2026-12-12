@@ -10,6 +10,7 @@ from worktracker.catalog_admin import (
     CatalogAdmin,
     CatalogAdminError,
     load_yaml,
+    save_yaml,
     validate_provider,
 )
 from worktracker.secrets import MasterKeyMissing, SecretStore, write_master_key
@@ -144,6 +145,28 @@ def test_clear_key_and_delete_rules(admin):
     assert "beta" not in load_yaml(admin.path)["providers"]
 
 
+def test_broken_master_key_reports_locked_instead_of_500(tmp_path):
+    from worktracker.secrets import SecretBox, generate_master_key
+
+    catalog = tmp_path / "catalog.yaml"
+    write_catalog(catalog)
+    store = SecretStore(tmp_path / "secrets.json")
+    good = SecretBox(generate_master_key())
+    store.set("beta", good.encrypt(
+        "super-secret", provider_id="beta", base_url="https://api.beta.example/v1"))
+
+    bad = tmp_path / "bad.key"
+    bad.write_text("not-a-master-key")
+    admin = CatalogAdmin(catalog, secret_store=store, master_key_path=bad)
+
+    beta = next(item for item in admin.providers() if item["id"] == "beta")
+    assert beta["key_locked"] is True
+    assert "master key" in beta["key_error"]
+
+    with pytest.raises(MasterKeyMissing):
+        admin.set_key("beta", "another-secret")
+
+
 def test_set_key_requires_master_key(tmp_path, monkeypatch):
     catalog = tmp_path / "catalog.yaml"
     write_catalog(catalog)
@@ -189,3 +212,12 @@ def test_modelsdev_prefill_and_compatibility(tmp_path, admin):
     assert [item["id"] for item in admin.catalog("compat")] == ["compatible"]
     with pytest.raises(CatalogAdminError):
         admin.prefill("native")
+
+
+def test_save_yaml_reports_unwritable_directory(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr("worktracker.catalog_admin.tempfile.mkstemp", fail)
+    with pytest.raises(CatalogAdminError, match="could not write"):
+        save_yaml(tmp_path / "catalog.yaml", {"providers": {}})

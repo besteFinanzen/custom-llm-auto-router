@@ -18,7 +18,9 @@ from worktracker.catalog_admin import (
     catalog_digest,
     load_yaml,
     save_yaml,
+    validate_provider,
 )
+from worktracker.secrets import SecretStore, origin_of
 
 __all__ = [
     "RouterAdmin",
@@ -207,10 +209,12 @@ def validate_provider_balance(value: Any) -> dict[str, Any]:
 
 
 def validate_provider_overrides(value: Any) -> dict[str, dict[str, Any]]:
-    """Validate the stored per-provider override map (``{provider_id: {"balance": …}}``).
+    """Validate the stored per-provider override map.
 
-    Only ``balance`` may be overridden: base_url, keys and discovery stay in the
-    shipped catalog so a stale stored patch can never redirect traffic.
+    A record carrying only ``balance`` is a cap patch applied over a shipped
+    provider. Anything else is a complete provider record (an operator addition
+    or an edit), validated exactly like the provider form so a stored patch can
+    never carry an unknown field into the catalog.
     """
     if value is None:
         return {}
@@ -222,14 +226,10 @@ def validate_provider_overrides(value: Any) -> dict[str, dict[str, Any]]:
         if not provider_id or not isinstance(raw, dict):
             raise CatalogAdminError(
                 "each provider override must be an object keyed by provider id")
-        record: dict[str, Any] = {}
-        for field, item in raw.items():
-            if field == "balance":
-                record["balance"] = validate_provider_balance(item)
-            else:
-                raise CatalogAdminError(f"{provider_id}.{field} cannot be overridden")
-        if record:
-            out[provider_id] = record
+        if set(raw) <= {"balance"}:
+            out[provider_id] = {"balance": validate_provider_balance(raw.get("balance"))}
+        else:
+            out[provider_id] = validate_provider(provider_id, raw)
     return out
 
 
@@ -242,14 +242,16 @@ def apply_sections(data: dict[str, Any], sections: dict[str, Any], *,
 
     Stored sections are a patch, not a replacement: presets, policy and model
     overrides merge over the shipped values, blocklists union, and provider
-    patches merge per id (they only carry balance caps).  That also means a
+    records merge per id (a complete record for an operator-added or edited
+    provider, or just a balance cap for a shipped one).  That also means a
     compacted migration result can be persisted without hiding shipped presets
     on the next load.
 
     When the shipped catalog changed since the edits were saved, only the
     operator's own additions survive: custom routers (presets the new catalog
     does not ship), policy references to those routers, blocklist entries,
-    model overrides and provider balance caps. Shipped defaults win, because a
+    model overrides, provider records for providers the new catalog does not
+    ship, and balance caps for the ones it does. Shipped defaults win, because a
     deploy is expected to change them; previously a digest change discarded
     everything, which made UI-created routers vanish after a deploy.
 
@@ -261,11 +263,19 @@ def apply_sections(data: dict[str, Any], sections: dict[str, Any], *,
     providers = sections.get("providers")
     if isinstance(providers, dict) and providers:
         current = dict(merged.get("providers") or {})
+        shipped_providers = data.get("providers") or {}
         for provider_id, record in providers.items():
-            if isinstance(record, dict):
-                base = dict(current.get(provider_id) or {})
+            if not isinstance(record, dict):
+                continue
+            base = dict(current.get(provider_id) or {})
+            if stale and provider_id in shipped_providers:
+                # A new catalog supersedes stored edits to a provider it ships;
+                # only the balance cap carries forward, as it always has.
+                if "balance" in record:
+                    base["balance"] = record["balance"]
+            else:
                 base.update(record)
-                current[provider_id] = base
+            current[provider_id] = base
         merged["providers"] = current
 
     shipped_presets = data.get("presets") or {}
@@ -315,7 +325,20 @@ def apply_sections(data: dict[str, Any], sections: dict[str, Any], *,
     if stored_overrides:
         migrated["model_overrides"] = stored_overrides
     if isinstance(providers, dict) and providers:
-        migrated["providers"] = providers
+        # Operator-added providers survive a catalog upgrade. A stored edit of a
+        # provider the new catalog ships is superseded by the shipped defaults;
+        # only its balance cap is carried forward, as before.
+        shipped_providers = data.get("providers") or {}
+        kept: dict[str, Any] = {}
+        for provider_id, record in providers.items():
+            if not isinstance(record, dict):
+                continue
+            if provider_id not in shipped_providers:
+                kept[provider_id] = record
+            elif "balance" in record:
+                kept[provider_id] = {"balance": record["balance"]}
+        if kept:
+            migrated["providers"] = kept
     return merged, migrated
 
 
@@ -332,9 +355,11 @@ class RouterOverrides:
 
     _SECTIONS = ("presets", "policy", "blocklist", "model_overrides", "providers")
 
-    def __init__(self, base: RouterAdmin, store: Any) -> None:
+    def __init__(self, base: RouterAdmin, store: Any, *,
+                 secret_store: SecretStore | None = None) -> None:
         self.base = base
         self.store = store
+        self.secret_store = secret_store
 
     def _stored(self) -> dict[str, Any] | None:
         try:
@@ -498,7 +523,9 @@ class RouterOverrides:
         validated = validate_provider_balance(balance)
         overrides, _ = self._live_sections()
         providers = dict(overrides.get("providers") or {})
-        providers[provider_id] = {"balance": validated}
+        record = dict(providers.get(provider_id) or {})
+        record["balance"] = validated
+        providers[provider_id] = record
         overrides["providers"] = providers
         self._store_sections(overrides)
         return validated
@@ -507,12 +534,86 @@ class RouterOverrides:
         """Drop a provider's stored balance cap, restoring the shipped one."""
         overrides, _ = self._live_sections()
         providers = dict(overrides.get("providers") or {})
-        providers.pop(provider_id, None)
+        record = dict(providers.get(provider_id) or {})
+        record.pop("balance", None)
+        if record:
+            providers[provider_id] = record
+        else:
+            providers.pop(provider_id, None)
         if providers:
             overrides["providers"] = providers
         else:
             overrides.pop("providers", None)
         self._store_sections(overrides)
+
+    def provider_config(self, provider_id: str) -> dict[str, Any] | None:
+        """The effective config of one provider, shipped or stored."""
+        providers = self._applied().get("providers")
+        if not isinstance(providers, dict):
+            return None
+        cfg = providers.get(provider_id)
+        return cfg if isinstance(cfg, dict) else None
+
+    def upsert_provider(self, provider_id: str,
+                        payload: dict[str, Any]) -> dict[str, Any]:
+        """Store a complete provider record without rewriting catalog.yaml.
+
+        The record is validated like the provider form, so a stored edit cannot
+        smuggle unknown fields into the catalog. A changed base-URL origin drops
+        the encrypted key, exactly as the file-backed path does.
+        """
+        existing = self.provider_config(provider_id)
+        record = validate_provider(provider_id, payload, existing=existing)
+        if existing and existing.get("base_url") and record.get("base_url"):
+            try:
+                if origin_of(str(existing["base_url"])) != origin_of(str(record["base_url"])):
+                    self._drop_key(provider_id)
+            except Exception:
+                pass
+        overrides, _ = self._live_sections()
+        providers = dict(overrides.get("providers") or {})
+        providers[provider_id] = record
+        overrides["providers"] = providers
+        self._store_sections(overrides)
+        return record
+
+    def delete_provider(self, provider_id: str) -> None:
+        """Drop an operator-added provider; shipped providers are disabled instead."""
+        data = self._applied()
+        providers = data.get("providers") or {}
+        if not isinstance(providers.get(provider_id), dict):
+            raise CatalogAdminError(f"unknown provider: {provider_id}")
+        used = [
+            str(item.get("id"))
+            for item in (data.get("models") or [])
+            if isinstance(item, dict) and str(item.get("provider")) == provider_id
+        ]
+        if used:
+            raise CatalogAdminError(
+                "provider is referenced by curated models: " + ", ".join(used[:8])
+            )
+        shipped = load_yaml(self.base.path).get("providers") or {}
+        if provider_id in shipped:
+            raise CatalogAdminError(
+                f"provider {provider_id} ships with catalog.yaml and cannot be deleted "
+                "here; disable it instead")
+        overrides, _ = self._live_sections()
+        stored = dict(overrides.get("providers") or {})
+        stored.pop(provider_id, None)
+        if stored:
+            overrides["providers"] = stored
+        else:
+            overrides.pop("providers", None)
+        self._store_sections(overrides)
+        self._drop_key(provider_id)
+
+    def _drop_key(self, provider_id: str) -> None:
+        if self.secret_store is None:
+            return
+        try:
+            self.secret_store.delete(provider_id)
+        except Exception:
+            pass
 
     def discard(self) -> dict[str, Any]:
         """Drop every stored edit and fall back to the shipped catalog."""

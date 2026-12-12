@@ -1,5 +1,8 @@
 """Provider catalog activation and authentication tests."""
-from catalog import ROOT, Catalog, Provider, normalize_data_policy
+import pathlib
+
+from catalog import ROOT, Catalog, Provider, apply_provider_secrets, normalize_data_policy
+from worktracker.secrets import SecretBox, SecretStore, generate_master_key
 
 
 def test_data_policy_maps_yaml_booleans():
@@ -48,3 +51,19 @@ def test_saia_provider_uses_gwdg_key_and_free_tier(monkeypatch):
 
     assert enabled.enabled is True
     assert enabled.auth_headers() == {"Authorization": "Bearer test-saia-key"}
+
+
+def test_broken_master_key_keeps_encrypted_providers_locked(tmp_path: pathlib.Path):
+    catalog = Catalog({"providers": {"beta": {"base_url": "https://api.beta.example/v1"}}})
+    store = SecretStore(tmp_path / "secrets.json")
+    store.set("beta", SecretBox(generate_master_key()).encrypt(
+        "super-secret", provider_id="beta", base_url="https://api.beta.example/v1"))
+    bad = tmp_path / "bad.key"
+    bad.write_text("not-a-master-key")
+
+    status = apply_provider_secrets(catalog, store, master_key_path=bad)
+
+    assert catalog.providers["beta"].key_locked is True
+    assert catalog.providers["beta"].enabled is False
+    assert status["beta"]["locked"] is True
+    assert "master key" in status["beta"]["error"]

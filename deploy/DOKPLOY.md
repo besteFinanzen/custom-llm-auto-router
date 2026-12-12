@@ -45,7 +45,8 @@ master key outside `/data`:
 3. Mount it as a Docker/Dokploy secret at `/run/secrets/router_master_key`, as a
    systemd credential named `router_master_key`, or set
    `ROUTER_MASTER_KEY_FILE=/etc/llm-auto-router/master.key` for a mode-`0400`
-   file. The gateway user must be able to read it.
+   file. The image runs as uid `10001`; for a bind mount, `chown 10001:10001`
+   the file (or use a Docker secret, which is world-readable by default).
 4. Do **not** put the master key in `/data` or PostgreSQL. Losing it makes stored
    provider and SMTP passwords unrecoverable; re-enter them after mounting a new
    one.
@@ -198,9 +199,9 @@ unreachable the budget check **fails open** by default; set
 `TRACKER_BUDGET_FAIL_CLOSED=true` to block requests instead.
 
 Catalog editing under **Settings → Models** (presets and routers, policy,
-blocklist, model overrides, provider budget caps) is stored in **PostgreSQL**, not in
-`catalog.yaml`. The image ships that file read-only for the unprivileged user,
-so the admin UI validates the sections, upserts them into
+blocklist, model overrides, providers and their budget caps) is stored in
+**PostgreSQL**, not in `catalog.yaml`. The image ships that file read-only for
+the unprivileged user, so the admin UI validates the sections, upserts them into
 `router_settings_overrides`, and reloads the router, which layers them over the
 shipped catalog. Edits therefore survive restarts and redeploys without a
 writable config volume.
@@ -208,7 +209,9 @@ writable config volume.
 The stored edits record a content fingerprint of the `catalog.yaml` they were
 based on. When a release ships a different catalog, the fingerprint no longer
 matches and the edits stop applying, so new defaults are not masked by stale
-values; re-save anything worth keeping after such an upgrade. **Reset catalogue
+values; re-save anything worth keeping after such an upgrade. Provider records
+added by the operator survive the upgrade; edits to a provider the new catalog
+ships are superseded (only its balance cap is carried forward). **Reset catalogue
 edits** (`DELETE /worktracker/api/settings/router/overrides`) drops every stored
 section and returns to the shipped defaults. Editing requires `APP_MODE=all`;
 without a tracker store the route falls back to writing `catalog.yaml` in place,

@@ -39,6 +39,17 @@ def _app(tmp_path, *, admin="admin", read="read"):
     return app
 
 
+def test_encryption_reports_broken_master_key(monkeypatch):
+    from worktracker.router_routes import _encryption
+    from worktracker.secrets import SecretError
+
+    def boom():
+        raise SecretError("master key is unreadable")
+
+    monkeypatch.setattr("worktracker.router_routes.load_master_key", boom)
+    assert _encryption() == {"configured": False, "error": "master key is unreadable"}
+
+
 def _client(app):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                              base_url="http://tracker")
@@ -106,6 +117,64 @@ def test_provider_delete_blocks_referenced_models(tmp_path):
     response = _run(app, "DELETE", "/settings/router/providers/fake", headers=auth)
     assert response.status_code == 400
     assert "referenced" in response.json()["detail"]
+
+
+def test_provider_edits_persist_without_writing_catalog(tmp_path, monkeypatch):
+    key_path = tmp_path / "master.key"
+    write_master_key(key_path, generate_master_key())
+    monkeypatch.setenv("ROUTER_MASTER_KEY_FILE", str(key_path))
+    app = _app(tmp_path)
+    auth = {"authorization": "Bearer admin"}
+    store = _OverridesStore()
+    app.state.wt_store = store
+    before = (tmp_path / "catalog.yaml").read_bytes()
+
+    created = _run(app, "POST", "/settings/router/providers", headers=auth, json={
+        "id": "added", "base_url": "https://added.example.com/v1", "priority": 3,
+    })
+    assert created.status_code == 200, created.text
+    # The image ships catalog.yaml read-only: provider edits live in PostgreSQL.
+    assert (tmp_path / "catalog.yaml").read_bytes() == before
+    stored = store.router_overrides()["sections"]["providers"]["added"]
+    assert stored["base_url"] == "https://added.example.com/v1"
+    assert stored["priority"] == 3
+
+    overview = _run(app, "GET", "/settings/router",
+                    headers={"authorization": "Bearer read"}).json()
+    assert "added" in [item["id"] for item in overview["providers"]]
+
+    key = _run(app, "PUT", "/settings/router/providers/added/key", headers=auth,
+               json={"key": "super-secret"})
+    assert key.status_code == 200, key.text
+    assert key.json()["provider"]["has_key"] is True
+    assert "super-secret" not in key.text
+
+    # Editing a shipped provider stores an override instead of failing on the
+    # read-only catalog, and its stored key is dropped when the origin changes.
+    edited = _run(app, "PUT", "/settings/router/providers/unused", headers=auth,
+                  json={"id": "unused", "base_url": "https://moved.example.com/v1",
+                        "priority": 7})
+    assert edited.status_code == 200, edited.text
+    assert (tmp_path / "catalog.yaml").read_bytes() == before
+    overview = _run(app, "GET", "/settings/router",
+                    headers={"authorization": "Bearer read"}).json()
+    unused = next(item for item in overview["providers"] if item["id"] == "unused")
+    assert unused["priority"] == 7
+
+    moved = _run(app, "PUT", "/settings/router/providers/added", headers=auth,
+                 json={"id": "added", "base_url": "https://elsewhere.example.com/v1"})
+    assert moved.status_code == 200, moved.text
+    assert json.loads((tmp_path / "provider-secrets.json").read_text())["secrets"] == {}
+
+    removed = _run(app, "DELETE", "/settings/router/providers/added", headers=auth)
+    assert removed.status_code == 200, removed.text
+    overview = _run(app, "GET", "/settings/router",
+                    headers={"authorization": "Bearer read"}).json()
+    assert "added" not in [item["id"] for item in overview["providers"]]
+
+    shipped = _run(app, "DELETE", "/settings/router/providers/unused", headers=auth)
+    assert shipped.status_code == 400
+    assert "disable it instead" in shipped.json()["detail"]
 
 
 def test_preset_candidates_snapshot_ignores_pinned_order(tmp_path):

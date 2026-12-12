@@ -2,7 +2,11 @@ import pytest
 import yaml
 
 from worktracker.catalog_admin import CatalogAdminError
-from worktracker.router_admin import RouterAdmin, apply_sections
+from worktracker.router_admin import (
+    RouterAdmin,
+    apply_sections,
+    validate_provider_overrides,
+)
 
 
 def _write(tmp_path, data):
@@ -146,3 +150,85 @@ def test_presets_validate_reasoning_effort(tmp_path):
 
     with pytest.raises(CatalogAdminError, match="effort"):
         admin.update({"presets": {"team": {"max_cost": 0, "effort": "maximum"}}})
+
+
+def test_apply_sections_keeps_added_providers_and_shipped_balance_caps():
+    data = {"providers": {"shipped": {"base_url": "https://shipped.example/v1"}}}
+    sections = {"providers": {
+        "shipped": {"base_url": "https://evil.example/v1",
+                    "balance": {"type": "budget", "daily_cost_usd": 5}},
+        "added": {"base_url": "https://added.example/v1", "name": "Added"},
+    }}
+
+    merged, migrated = apply_sections(data, sections, stale=True)
+
+    # The new catalog's shipped provider wins; only its balance cap carries on.
+    assert merged["providers"]["shipped"]["base_url"] == "https://shipped.example/v1"
+    assert merged["providers"]["shipped"]["balance"]["daily_cost_usd"] == 5
+    # An operator-added provider is not in the shipped catalog, so it survives.
+    assert merged["providers"]["added"]["base_url"] == "https://added.example/v1"
+    assert migrated == {"providers": {
+        "shipped": {"balance": {"type": "budget", "daily_cost_usd": 5}},
+        "added": sections["providers"]["added"],
+    }}
+
+
+def test_validate_provider_overrides_accepts_full_records():
+    with pytest.raises(CatalogAdminError):
+        validate_provider_overrides({"bad": {"base_url": "javascript:alert(1)"}})
+    out = validate_provider_overrides({"added": {
+        "base_url": "https://added.example/v1", "priority": "2", "enabled": "yes",
+    }})
+    assert out["added"]["priority"] == 2
+    assert out["added"]["enabled"] is True
+    assert validate_provider_overrides({"s": {"balance": {"type": "none"}}}) == {
+        "s": {"balance": {"type": "none"}}}
+
+
+class _OverridesStore:
+    def __init__(self):
+        self.sections = {}
+        self.digest = None
+
+    def router_overrides(self):
+        if self.digest is None:
+            return None
+        return {"sections": dict(self.sections), "base_digest": self.digest}
+
+    def save_router_overrides(self, sections, base_digest):
+        self.sections = dict(sections)
+        self.digest = base_digest
+
+
+def test_router_overrides_provider_crud_and_key_drop(tmp_path):
+    from worktracker.router_admin import RouterOverrides
+    from worktracker.secrets import SecretBox, SecretStore, generate_master_key
+
+    path = _write(tmp_path, {
+        "providers": {"shipped": {"base_url": "https://shipped.example/v1"}},
+        "models": [],
+    })
+    store = _OverridesStore()
+    secrets = SecretStore(tmp_path / "secrets.json")
+    admin = RouterOverrides(RouterAdmin(path), store, secret_store=secrets)
+
+    record = admin.upsert_provider("added", {
+        "base_url": "https://added.example/v1", "priority": "2",
+    })
+    assert record["priority"] == 2
+    assert admin.provider_config("added")["base_url"] == "https://added.example/v1"
+    assert store.sections["providers"]["added"]["priority"] == 2
+
+    secrets.set("added", SecretBox(generate_master_key()).encrypt(
+        "s3cret", provider_id="added", base_url="https://added.example/v1"))
+    admin.upsert_provider("added", {"base_url": "https://other.example/v1"})
+    assert secrets.get("added") is None
+
+    with pytest.raises(CatalogAdminError, match="disable it instead"):
+        admin.delete_provider("shipped")
+    with pytest.raises(CatalogAdminError, match="unknown provider"):
+        admin.delete_provider("missing")
+
+    admin.delete_provider("added")
+    assert admin.provider_config("added") is None
+    assert "providers" not in store.sections

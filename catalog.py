@@ -258,10 +258,22 @@ def apply_provider_secrets(catalog: Catalog, store, *,
     Environment keys keep precedence. A provider whose envelope cannot be opened
     is disabled rather than silently calling the upstream without its key.
     """
-    from worktracker.secrets import SecretBox, SecretDecryptError, load_master_key
+    from worktracker.secrets import (
+        SecretBox,
+        SecretDecryptError,
+        SecretError,
+        load_master_key,
+    )
 
     status: dict[str, dict] = {}
-    loaded = load_master_key(master_key_path)
+    load_error: str | None = None
+    try:
+        loaded = load_master_key(master_key_path)
+    except SecretError as exc:
+        # A broken mount must not take every provider edit down with it. Keep
+        # the encrypted keys locked and report the reason through the status.
+        loaded = None
+        load_error = str(exc)
     box = None if loaded is None else SecretBox(loaded[0])
     for provider in catalog.providers.values():
         provider.key_locked = False
@@ -282,6 +294,8 @@ def apply_provider_secrets(catalog: Catalog, store, *,
             if provider.explicit_enabled is None:
                 provider.enabled = False
             status[pid] = {"configured": False, "source": "locked", "locked": True}
+            if load_error:
+                status[pid]["error"] = load_error
             continue
         try:
             provider.set_secret_key(

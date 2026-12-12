@@ -148,11 +148,12 @@ defines the order and weights never reorder it. They only seed **Load benchmark
 order** and rank the fallback when the list is empty (or nothing in it is
 available and fallback is allowed).
 
-Routers, policy, blocklist, model overrides and provider budget caps saved from
-the UI live in PostgreSQL, layered over the shipped `catalog.yaml` — which is read-only inside
-the container. Edits survive restarts and redeploys, and are superseded when a
-release ships a different `catalog.yaml`; **Reset catalogue edits** returns to
-the shipped defaults. See `deploy/DOKPLOY.md` for details.
+Routers, policy, blocklist, model overrides and providers (additions, edits and
+budget caps) saved from the UI live in PostgreSQL, layered over the shipped
+`catalog.yaml` — which is read-only inside the container. Edits survive restarts
+and redeploys, and are superseded when a release ships a different
+`catalog.yaml`; **Reset catalogue edits** returns to the shipped defaults. See
+`deploy/DOKPLOY.md` for details.
 
 **Models → Models** exposes per-alias overrides for input/output cost, context,
 output tokens, canonical group, benchmark rank, capabilities and enabled state.

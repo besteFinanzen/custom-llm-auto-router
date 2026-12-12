@@ -35,7 +35,7 @@ from worktracker.router_admin import (
     RouterOverrides,
     validate_provider_balance,
 )
-from worktracker.secrets import MasterKeyMissing, SecretStore, load_master_key
+from worktracker.secrets import MasterKeyMissing, SecretError, SecretStore, load_master_key
 
 router = APIRouter()
 
@@ -135,8 +135,13 @@ async def _body(request: Request) -> dict[str, Any]:
 
 
 def _encryption() -> dict[str, Any]:
-    loaded = load_master_key()
-    return {"configured": loaded is not None}
+    try:
+        loaded = load_master_key()
+    except SecretError as exc:
+        return {"configured": False, "error": str(exc)}
+    if loaded is None:
+        return {"configured": False}
+    return {"configured": True, "path": str(loaded[1])}
 
 
 def _router_admin(request: Request) -> RouterOverrides | RouterAdmin:
@@ -145,7 +150,24 @@ def _router_admin(request: Request) -> RouterOverrides | RouterAdmin:
     base = RouterAdmin(_path(request))
     if store is None:
         return base
-    return RouterOverrides(base, store)
+    runtime = getattr(request.app.state, "wt_runtime", None)
+    if runtime is not None:
+        secret_store = runtime.provider_secrets
+    else:
+        state_dir = pathlib.Path(
+            getattr(request.app.state, "wt_state_dir", None) or _path(request).parent)
+        secret_store = SecretStore(state_dir / "provider-secrets.json")
+    return RouterOverrides(base, store, secret_store=secret_store)
+
+
+def _provider_config(request: Request, provider_id: str) -> dict[str, Any]:
+    """The effective provider config, including edits stored in the tracker."""
+    data = _router_admin(request).applied()
+    providers = data.get("providers")
+    cfg = providers.get(provider_id) if isinstance(providers, dict) else None
+    if not isinstance(cfg, dict):
+        raise CatalogAdminError(f"unknown provider: {provider_id}")
+    return cfg
 
 
 def _provider_present(request: Request, provider_id: str) -> bool:
@@ -562,8 +584,15 @@ async def router_provider_update(request: Request, provider_id: str):
 
 async def _provider_upsert(request: Request, provider_id: str, payload: dict[str, Any]):
     _require_all(request)
+    admin = _router_admin(request)
     try:
-        result = _admin(request).upsert(provider_id, payload)
+        if isinstance(admin, RouterOverrides):
+            # The image ships catalog.yaml read-only, so provider edits live in
+            # the tracker's durable override layer and are reapplied on reload.
+            record = admin.upsert_provider(provider_id, payload)
+            result = _admin(request).redact(provider_id, record)
+        else:
+            result = _admin(request).upsert(provider_id, payload)
     except CatalogAdminError as exc:
         raise HTTPException(400, str(exc)) from exc
     _reload(request)
@@ -574,8 +603,12 @@ async def _provider_upsert(request: Request, provider_id: str, payload: dict[str
                dependencies=[Depends(_auth("admin"))])
 async def router_provider_delete(request: Request, provider_id: str):
     _require_all(request)
+    admin = _router_admin(request)
     try:
-        _admin(request).delete(provider_id)
+        if isinstance(admin, RouterOverrides):
+            admin.delete_provider(provider_id)
+        else:
+            _admin(request).delete(provider_id)
     except CatalogAdminError as exc:
         raise HTTPException(400, str(exc)) from exc
     _reload(request)
@@ -635,7 +668,8 @@ async def router_provider_key(request: Request, provider_id: str):
     payload = await _body(request)
     key = str(payload.get("key") or "")
     try:
-        result = _admin(request).set_key(provider_id, key)
+        cfg = _provider_config(request, provider_id)
+        result = _admin(request).set_key(provider_id, key, cfg=cfg)
     except MasterKeyMissing as exc:
         raise HTTPException(409, str(exc)) from exc
     except CatalogAdminError as exc:
@@ -649,7 +683,8 @@ async def router_provider_key(request: Request, provider_id: str):
 async def router_provider_key_delete(request: Request, provider_id: str):
     _require_all(request)
     try:
-        result = _admin(request).clear_key(provider_id)
+        cfg = _provider_config(request, provider_id)
+        result = _admin(request).clear_key(provider_id, cfg=cfg)
     except CatalogAdminError as exc:
         raise HTTPException(400, str(exc)) from exc
     _reload(request)

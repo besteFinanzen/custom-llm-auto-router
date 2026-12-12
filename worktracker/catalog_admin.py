@@ -22,6 +22,7 @@ from worktracker.netguard import OutboundURLError, validate_url
 from worktracker.secrets import (
     MasterKeyMissing,
     SecretBox,
+    SecretError,
     SecretStore,
     load_master_key,
     origin_of,
@@ -67,10 +68,11 @@ def catalog_digest(path: pathlib.Path | str) -> str:
 
 def save_yaml(path: pathlib.Path | str, data: dict[str, Any]) -> None:
     path = pathlib.Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     text = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".catalog-", suffix=".tmp")
+    tmp: str | None = None
     try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".catalog-", suffix=".tmp")
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
@@ -78,8 +80,10 @@ def save_yaml(path: pathlib.Path | str, data: dict[str, Any]) -> None:
             os.fsync(fh.fileno())
         os.replace(tmp, path)
         os.chmod(path, 0o600)
+    except OSError as exc:
+        raise CatalogAdminError(f"could not write {path}: {exc}") from exc
     finally:
-        if os.path.exists(tmp):
+        if tmp is not None and os.path.exists(tmp):
             os.unlink(tmp)
 
 
@@ -248,12 +252,24 @@ class CatalogAdmin:
         if envelope is not None:
             source = "secret"
             configured = True
-        locked = bool(envelope is not None and self._box() is None)
-        return {
+        locked = False
+        error = None
+        if envelope is not None:
+            try:
+                locked = self._box() is None
+            except SecretError as exc:
+                # An unreadable or malformed master key must leave the provider
+                # view usable; the UI shows the reason instead of a 500.
+                locked = True
+                error = str(exc)
+        status = {
             "has_key": configured,
             "key_source": "locked" if locked else source,
             "key_locked": locked,
         }
+        if error:
+            status["key_error"] = error
+        return status
 
     # ---- mutations ------------------------------------------------------
     def upsert(self, provider_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -298,12 +314,16 @@ class CatalogAdmin:
         loaded = load_master_key(self.master_key_path)
         return SecretBox(loaded[0]) if loaded else None
 
-    def set_key(self, provider_id: str, key: str) -> dict[str, Any]:
+    def set_key(self, provider_id: str, key: str,
+                *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         key = (key or "").strip()
         if not key:
             raise CatalogAdminError("key must not be empty")
-        cfg = self.provider(provider_id)
-        box = self._box()
+        cfg = cfg if cfg is not None else self.provider(provider_id)
+        try:
+            box = self._box()
+        except SecretError as exc:
+            raise MasterKeyMissing(f"master key is not usable: {exc}") from exc
         if box is None:
             raise MasterKeyMissing(
                 "master key is not configured; mount it before saving provider keys"
@@ -313,8 +333,9 @@ class CatalogAdmin:
         self.secret_store.set(provider_id, envelope)
         return self.redact(provider_id, cfg)
 
-    def clear_key(self, provider_id: str) -> dict[str, Any]:
-        cfg = self.provider(provider_id)
+    def clear_key(self, provider_id: str,
+                  *, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        cfg = cfg if cfg is not None else self.provider(provider_id)
         self.secret_store.delete(provider_id)
         return self.redact(provider_id, cfg)
 

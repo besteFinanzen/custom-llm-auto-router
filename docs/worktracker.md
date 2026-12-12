@@ -460,7 +460,11 @@ accounting, for providers that expose no balance API; they reset at 00:00 UTC
 and are worked into the same availability check as cooldowns and failures, so a
 capped provider shows as unavailable in the model list. On a deployment the cap
 is stored in PostgreSQL (it is a provider field of `catalog.yaml`, which ships
-read-only) and cleared by setting the cap back to the shipped value.
+read-only) and cleared by setting the cap back to the shipped value. Providers
+added or edited in **Models → Providers** are stored there too, so the read-only
+image no longer blocks provider management; a release that ships a different
+`catalog.yaml` supersedes stored edits to shipped providers (their balance caps
+carry forward), while operator-added providers survive.
 
 A **router** (preset) is only hidden from `/v1/models` when its candidates fail
 on their merits — cost ceiling, context window, tool support, disabled provider.
@@ -583,8 +587,7 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   persisted in PostgreSQL and layered over the read-only shipped
   `catalog.yaml`, and if the resulting catalog will not load the previous
   edits are restored and the response is a 500 naming the loader error;
-  without a store the file is rewritten atomically),
-  `DELETE /settings/router/overrides` (drop every stored edit and fall back to
+  without a store the file is rewritten atomically),  `DELETE /settings/router/overrides` (drop every stored edit and fall back to
   the shipped defaults),
   `GET /settings/router/presets/{name}/candidates` (current benchmark order),
   `POST /settings/router/presets/{name}/rename` with `{name}` (moves a custom
@@ -595,7 +598,9 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
   the call answers 409 because the shipped file stays read-only),
   `GET /settings/router/catalog[/{id}]`
   (models.dev picker/prefill), provider `POST/PUT/DELETE
-  /settings/router/providers`, write-only `PUT/DELETE .../{id}/key`, legacy
+  /settings/router/providers` (with a tracker store the record is stored in
+  PostgreSQL and layered over the shipped catalog; deleting a shipped provider
+  is a 400, disable it instead), write-only `PUT/DELETE .../{id}/key`, legacy
   `POST .../{id}/migrate-key`, `POST .../{id}/test`, `PUT/DELETE
   .../{id}/balance` (set/clear a provider's daily cap — stored in PostgreSQL
   when a store is configured), and

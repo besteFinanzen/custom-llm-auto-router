@@ -501,11 +501,11 @@ class Runtime:
         """Load catalog.yaml, layering catalogue edits stored in the tracker.
 
         The image ships catalog.yaml read-only, so the admin UI persists its
-        presets, policy, blocklist, model overrides and provider balance caps in
+        presets, policy, blocklist, model overrides and providers in
         PostgreSQL instead. A digest change carries custom routers and other
-        operator additions forward while the new shipped defaults win; providers
-        always merge per id so a stored balance cap keeps the shipped base_url,
-        key env and discovery.
+        operator additions forward while the new shipped defaults win; provider
+        records always merge per id, so an operator-added provider keeps its
+        config and a shipped one keeps any stored balance cap.
         """
         path = self.config_dir / "catalog.yaml"
         store = getattr(self, "worktracker", None)

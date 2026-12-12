@@ -9,6 +9,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 RUN useradd --uid 10001 --create-home router && mkdir /data && chown router:router /data
+# Mount targets for the master key. Creating them in the image makes a file bind
+# mount deterministic; the key itself still lives on the host, never in the image.
+RUN mkdir -p /run/secrets /etc/llm-auto-router && chmod 0755 /run/secrets /etc/llm-auto-router
 COPY requirements.txt ./
 RUN pip install -r requirements.txt
 COPY --chown=router:router *.py *.html *.yaml ./
