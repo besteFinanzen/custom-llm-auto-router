@@ -754,3 +754,33 @@ def test_client_variant_overrides_the_preset_effort(tmp_path, stub, monkeypatch)
     assert received[0]["reasoning_effort"] == "low"
     # The preset's xhigh maps to the nearest advertised level.
     assert received[1]["reasoning_effort"] == "medium"
+
+
+def test_bearer_comparison_handles_non_ascii_tokens(tmp_path, stub, monkeypatch):
+    monkeypatch.setenv("FAKE_KEY", "k1")
+    monkeypatch.setenv("FAKE2_KEY", "k2")
+    monkeypatch.setenv("TRACKER_READ_TOKEN", "wörg")
+    write_catalog(tmp_path, stub.base_url)
+    c = build_client(tmp_path)
+    try:
+        # A non-ASCII bearer used to raise TypeError inside compare_digest (500).
+        # Send latin-1 bytes: HTTP headers are byte strings, not UTF-8.
+        wrong = run(c.get("/v1/status",
+                          headers={b"authorization": b"Bearer w\xf6rg!"}))
+        assert wrong.status_code == 401
+        good = run(c.get("/v1/status",
+                         headers={b"authorization": b"Bearer w\xf6rg"}))
+        assert good.status_code == 200
+    finally:
+        run(c.aclose())
+
+
+def test_token_shared_by_tracker_and_router_keeps_its_tracker_scope(monkeypatch):
+    import gateway
+    from worktracker.config import Settings
+
+    monkeypatch.setenv("TRACKER_ADMIN_TOKEN", "shared")
+    monkeypatch.setenv("ROUTER_API_KEY", "shared")
+    scopes = gateway._env_token_scopes(Settings.from_env())
+    # Router keys must not overwrite admin/read/hook rights for the same token.
+    assert scopes["shared"] == "admin"
