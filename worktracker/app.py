@@ -40,6 +40,15 @@ def create_tracker_app(settings: Settings | None = None,
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         nonlocal alert_task
+        if not settings.trusted_proxies.strip() and settings.public_url.startswith("https://"):
+            logging.getLogger("uvicorn.error").warning(
+                "TRACKER_PUBLIC_URL is https but TRACKER_TRUSTED_PROXIES is empty; "
+                "X-Forwarded-For/Proto are ignored, so login throttling will key every "
+                "client to the proxy address and HTTPS cookies may downgrade")
+        if settings.require_https and not settings.public_url:
+            logging.getLogger("uvicorn.error").warning(
+                "TRACKER_REQUIRE_HTTPS is set without TRACKER_PUBLIC_URL; passkey "
+                "origins rely on the request scheme")
         if app.state.wt_store is not None:
             # The builtin skills ship in the image; seeding is idempotent and
             # must never keep the app from starting.

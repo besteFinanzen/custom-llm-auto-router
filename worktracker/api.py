@@ -15,10 +15,12 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 import pathlib
 import re
 import shutil
+import stat
 import tempfile
 import time
 import uuid
@@ -36,7 +38,7 @@ from . import auth as web_auth
 from . import jobs as job_profiles
 from . import passkeys as web_passkeys
 from .config import Settings
-from .store import TrackerStore, _iso, parse_ts, redact_paths, utcnow
+from .store import TrackerStore, UsageConflict, _iso, parse_ts, redact_paths, utcnow
 
 UI_DIR = pathlib.Path(__file__).with_name("ui")
 UI_PATH = UI_DIR / "index.html"
@@ -316,12 +318,31 @@ def _redact(request: Request, value: Any) -> Any:
 def _bad(exc: Exception) -> HTTPException:
     if isinstance(exc, KeyError):
         return HTTPException(status_code=404, detail=str(exc).strip("'"))
+    if isinstance(exc, UsageConflict):
+        return HTTPException(status_code=409, detail=str(exc))
     return HTTPException(status_code=400, detail=str(exc))
 
 
-async def _json(request: Request) -> Any:
+MAX_JSON_BYTES = 4 * 1024 * 1024
+
+
+async def _json(request: Request, limit: int = MAX_JSON_BYTES) -> Any:
+    """Parse a JSON body with a hard byte ceiling before decoding it.
+
+    The streaming read keeps a slow or chunked sender from buffering an
+    unbounded body in memory, and the Content-Length fast path rejects an
+    oversized declared body before any bytes are read.
+    """
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > limit:
+        raise HTTPException(status_code=413, detail="request body is too large")
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > limit:
+            raise HTTPException(status_code=413, detail="request body is too large")
     try:
-        return await request.json()
+        return json.loads(raw)
     except Exception as exc:
         raise HTTPException(status_code=400, detail="body must be valid JSON") from exc
 
@@ -574,7 +595,8 @@ def _record_failure(ip: str) -> None:
 
 def _set_session_cookie(response: Response, request: Request, token: str,
                         max_age: int | None) -> None:
-    secure = web_auth.is_secure_request(
+    settings = _settings(request)
+    secure = bool(getattr(settings, "require_https", False)) or web_auth.is_secure_request(
         request.url.scheme, _forwarded_proto(request))
     response.set_cookie(
         web_auth.secure_cookie_name(secure), token, max_age=max_age, path="/",
@@ -704,7 +726,9 @@ async def auth_setup(request: Request):
         expected = _setup_token_value(request)
         supplied = str(request.headers.get("x-setup-token")
                        or body.get("setup_token") or "").strip()
-        if not expected or not supplied or not hmac.compare_digest(expected, supplied):
+        if (not expected or not supplied
+                or not hmac.compare_digest(expected.encode("utf-8"),
+                                           supplied.encode("utf-8"))):
             raise HTTPException(status_code=403,
                                 detail="remote setup requires a valid setup token")
     password = str(body.get("password") or "")
@@ -2021,7 +2045,10 @@ async def list_jobs(request: Request):
 async def upsert_job(name: str, request: Request):
     payload = await _json(request)
     try:
-        clean = job_profiles.validate({**dict(payload), "name": name},
+        # PUT is a partial update: the SPA never sends every field, and a full
+        # replace would silently clear weights/cost/context/require_tools.
+        existing = _job_profiles(request).get(name) or {}
+        clean = job_profiles.validate({**existing, **dict(payload), "name": name},
                                       _preset_names(request))
         saved = await _run(_store(request).upsert_job, clean)
     except Exception as exc:
@@ -2039,9 +2066,20 @@ async def delete_job(name: str, request: Request):
 @router.post("/jobs/preview", dependencies=[Depends(Auth("read"))])
 async def preview_job(request: Request):
     payload = await _json(request)
+    if not isinstance(payload, Mapping):
+        raise HTTPException(400, "preview body must be a JSON object")
     runtime = getattr(request.app.state, "wt_runtime", None)
+    nested = payload.get("job")
+    profile: Mapping = nested if isinstance(nested, Mapping) else payload
+    prompt = payload.get("prompt")
+    body = ({"messages": [{"role": "user", "content": str(prompt)}]}
+            if prompt else None)
     try:
-        clean = job_profiles.validate(payload, _preset_names(request))
+        clean = job_profiles.validate(
+            {**dict(profile), "name": str(payload.get("name")
+                                         or nested
+                                         or "preview")},
+            _preset_names(request))
     except Exception as exc:
         raise _bad(exc) from exc
     if runtime is None:
@@ -2049,7 +2087,7 @@ async def preview_job(request: Request):
     from selector import preview_job as selector_preview
     metrics = await _run(_store(request).observed_metrics)
     result = await _run(selector_preview, runtime.catalog, runtime.ranks,
-                        runtime.state, runtime.models, clean, metrics)
+                        runtime.state, runtime.models, clean, metrics, body)
     return {"job": clean, **result}
 
 
@@ -2112,17 +2150,38 @@ WAKATIME_CSV_FIELDS = ("id", "time", "project", "project_key", "branch", "entity
                        "user_agent", "tool", "duration_s", "source")
 
 
+_UPLOAD_ROOT: pathlib.Path | None = None
+
+
 def _upload_root() -> pathlib.Path:
-    # Keep partial backups in the app-owned state volume when available instead
-    # of a shared /tmp directory that other local users can inspect.
-    base = pathlib.Path(os.environ.get("ROUTER_STATE_DIR") or tempfile.gettempdir())
-    root = base / "niktrack-uploads"
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(root, 0o700)
-    except OSError:
-        pass
+    """Return a private upload root that no other local user can pre-create.
+
+    With ``ROUTER_STATE_DIR`` set the root lives in the app-owned volume; without
+    it a fresh ``mkdtemp`` directory is used instead of a predictable shared
+    ``/tmp`` name that another account could plant as a symlink.
+    """
+    global _UPLOAD_ROOT
+    if _UPLOAD_ROOT is not None:
+        return _UPLOAD_ROOT
+    configured = os.environ.get("ROUTER_STATE_DIR")
+    if configured:
+        root = pathlib.Path(configured) / "niktrack-uploads"
+        root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    else:
+        root = pathlib.Path(tempfile.mkdtemp(prefix="niktrack-uploads-"))
+    info = os.lstat(root)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError("upload root is not a private directory owned by this user")
+    os.chmod(root, 0o700)
+    _UPLOAD_ROOT = root
     return root
+
+
+def _part_exists(path: pathlib.Path) -> bool:
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except OSError:
+        return False
 
 
 def _upload_dir(upload_id: str) -> pathlib.Path:
@@ -2136,12 +2195,32 @@ def _upload_dir(upload_id: str) -> pathlib.Path:
 def _cleanup_uploads(max_age_s: int = 2 * 3600) -> None:
     """Remove abandoned chunk directories so retries cannot fill the disk."""
     cutoff = time.time() - max_age_s
-    for child in _upload_root().iterdir():
-        try:
-            if child.is_dir() and child.stat().st_mtime < cutoff:
-                shutil.rmtree(child, ignore_errors=True)
-        except OSError:
-            continue
+    with os.scandir(_upload_root()) as entries:
+        for child in entries:
+            try:
+                info = child.stat(follow_symlinks=False)
+                if (stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                        and info.st_mtime < cutoff):
+                    shutil.rmtree(child.path, ignore_errors=True)
+            except OSError:
+                continue
+
+
+def _create_upload_dir(directory: pathlib.Path) -> None:
+    """Create the chunk directory without ever following a planted symlink."""
+    try:
+        os.mkdir(directory, mode=0o700)
+    except FileExistsError:
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise HTTPException(409, "upload directory is not owned by this user") from None
+
+
+def _write_private(path: pathlib.Path, data: bytes) -> None:
+    """Write a chunk file without following a symlink planted at that name."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
 
 
 async def _upload_body(request: Request, limit: int) -> bytes:
@@ -2225,27 +2304,31 @@ def _import_wakatime(store: TrackerStore, entries: list[tuple[int, Any]],
     errors: list[dict[str, Any]] = []
     for line, payload in entries:
         if not isinstance(payload, Mapping):
-            errors.append({"row": line, "error": "heartbeat must be an object"})
+            if len(errors) < 20:
+                errors.append({"row": line, "error": "heartbeat must be an object"})
             continue
         copied = dict(payload)
         if copied.get("duration_s") is None and copied.get("duration") is not None:
             copied["duration_s"] = copied["duration"]
         stamp = copied.get("time") if copied.get("time") is not None else copied.get("ts")
         if stamp is None or str(stamp).strip() == "":
-            errors.append({"row": line, "error": "missing timestamp"})
+            if len(errors) < 20:
+                errors.append({"row": line, "error": "missing timestamp"})
             continue
         try:
             parse_ts(stamp)
         except (TypeError, ValueError, OverflowError):
-            errors.append({"row": line, "error": "invalid timestamp"})
+            if len(errors) < 20:
+                errors.append({"row": line, "error": "invalid timestamp"})
             continue
         try:
             if copied.get("duration_s") is not None:
                 copied["duration_s"] = float(copied["duration_s"])
-                if copied["duration_s"] < 0:
+                if not math.isfinite(copied["duration_s"]) or copied["duration_s"] < 0:
                     raise ValueError
         except (TypeError, ValueError):
-            errors.append({"row": line, "error": "duration_s must be a positive number"})
+            if len(errors) < 20:
+                errors.append({"row": line, "error": "duration_s must be a positive number"})
             continue
         valid.append((line, copied))
 
@@ -2348,18 +2431,18 @@ async def import_wakatime_chunk(request: Request, upload_id: str, index: int,
     raw = await _upload_body(request, MAX_WAKATIME_CHUNK_BYTES)
     if index == 0:
         _cleanup_uploads()
-    directory.mkdir(parents=True, exist_ok=True)
+    _create_upload_dir(directory)
     target = directory / f"{index:05d}.part"
-    temporary = target.with_suffix(".tmp")
-    temporary.write_bytes(raw)
-    temporary.replace(target)
+    temporary = directory / f".{index:05d}.{uuid.uuid4().hex}.tmp"
+    _write_private(temporary, raw)
+    os.replace(temporary, target)
 
     if index < total - 1:
         return {"upload_id": upload_id, "complete": False,
                 "received": index + 1, "total": total, "bytes": len(raw)}
 
     missing = [slot for slot in range(total)
-               if not (directory / f"{slot:05d}.part").is_file()]
+               if not _part_exists(directory / f"{slot:05d}.part")]
     if missing:
         raise HTTPException(409, f"missing chunks: {missing[:10]}")
     size = sum((directory / f"{slot:05d}.part").stat().st_size

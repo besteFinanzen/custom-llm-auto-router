@@ -24,6 +24,10 @@ from . import skills
 from .config import Settings
 
 
+class UsageConflict(Exception):
+    """The usage event exists but is already attributed to a project."""
+
+
 def require(row: dict | None) -> dict:
     """Narrow a lookup result for the type checker.
 
@@ -2747,10 +2751,15 @@ class TrackerStore:
         project = self.resolve_project(key)
         row = self._fetchone(
             """UPDATE usage_events SET project_id = %s
-               WHERE id = %s RETURNING id, project_id""",
+               WHERE id = %s AND project_id IS NULL
+               RETURNING id, project_id""",
             (project["key"], eid))
         if not row:
-            raise KeyError(str(event_id))
+            existing = self._fetchone(
+                "SELECT project_id FROM usage_events WHERE id = %s", (eid,))
+            if existing is None:
+                raise KeyError(str(event_id))
+            raise UsageConflict("usage event is already assigned to a project")
         return {
             "ok": True,
             "event": {"id": str(row["id"]), "project_id": row["project_id"]},

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import threading
 import uuid
 from collections.abc import Mapping
@@ -85,9 +86,16 @@ def _clean_metadata(value: Any, depth: int = 0) -> Any:
     if depth > 3:
         return None
     if isinstance(value, Mapping):
-        blocked = ("prompt", "response", "content", "message", "messages", "text")
-        return {str(k)[:80]: _clean_metadata(v, depth + 1) for k, v in value.items()
-                if not any(word in str(k).lower() for word in blocked)}
+        blocked = ("prompt", "response", "content", "message", "messages", "text",
+                   "token", "secret", "password", "authorization", "api_key",
+                   "apikey", "cookie", "credential", "private")
+        out: dict[str, Any] = {}
+        for key, item in list(value.items())[:50]:
+            name = str(key)
+            if any(word in name.lower() for word in blocked):
+                continue
+            out[name[:80]] = _clean_metadata(item, depth + 1)
+        return out
     if isinstance(value, (list, tuple)):
         return [_clean_metadata(v, depth + 1) for v in value[:50]]
     if isinstance(value, (str, int, float, bool)) or value is None:
@@ -256,8 +264,8 @@ class PostgresUsage:
         event_id = str(event.get("id") or uuid.uuid4())
         ts = _timestamp(event.get("ts"))
         duration = float(event.get("duration_s") or 0)
-        if duration < 0 or duration > 86400:
-            raise ValueError("duration_s must be between 0 and 86400")
+        if not math.isfinite(duration) or duration < 0 or duration > 86400:
+            raise ValueError("duration_s must be a finite number between 0 and 86400")
         with self._lock:
             self._conn.execute(
                 """INSERT INTO work_events

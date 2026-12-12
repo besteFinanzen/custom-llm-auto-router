@@ -16,7 +16,7 @@ import pytest
 from tests.conftest import run
 from worktracker.app import create_tracker_app
 from worktracker.config import Settings
-from worktracker.store import TrackerStore
+from worktracker.store import TrackerStore, UsageConflict
 
 PROJECT = "path:/repo/demo"
 PARENT = "p" * 40
@@ -629,6 +629,14 @@ def test_usage_rows_listing_assignment_and_pagination(store):
         "WHERE id = %s", (uuid.UUID(event_id),))
     assert after == before  # only project_id changed
 
+    # Assigning an already-attributed event must not steal it into a second
+    # project: the single-assign guard reports a conflict and keeps the original.
+    with pytest.raises(UsageConflict):
+        store.assign_usage_project(event_id, "path:/repo/other")
+    unchanged = store._fetchone(
+        "SELECT project_id FROM usage_events WHERE id = %s", (uuid.UUID(event_id),))
+    assert unchanged["project_id"] == "path:/repo/new"
+
     assert store.unassigned_usage(days=30) == []
     reindexed = store.usage_events("path:/repo/new", days=30)
     assert [row["id"] for row in reindexed] == [event_id]
@@ -701,4 +709,19 @@ def test_rename_job_preset_repoints_profiles(store):
     assert store.rename_job_preset("free-and-good", "cheap") == 0
     assert store.rename_job_preset("cheap", "cheap") == 0
     assert store.rename_job_preset("", "cheap") == 0
+
+
+def test_assign_usage_endpoint_reports_conflict_on_second_assignment(api):
+    store, client = api
+    headers = {"authorization": "Bearer admin"}
+    event_id = "c0000000-0000-0000-0000-000000000001"
+    store.record_usage_event(_usage(event_id, project_id=None))
+    first = run(client.patch(f"/worktracker/api/usage/{event_id}",
+                             json={"project_key": "path:/repo/first"}, headers=headers))
+    assert first.status_code == 200, first.text
+    second = run(client.patch(f"/worktracker/api/usage/{event_id}",
+                              json={"project_key": "path:/repo/second"}, headers=headers))
+    assert second.status_code == 409
+    assert "already assigned" in second.json()["detail"]
+    assert [row["id"] for row in store.usage_events("path:/repo/first", days=30)] == [event_id]
 

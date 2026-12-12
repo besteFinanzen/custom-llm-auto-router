@@ -132,6 +132,21 @@ def test_normalize_scan_keeps_partial_coverage_details():
     assert skills.partial_coverage(report) is True
 
 
+def test_normalize_scan_without_completeness_signal_fails_closed():
+    # A bare 200 from the scanner (empty or execution-only body) is not proof
+    # that every artifact was inspected.
+    empty = skills.normalize_scan({})
+    assert empty["complete"] is False
+    assert empty["execution_successful"] is False
+    assert skills.verdict(empty) == "failed"
+
+    ran = skills.normalize_scan({"execution_successful": True, "findings": []})
+    assert ran["complete"] is False
+    assert ran["execution_successful"] is True
+    assert skills.verdict(ran) == "failed"
+    assert skills.partial_coverage(ran) is True
+
+
 def test_normalize_scan_keeps_ledger_details():
     report = skills.normalize_scan({
         "execution_successful": True,
