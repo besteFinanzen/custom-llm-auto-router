@@ -377,7 +377,8 @@ def _preset_for_job(preset: dict, job: Mapping | None) -> dict:
         merged["weights"] = {**(preset.get("weights") or {}),
                              **{str(k): float(v) for k, v in job["weights"].items()}}
     if job.get("max_cost") is not None:
-        merged["max_cost"] = min(float(preset["max_cost"]), float(job["max_cost"]))
+        merged["max_cost"] = min(float(preset.get("max_cost") or 0.0),
+                                 float(job["max_cost"]))
     if job.get("min_context") is not None:
         merged["min_context"] = max(int(preset.get("min_context") or 0),
                                     int(job["min_context"]))
@@ -580,7 +581,7 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
         (name for name in catalog.presets
          if name != preset_name
          and float(catalog.presets[name].get("max_cost") or 0.0) >= budget),
-        key=lambda name: float(catalog.presets[name]["max_cost"]))
+        key=lambda name: float(catalog.presets[name].get("max_cost") or 0.0))
     for name in order:
         alt, alt_rejected = rank_candidates(
             catalog, name, ranks, state, models,

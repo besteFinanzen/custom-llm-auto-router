@@ -159,7 +159,10 @@ def _env_token_scopes(settings) -> dict[str, str]:
         if token:
             out[token] = scope
     for key in _env_router_keys():
-        out[key] = "router"
+        # A token that is both a tracker token and a router key keeps its
+        # tracker scope: overwriting it with "router" would silently drop
+        # admin/read/hook rights. Admin already includes router access.
+        out.setdefault(key, "router")
     return out
 
 
@@ -196,7 +199,8 @@ def v1_auth(required: str = "router"):
         if token:
             # 1. Env tokens (tracker tokens + router keys)
             for env_token, scope in _env_token_scopes(settings).items():
-                if secrets.compare_digest(token, env_token):
+                if secrets.compare_digest(token.encode("utf-8"),
+                                          str(env_token).encode("utf-8")):
                     token_scope = scope
                     break
             # 2. DB keys (all/tracker mode only)
@@ -667,6 +671,7 @@ class Runtime:
                 "requested_model": rec.get("requested_model"),
                 "route_kind": rec.get("route_kind"),
                 "canonical_model": rec.get("canonical_model"),
+                "cost_source": rec.get("cost_source"),
             },
         }
         if self.worktracker:
@@ -684,11 +689,16 @@ class Runtime:
             try:
                 headers = ({"authorization": f"Bearer {self.remote_token}"}
                            if self.remote_token else {})
-                await self.client.post(
+                response = await self.client.post(
                     f"{self.remote_url}/worktracker/api/usage", json=event,
                     headers=headers, timeout=5.0)
+                if response.status_code >= 400:
+                    raise RuntimeError(
+                        f"remote mirror returned HTTP {response.status_code}")
             except Exception as exc:
                 self.worktracker_error = f"remote mirror: {type(exc).__name__}: {exc}"
+                logging.getLogger("uvicorn.error").exception(
+                    "failed to mirror usage event to %s", self.remote_url)
         if not self.tracker:
             return
         try:
@@ -783,9 +793,9 @@ def err(status: int, msg: str, typ: str = "router_error") -> JSONResponse:
 
 async def _read_json_limited(request: Request, limit: int) -> tuple[Any, bool]:
     """Read a JSON body with a hard byte ceiling before decoding it."""
-    raw = b""
+    raw = bytearray()
     async for chunk in request.stream():
-        raw += chunk
+        raw.extend(chunk)
         if len(raw) > limit:
             return None, True
     return json.loads(raw), False
@@ -1620,8 +1630,21 @@ def create_app(config_dir: pathlib.Path | None = None,
                 return err(404, f"unknown provider {pid}")
             if not prov.enabled:
                 return err(503, f"provider {pid} disabled (missing {prov.api_key_env})")
-            candidates = [DirectModel({"id": requested, "provider": pid,
-                                       "upstream": upstream, "seed_rank": 0})]
+            direct_cfg: dict[str, Any] = {
+                "id": requested, "provider": pid, "upstream": upstream, "seed_rank": 0}
+            known = rt.models.get(f"{pid}/{upstream}") or rt.models.get(requested)
+            if known is not None:
+                # Price a direct request exactly like the catalog model it names
+                # so budgets reserve real money instead of zero.
+                direct_cfg.update(
+                    cost_in=known.cost_in, cost_out=known.cost_out,
+                    cost_cache_in=known.cost_cache_in, context=known.context,
+                    tools=known.tools)
+            else:
+                # Unknown upstream: cost cannot be derived from the catalog.
+                # Mark it and reserve a configurable conservative amount below.
+                rec["cost_source"] = "estimated"
+            candidates = [DirectModel(direct_cfg)]
             rec.update(route_kind="direct", requested_model=requested,
                        canonical_model=None)
         else:
@@ -1714,7 +1737,17 @@ def create_app(config_dir: pathlib.Path | None = None,
 
         if (rt.budget and candidates
                 and (project_id or rt.wt_settings.attribution_mode != "off")):
-            reserve = _request_cost_estimate(rt, body, candidates[0]) if project_id else 0.0
+            reserve = _request_cost_estimate(rt, body, candidates[0])
+            if route_kind == "direct" and rec.get("cost_source") == "estimated":
+                # An unpriced upstream still consumes real money. Reserve a
+                # conservative, operator-configurable amount so a $0 catalog
+                # entry cannot bypass a hard budget cap.
+                try:
+                    unknown = float(rt.catalog.policy.get(
+                        "direct_unknown_cost_reserve_usd", 1.0))
+                except (TypeError, ValueError):
+                    unknown = 1.0
+                reserve = max(reserve, unknown)
             budget = await asyncio.to_thread(
                 partial(rt.budget.check, project_id or "", meta.get("branch"),
                         True, reserve, session=session))
@@ -2021,9 +2054,13 @@ def create_app(config_dir: pathlib.Path | None = None,
                        "PostgreSQL tracking is disabled; set DATABASE_URL",
                        "tracking_unavailable")
         try:
-            payload = await request.json()
+            payload, too_large = await _read_json_limited(request, 1_048_576)
         except Exception:
+            logging.getLogger("uvicorn.error").exception(
+                "work event body could not be decoded")
             return err(400, "expected a JSON object", "bad_work_event")
+        if too_large:
+            return err(413, "work event body is too large", "request_too_large")
         if not isinstance(payload, dict):
             return err(400, "expected a JSON object", "bad_work_event")
         event = {
@@ -2045,11 +2082,23 @@ def create_app(config_dir: pathlib.Path | None = None,
             event_id = await asyncio.to_thread(rt.tracker.record_work_event, event)
         except (ValueError, TypeError) as exc:
             return err(400, str(exc), "bad_work_event")
-        except Exception as exc:
-            rt.tracker_error = f"{type(exc).__name__}: {exc}"
-            return err(503, f"PostgreSQL work store unavailable: {rt.tracker_error}",
-                       "tracking_unavailable")
+        except Exception:
+            logging.getLogger("uvicorn.error").exception(
+                "work event could not be stored")
+            return err(503, "PostgreSQL work store unavailable", "tracking_unavailable")
         return {"ok": True, "id": event_id}
+
+    @app.get("/dashboard.js")
+    async def dashboard_js():
+        return Response(
+            (pathlib.Path(__file__).resolve().parent / "dashboard.js").read_text(),
+            media_type="application/javascript", headers={"Cache-Control": "no-store"})
+
+    @app.get("/history.js")
+    async def history_js():
+        return Response(
+            (pathlib.Path(__file__).resolve().parent / "history.js").read_text(),
+            media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
     @app.get("/dashboard")
     async def dashboard():

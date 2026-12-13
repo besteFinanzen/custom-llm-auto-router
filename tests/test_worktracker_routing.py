@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import json
 
 import httpx
 import pytest
@@ -412,6 +413,48 @@ def test_budget_reservation_uses_the_selected_model_not_a_global_max(client, stu
     }, headers=complete_headers()))
     assert response.status_code == 200
     assert stub.httpd.state["received"][-1]["model"] == "cheap"
+
+
+def _direct_budget(client):
+    """A hard $0.50 cost cap so a reservation decides the request."""
+    runtime = client._transport.app.state.wt_runtime
+    runtime.budget = BudgetGate(FakeBudgetStore({
+        "blocked": False, "warnings": [], "blocked_by": [],
+        "budgets": [{"id": "cap", "metric": "cost", "used": 0, "limit": 0.5,
+                     "period": "monthly", "hard_block": True, "warn_pct": 80}],
+    }), Settings(database_url="postgres://test", budget_cache_s=0))
+    return runtime
+
+
+def test_unpriced_direct_model_reserves_a_conservative_amount(client, stub, tmp_path):
+    _direct_budget(client)
+    response = run(client.post("/v1/chat/completions", json={
+        "model": "direct/fake/unknown", "messages": [{"role": "user", "content": "hi"}],
+    }, headers=complete_headers()))
+    assert response.status_code == 429
+    assert response.json()["error"]["code"] == "budget_exceeded"
+    assert stub.httpd.state["received"] == []
+    decisions = (tmp_path / "state" / "decisions.jsonl").read_text().splitlines()
+    assert json.loads(decisions[-1])["cost_source"] == "estimated"
+
+
+def test_priced_direct_model_uses_the_catalog_price(client, stub):
+    _direct_budget(client)
+    response = run(client.post("/v1/chat/completions", json={
+        "model": "direct/fake/mid", "messages": [{"role": "user", "content": "hi"}],
+    }, headers=complete_headers()))
+    assert response.status_code == 200
+    assert stub.httpd.state["received"][-1]["model"] == "mid"
+
+
+def test_unpriced_direct_reserve_is_configurable(client, stub):
+    runtime = _direct_budget(client)
+    runtime.catalog.policy["direct_unknown_cost_reserve_usd"] = 0.0
+    response = run(client.post("/v1/chat/completions", json={
+        "model": "direct/fake/unknown", "messages": [{"role": "user", "content": "hi"}],
+    }, headers=complete_headers()))
+    assert response.status_code == 200
+    assert stub.httpd.state["received"][-1]["model"] == "unknown"
 
 
 def test_only_no_train_blocks_providers_that_train_or_are_unknown(client):

@@ -83,7 +83,7 @@ class Client:
         self.pages = pages
         self.closed = False
 
-    def get(self, url: str):
+    def stream(self, _method: str, url: str):
         result = self.pages[url]
         if isinstance(result, Exception):
             raise result
@@ -97,10 +97,21 @@ class Response:
     def __init__(self, text: str, ok: bool = True):
         self.text = text
         self.ok = ok
+        self.is_redirect = False
+        self.headers: dict[str, str] = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        return None
 
     def raise_for_status(self) -> None:
         if not self.ok:
             raise RuntimeError("upstream returned 503")
+
+    def iter_bytes(self):
+        yield self.text.encode()
 
 
 def test_refresh_preserves_old_component_and_does_not_leave_temp_files(tmp_path) -> None:

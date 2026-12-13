@@ -664,7 +664,7 @@ async function renderJobs(host) {
     editor.querySelector("#job-preview").addEventListener("click", async () => {
       try {
         const result = await api.post("/jobs/preview", {
-          job: editor.querySelector("#job-name").value.trim() || null,
+          name: editor.querySelector("#job-name").value.trim() || "preview",
           prompt: editor.querySelector("#job-prompt").value,
           base_preset: editor.querySelector("#job-base").value.trim() || "medium",
           min_scores: JSON.parse(editor.querySelector("#job-scores").value || "{}"),
@@ -673,9 +673,9 @@ async function renderJobs(host) {
           <div class="eyebrow">Would route to</div>
           <div class="mono" style="margin:4px 0 10px">${esc(result.would_route || "(none)")}</div>
           ${table({ columns: [{ label: "Candidate" }, { label: "Score", num: true }, { label: "$/1M", num: true }],
-            rows: (result.candidates || []).map((item) => [`<span class="mono">${esc(item.model)}</span>`,
+            rows: (result.eligible || []).map((item) => [`<span class="mono">${esc(item.id)}</span>`,
               `<span class="num">${Number(item.score).toFixed(2)}</span>`,
-              `<span class="num">${usd(item.blended_cost, { precise: true })}</span>`]), compact: true }).html}
+              `<span class="num">${usd(item.cost_blended, { precise: true })}</span>`]), compact: true }).html}
         </div>`;
       } catch (error) { toast(error.message, "err"); }
     });

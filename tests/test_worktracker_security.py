@@ -5,6 +5,7 @@ CSRF and share-projection helpers directly so regressions are cheap to catch.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import stat
 from types import SimpleNamespace
@@ -20,6 +21,8 @@ from worktracker.api import (
     _allowed_origins,
     _client_ip,
     _harden,
+    _import_wakatime,
+    _json,
     _origin_ok,
     _origin_tuple,
     _public_base_url,
@@ -27,6 +30,7 @@ from worktracker.api import (
     _redact_url,
     _safe_providers,
     _session_token,
+    _set_session_cookie,
     _setup_token_value,
     _share_commit,
     _share_feature,
@@ -148,6 +152,103 @@ def test_clean_metadata_drops_secrets_and_caps_depth_and_size():
         assert forbidden not in rendered
     assert len(cleaned["safe"]) == 500
     assert cleaned["deep"]["a"]["b"]["c"] is None
+
+
+def test_upload_root_is_private_and_never_follows_planted_symlinks(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+
+    import worktracker.api as api
+
+    monkeypatch.setenv("ROUTER_STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(api, "_UPLOAD_ROOT", None)
+    root = api._upload_root()
+    assert root == tmp_path / "niktrack-uploads"
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep")
+    link = root / "00000.part"
+    link.symlink_to(victim)
+    with pytest.raises(OSError):
+        api._write_private(link, b"overwrite")
+    assert victim.read_text() == "keep"
+
+    fake_dir = root / "pretend-dir"
+    fake_dir.symlink_to(tmp_path)
+    with pytest.raises(HTTPException) as excinfo:
+        api._create_upload_dir(fake_dir)
+    assert excinfo.value.status_code == 409
+
+
+def test_require_https_forces_a_secure_host_cookie_behind_plain_http():
+    settings = Settings(database_url="postgres://test", require_https=True)
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(wt_settings=settings)),
+        url=SimpleNamespace(scheme="http"), headers={})
+    response = Response()
+    _set_session_cookie(response, request, "tok", 60)  # type: ignore[arg-type]
+    cookie = response.headers["set-cookie"]
+    assert cookie.startswith("__Host-niktrack_session=tok")
+    assert "Secure" in cookie and "HttpOnly" in cookie
+
+
+def test_json_body_streams_with_a_hard_byte_ceiling():
+    from fastapi import HTTPException
+
+    class Streamed:
+        def __init__(self):
+            self.headers: dict[str, str] = {}
+
+        async def stream(self):
+            yield b"a" * (3 * 1024 * 1024)
+            yield b"b" * (2 * 1024 * 1024)
+
+    async def consume():
+        await _json(Streamed())  # type: ignore[arg-type]
+
+    with pytest.raises(HTTPException) as excinfo:
+        asyncio.run(consume())
+    assert excinfo.value.status_code == 413
+
+
+def test_wakatime_import_rejects_non_finite_duration_and_caps_errors():
+    base = {"time": "2025-01-01T00:00:00Z", "project": "demo", "entity": "a.py"}
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        result = _import_wakatime(None, [(1, {**base, "duration_s": bad})], True)
+        assert result["valid"] == 0
+        assert result["errors"][0]["error"].startswith("duration_s")
+
+    rows = [(line, {**base, "duration_s": -1}) for line in range(1, 31)]
+    result = _import_wakatime(None, rows, True)
+    assert len(result["errors"]) == 20
+
+
+def test_router_work_event_rejects_non_finite_duration():
+    import tracker as router_tracker
+
+    event = {"actor": "human", "ts": "2025-01-01T00:00:00Z"}
+    # Validation runs before the store is touched, so a shell instance is enough.
+    shell = object.__new__(router_tracker.PostgresUsage)
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite"):
+            shell.record_work_event({**event, "duration_s": bad})
+
+
+def test_router_metadata_cleanup_matches_secret_policy():
+    import tracker as router_tracker
+    from worktracker.store import _clean_metadata as store_clean_metadata
+
+    payload = {
+        "authorization": "Bearer x", "api_key": "sk", "apikey": "sk2",
+        "token": "t", "secret": "s", "password": "p", "cookie": "c",
+        "credential": "cred", "private_key": "k", "prompt": "no", "safe": "ok",
+        "cached_tokens": 12, "input_tokens": 3, "output_tokens": 4,
+    }
+    expected = {"safe": "ok", "cached_tokens": 12, "input_tokens": 3, "output_tokens": 4}
+    assert router_tracker._clean_metadata(payload) == expected
+    # The tracker store must apply the same policy so work events sent through
+    # the gateway keep the operational token counts too.
+    assert store_clean_metadata(payload) == expected
 
 
 def test_redact_url_masks_only_secret_query_values():

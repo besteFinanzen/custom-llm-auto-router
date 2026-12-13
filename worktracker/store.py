@@ -24,6 +24,10 @@ from . import skills
 from .config import Settings
 
 
+class UsageConflict(Exception):
+    """The usage event exists but is already attributed to a project."""
+
+
 def require(row: dict | None) -> dict:
     """Narrow a lookup result for the type checker.
 
@@ -93,12 +97,17 @@ def _clean_metadata(value: Any, depth: int = 0) -> Any:
         blocked = ("prompt", "response", "content", "message", "messages", "text",
                    "token", "secret", "password", "authorization", "api_key",
                    "apikey", "cookie", "credential", "private")
+        # Token *counts* are operational data, not secrets: keep the known
+        # usage keys even though their names contain "token".
+        allowed = {"cached_tokens", "input_tokens", "output_tokens", "total_tokens",
+                   "prompt_tokens", "completion_tokens", "reasoning_tokens"}
         out: dict[str, Any] = {}
         # Cap the number of keys as well as each value: metadata is operational
         # context, never a place to smuggle large or secret payloads.
         for key, item in list(value.items())[:50]:
             name = str(key)
-            if any(word in name.lower() for word in blocked):
+            if name.lower() not in allowed and any(
+                    word in name.lower() for word in blocked):
                 continue
             out[name[:80]] = _clean_metadata(item, depth + 1)
         return out
@@ -2747,10 +2756,15 @@ class TrackerStore:
         project = self.resolve_project(key)
         row = self._fetchone(
             """UPDATE usage_events SET project_id = %s
-               WHERE id = %s RETURNING id, project_id""",
+               WHERE id = %s AND project_id IS NULL
+               RETURNING id, project_id""",
             (project["key"], eid))
         if not row:
-            raise KeyError(str(event_id))
+            existing = self._fetchone(
+                "SELECT project_id FROM usage_events WHERE id = %s", (eid,))
+            if existing is None:
+                raise KeyError(str(event_id))
+            raise UsageConflict("usage event is already assigned to a project")
         return {
             "ok": True,
             "event": {"id": str(row["id"]), "project_id": row["project_id"]},

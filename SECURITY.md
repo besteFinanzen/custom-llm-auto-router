@@ -71,7 +71,13 @@ backup.
 
 - Set `TRACKER_PUBLIC_URL` so share links and CSRF checks use a fixed origin.
 - Set `TRACKER_ALLOWED_HOSTS` and `TRACKER_TRUSTED_PROXIES` when running behind a
-  reverse proxy. Forwarded headers from untrusted peers are ignored.
+  reverse proxy. Forwarded headers from untrusted peers are ignored. The login
+  throttle keys on the resolved client address, so a misconfigured deployment
+  without trusted proxies treats every user as the proxy itself; the server logs
+  a startup warning when `TRACKER_PUBLIC_URL` is https but no proxies are listed.
+- When TLS terminates at a proxy that cannot supply a trustworthy
+  `X-Forwarded-Proto`, set `TRACKER_REQUIRE_HTTPS=true` so session cookies stay
+  `Secure`/`__Host-` instead of downgrading to plain HTTP.
 - Set `TRACKER_SETUP_TOKEN` (or create `state/setup_token` with mode `0600`) on a
   remote first boot; without it, owner setup is loopback-only.
 - Use TLS at the proxy. The app sends CSP, HSTS (when HTTPS), nosniff,
@@ -79,7 +85,9 @@ backup.
 - Run a single replica unless the JSON routing state is shared, and keep the
   master-key file outside the state volume.
 - Keep `/v1` key-protected and set a request rate/body policy in `catalog.yaml` if
-  the gateway is reachable by less-trusted clients.
+  the gateway is reachable by less-trusted clients. `direct_unknown_cost_reserve_usd`
+  (default `1.0`) reserves that amount against cost budgets for `direct/` requests
+  whose model is not in the catalog, so an unpriced route cannot bypass a hard cap.
 - Run skill scanning in the separate `deploy/scanner` container: non-root,
   read-only root filesystem, `/tmp` tmpfs, `cap_drop: [ALL]`, no published port
   and no network beyond the internal scanner network. It receives uploaded file

@@ -105,6 +105,10 @@ required alongside the application when `DATABASE_URL` points elsewhere.
 | `coder` | 2.00 | 131k ctx, tools, coding-weighted | execution subagents |
 
 Tune everything in `catalog.yaml` (`presets.*.max_cost`, `weights`, `min_context`).
+`policy.direct_unknown_cost_reserve_usd` (default `1.0`) is reserved against cost
+budgets for `direct/<provider>/<upstream>` requests whose model is not in the
+catalog; known direct models use their catalog price. Such usage events carry
+`cost_source: estimated`.
 
 Presets are not the only exposed models. `/v1/models` also lists canonical model
 IDs such as `deepseek-v4.1-flash` and pinned aliases such as
