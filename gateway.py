@@ -2090,13 +2090,15 @@ def create_app(config_dir: pathlib.Path | None = None,
 
     @app.get("/dashboard.js")
     async def dashboard_js():
-        return Response((pathlib.Path(__file__).resolve().parent / "dashboard.js").read_text(),
-                        media_type="application/javascript")
+        return Response(
+            (pathlib.Path(__file__).resolve().parent / "dashboard.js").read_text(),
+            media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
     @app.get("/history.js")
     async def history_js():
-        return Response((pathlib.Path(__file__).resolve().parent / "history.js").read_text(),
-                        media_type="application/javascript")
+        return Response(
+            (pathlib.Path(__file__).resolve().parent / "history.js").read_text(),
+            media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
     @app.get("/dashboard")
     async def dashboard():

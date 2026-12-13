@@ -97,12 +97,17 @@ def _clean_metadata(value: Any, depth: int = 0) -> Any:
         blocked = ("prompt", "response", "content", "message", "messages", "text",
                    "token", "secret", "password", "authorization", "api_key",
                    "apikey", "cookie", "credential", "private")
+        # Token *counts* are operational data, not secrets: keep the known
+        # usage keys even though their names contain "token".
+        allowed = {"cached_tokens", "input_tokens", "output_tokens", "total_tokens",
+                   "prompt_tokens", "completion_tokens", "reasoning_tokens"}
         out: dict[str, Any] = {}
         # Cap the number of keys as well as each value: metadata is operational
         # context, never a place to smuggle large or secret payloads.
         for key, item in list(value.items())[:50]:
             name = str(key)
-            if any(word in name.lower() for word in blocked):
+            if name.lower() not in allowed and any(
+                    word in name.lower() for word in blocked):
                 continue
             out[name[:80]] = _clean_metadata(item, depth + 1)
         return out

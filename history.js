@@ -204,6 +204,7 @@ async function load() {
   loading = true;
   try {
     const q = new URLSearchParams({days: String(days), metric, project});
+    const headers = {};
     if (apiToken) headers['Authorization'] = 'Bearer ' + apiToken;
     const r = await fetch('/v1/history?' + q.toString(), {headers});
     if (r.status === 401) {

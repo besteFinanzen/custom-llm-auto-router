@@ -2045,9 +2045,9 @@ async def list_jobs(request: Request):
 async def upsert_job(name: str, request: Request):
     payload = await _json(request)
     try:
-        # PUT is a partial update: the SPA never sends every field, and a full
-        # replace would silently clear weights/cost/context/require_tools.
-        existing = _job_profiles(request).get(name) or {}
+        # PUT is a partial update: merge only the stored override, so fields the
+        # SPA does not send still follow later edits to jobs.yaml defaults.
+        existing = await _run(_store(request).get_job, name) or {}
         clean = job_profiles.validate({**existing, **dict(payload), "name": name},
                                       _preset_names(request))
         saved = await _run(_store(request).upsert_job, clean)
@@ -2077,7 +2077,7 @@ async def preview_job(request: Request):
     try:
         clean = job_profiles.validate(
             {**dict(profile), "name": str(payload.get("name")
-                                         or nested
+                                         or profile.get("name")
                                          or "preview")},
             _preset_names(request))
     except Exception as exc:

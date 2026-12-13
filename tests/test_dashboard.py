@@ -148,7 +148,11 @@ def test_router_mode_dashboards_use_external_scripts(tmp_path, stub, monkeypatch
             js = run(client.get(script))
             assert js.status_code == 200
             assert js.headers["content-type"].startswith("application/javascript")
+            assert js.headers["cache-control"] == "no-store"
             assert "const $" in js.text
+            # `headers` must be declared before it is used; the extraction from
+            # the inline block once dropped the declaration and broke both pages.
+            assert "const headers" in js.text
     finally:
         run(client.aclose())
 

@@ -236,13 +236,19 @@ def test_router_work_event_rejects_non_finite_duration():
 
 def test_router_metadata_cleanup_matches_secret_policy():
     import tracker as router_tracker
+    from worktracker.store import _clean_metadata as store_clean_metadata
 
-    cleaned = router_tracker._clean_metadata({
+    payload = {
         "authorization": "Bearer x", "api_key": "sk", "apikey": "sk2",
         "token": "t", "secret": "s", "password": "p", "cookie": "c",
         "credential": "cred", "private_key": "k", "prompt": "no", "safe": "ok",
-    })
-    assert cleaned == {"safe": "ok"}
+        "cached_tokens": 12, "input_tokens": 3, "output_tokens": 4,
+    }
+    expected = {"safe": "ok", "cached_tokens": 12, "input_tokens": 3, "output_tokens": 4}
+    assert router_tracker._clean_metadata(payload) == expected
+    # The tracker store must apply the same policy so work events sent through
+    # the gateway keep the operational token counts too.
+    assert store_clean_metadata(payload) == expected
 
 
 def test_redact_url_masks_only_secret_query_values():

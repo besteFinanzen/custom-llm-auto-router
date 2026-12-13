@@ -310,6 +310,7 @@ function online(on) {
 async function tick() {
   if (paused) return;
   try {
+    const headers = {};
     if (apiToken) headers['Authorization'] = 'Bearer ' + apiToken;
     const r = await fetch('/v1/spend', {headers});
     if (r.status === 401) {
