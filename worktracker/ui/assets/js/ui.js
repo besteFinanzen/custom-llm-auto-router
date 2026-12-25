@@ -67,8 +67,20 @@ export function errorText(error) {
 
 export function modal({ title, subtitle = "", body = "", actions = [], onClose } = {}) {
   const root = document.getElementById("modals");
+  let closed = false;
+  const onKey = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault?.();
+      close();
+    }
+  };
   const close = () => {
-    root.replaceChildren();
+    if (closed) return;
+    closed = true;
+    document.removeEventListener("keydown", onKey);
+    // An action may have opened a replacement modal in the same root. Only
+    // clear the root when this modal is still the one mounted there.
+    if (root.contains(backdrop)) root.replaceChildren();
     if (onClose) onClose();
   };
   const backdrop = el("div", { class: "modal-backdrop", role: "presentation" });
@@ -101,9 +113,7 @@ export function modal({ title, subtitle = "", body = "", actions = [], onClose }
   }
   backdrop.append(dialog);
   root.replaceChildren(backdrop);
-  document.addEventListener("keydown", function onKey(event) {
-    if (event.key === "Escape") { close(); document.removeEventListener("keydown", onKey); }
-  });
+  document.addEventListener("keydown", onKey);
   return { root: dialog, close };
 }
 
