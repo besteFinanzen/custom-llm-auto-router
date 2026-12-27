@@ -315,3 +315,24 @@ def test_ordered_preset_exposes_pinned_candidates(tmp_path):
     scored = {e["id"]: e for e in index_no_pinned.list_models(State(pathlib.Path("/tmp/state")))}["low"]["router"]
     assert "candidate_ids" not in scored
     assert scored["on_no_match"] == "fallback"
+
+def test_preset_entries_expose_discussion_mode_and_config(tmp_path):
+    index = _index(tmp_path, [_model("pa/flash", "pa", "vendor/flash")], presets={
+        "low": PRESETS["low"],
+        "debate": {
+            **PRESETS["medium"], "mode": "discussion",
+            "discussion": {"participants": 4, "rounds": 3, "judge": "auto",
+                           "show_thinking": False},
+        },
+    })
+
+    by_id = {e["id"]: e for e in index.list_models(State(tmp_path / "state"))}
+
+    assert by_id["low"]["router"]["mode"] == "standard"
+    assert "discussion" not in by_id["low"]["router"]
+    debate = by_id["debate"]["router"]
+    assert debate["mode"] == "discussion"
+    assert debate["discussion"] == {
+        "participants": 4, "rounds": 3, "judge": "auto", "show_thinking": False,
+    }
+

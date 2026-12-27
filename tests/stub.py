@@ -130,6 +130,21 @@ class StubHandler(BaseHTTPRequestHandler):
                 "usage": {"prompt_tokens": 100, "completion_tokens": 50,
                           "cost": 0.0123456789},
             })
+        if isinstance(action, str) and action.startswith("json_tool_call:"):
+            tool_name = action.split(":", 1)[1]
+            call_id = f"call_stub_{tool_name}"
+            return self._send(200, {
+                "id": "c", "object": "chat.completion",
+                "choices": [{"index": 0, "finish_reason": "tool_calls",
+                             "message": {
+                                 "role": "assistant", "content": None,
+                                 "tool_calls": [{
+                                     "id": call_id, "type": "function",
+                                     "function": {"name": tool_name,
+                                                  "arguments": "{}"}}]}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 7,
+                          "total_tokens": 18},
+            })
         return self._send(200, {
             "id": "c", "object": "chat.completion",
             "choices": [{"index": 0, "finish_reason": "stop",

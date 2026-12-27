@@ -396,6 +396,8 @@ class Runtime:
         self.models: dict[str, Model] = {}
         self.model_index = ModelIndex(self.models, self.catalog.presets, self.ranks)
         self.rate_events: dict[str, tuple[int, float]] = {}
+        self.discussion_pending: dict[str, dict[str, Any]] = {}
+        self.discussion_judge_turns: dict[str, dict[str, Any]] = {}
         self.bootstrap_cache: tuple[float, str, str, str] | None = None
         self.bootstrap_sent: dict[str, float] = {}
         self.tracker_error: str | None = None
@@ -629,7 +631,7 @@ class Runtime:
             preset=rec.get("preset") or "direct", model=model.id,
             session=rec.get("session"), kind=rec.get("kind"))
         event = {
-            "id": rec.get("request_id") or str(uuid.uuid4()),
+            "id": rec.get("event_id") or rec.get("request_id") or str(uuid.uuid4()),
             "ts": rec.get("ts"),
             "session": rec.get("session"),
             "project_id": rec.get("project_id"),
@@ -667,6 +669,16 @@ class Runtime:
                 "requested_model": rec.get("requested_model"),
                 "route_kind": rec.get("route_kind"),
                 "canonical_model": rec.get("canonical_model"),
+                # Discussion preset calls share the parent request id while each
+                # upstream call gets a unique event id; role/round metadata lets
+                # the tracker attribute cost without rewriting usage history.
+                "parent_request_id": rec.get("request_id"),
+                "discussion_role": rec.get("discussion_role"),
+                "discussion_round": rec.get("discussion_round"),
+                "discussion_participant": rec.get("discussion_participant"),
+                "discussion_preset": rec.get("discussion_preset"),
+                "discussion_tool_continuation": bool(
+                    rec.get("discussion_tool_continuation")),
             },
         }
         if self.worktracker:
@@ -1749,6 +1761,36 @@ def create_app(config_dir: pathlib.Path | None = None,
                     "provider is 'yes' or 'unknown' for trains_on_data; declare "
                     "trains_on_data: no on a provider or turn the policy off",
                     "no_training_data_policy")
+
+        if route_kind == "preset" and candidates:
+            active_name = str(rec.get("preset") or "")
+            active_preset = rt.catalog.presets.get(active_name) or {}
+            if str(active_preset.get("mode") or "").strip().lower() == "discussion":
+                import discussion as discussion_mod
+                try:
+                    response = await discussion_mod.handle_discussion(
+                        rt, body=body, rec=rec, stream=stream, preset_name=active_name,
+                        candidates=candidates,
+                        raw_config=active_preset.get("discussion"))
+                except discussion_mod.DiscussionError as exc:
+                    rec["error"] = exc.message
+                    rt.log_decision(rec)
+                    return discussion_mod._error(exc.status, exc.message, exc.typ)
+                except Exception as exc:
+                    rec["error"] = f"{type(exc).__name__}: {exc}"
+                    logging.getLogger("uvicorn.error").exception(
+                        "discussion request failed for preset %s", active_name)
+                    rt.log_decision(rec)
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": {
+                            "message": f"discussion failed: {rec['error']}",
+                            "type": "discussion_error",
+                            "code": "503",
+                        }})
+                if setup_headers:
+                    response.headers.update(setup_headers)
+                return response
 
         if not candidates:
             rec["error"] = "free-only budget" if free_only else "no candidates"

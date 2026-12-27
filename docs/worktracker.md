@@ -412,6 +412,60 @@ The preset's `min_context` is also advertised as `router.context` in
 `/v1/models` (a zero/blank value stays `null`), so clients can size their
 compaction against the window the router actually requires.
 
+### Discussion routers
+
+Set `mode: discussion` on a router to turn it into a multi-model debate. The
+preset's ordered `candidates` list (or the automatic benchmark order when none
+is pinned) is grouped by canonical model so every participant is a distinct
+model; other providers of the same canonical model remain failover for that
+participant. The top-ranked eligible model is reserved as the judge and its
+canonical group is removed from the participant pool. Participants run tool-free
+in parallel for round 1, then see the previous round to critique and revise for
+rounds 2..R; the judge then receives the transcript and the caller's original
+tools to synthesize the final answer.
+
+```yaml
+presets:
+  debate:
+    max_cost: 2.0
+    weights: {aa_intelligence: 0.60, aa_coding: 0.40}
+    mode: discussion
+    discussion:
+      participants: 3      # distinct canonical models, 2..16
+      rounds: 2            # revision rounds after round 1, 1..10
+      judge: auto          # top-ranked eligible model, reserved
+      show_thinking: true  # expose the transcript as reasoning_content
+```
+
+The transcript streams as `reasoning_content` deltas before the judge's answer
+(or appears as `message.reasoning_content` in non-stream responses) and is never
+stored server-side; final responses carry `discussion` metadata with the
+participants, rounds, judge and total cost. Each participant and judge upstream
+call is billed and recorded separately with a unique `event_id`, the same
+parent `request_id`, and `discussion_role` / `discussion_round` metadata so
+usage history stays immutable. `policy.discussion_max_cost_usd` and
+`policy.discussion_deadline_seconds` optionally stop a debate early between
+rounds.
+
+If fewer distinct participants remain after reserving the judge than
+`participants` asks for, a request that includes a `question` tool receives an
+in-chat `question` tool call with "Use N participants" and "Cancel" options; the
+proxy keeps short-lived in-flight state keyed by session+turn (TTL
+`policy.discussion_poll_ttl_seconds`, default 600s) and resumes the debate when
+the tool result arrives. Requests without a `question` tool silently shrink to
+the available models (minimum 2); fewer than two distinct participants returns
+`400 discussion_short_pool`. A judge tool call followed by a tool result is
+routed straight back to the judge without restarting the debate, including
+judge `question` calls; this continuation shortcut requires a recent recorded
+debate turn in the same session+turn. Poll and judge-continuation state is
+process-memory only, so it is not shared across multiple router workers and is
+lost on restart.
+
+`/v1/models` exposes the configuration as `router.mode` (`standard` or
+`discussion`) and `router.discussion` for discussion presets. The dashboard's
+custom router card has a **Discussion mode** toggle with participants, rounds,
+auto judge and show-thinking controls.
+
 Reasoning effort is applied per selected model: discovery, models.dev and a
 catalog `efforts:` list provide the levels a model accepts, and an unsupported
 requested level falls back to the nearest supported one (ties prefer the lower,
