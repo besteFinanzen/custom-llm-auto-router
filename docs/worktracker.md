@@ -431,8 +431,8 @@ presets:
     weights: {aa_intelligence: 0.60, aa_coding: 0.40}
     mode: discussion
     discussion:
-      participants: 3      # distinct canonical models, min 2
-      rounds: 2            # revision rounds after round 1, min 1
+      participants: 3      # distinct canonical models, 2..16
+      rounds: 2            # revision rounds after round 1, 1..10
       judge: auto          # top-ranked eligible model, reserved
       show_thinking: true  # expose the transcript as reasoning_content
 ```
@@ -455,7 +455,11 @@ proxy keeps short-lived in-flight state keyed by session+turn (TTL
 the tool result arrives. Requests without a `question` tool silently shrink to
 the available models (minimum 2); fewer than two distinct participants returns
 `400 discussion_short_pool`. A judge tool call followed by a tool result is
-routed straight back to the judge without restarting the debate.
+routed straight back to the judge without restarting the debate, including
+judge `question` calls; this continuation shortcut requires a recent recorded
+debate turn in the same session+turn. Poll and judge-continuation state is
+process-memory only, so it is not shared across multiple router workers and is
+lost on restart.
 
 `/v1/models` exposes the configuration as `router.mode` (`standard` or
 `discussion`) and `router.discussion` for discussion presets. The dashboard's

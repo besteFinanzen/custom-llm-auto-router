@@ -45,6 +45,8 @@ _PRESET_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _ON_NO_MATCH = ("fallback", "error")
 _DISCUSSION_FIELDS = ("participants", "rounds", "judge", "show_thinking")
 _DISCUSSION_DEFAULTS = {"participants": 3, "rounds": 2, "judge": "auto", "show_thinking": True}
+_DISCUSSION_MAX_PARTICIPANTS = 16
+_DISCUSSION_MAX_ROUNDS = 10
 
 # Balance types and the numeric caps each one understands. The UI renders one
 # field per entry, and anything outside the map is dropped on save.
@@ -69,7 +71,8 @@ def _number(value: Any, field: str, *, minimum: float | None = None) -> float:
     return number
 
 
-def _int_field(value: Any, field: str, *, minimum: int = 0) -> int:
+def _int_field(value: Any, field: str, *, minimum: int = 0,
+               maximum: int | None = None) -> int:
     if isinstance(value, bool):
         raise CatalogAdminError(f"{field} must be an integer")
     try:
@@ -81,6 +84,8 @@ def _int_field(value: Any, field: str, *, minimum: int = 0) -> int:
     result = int(number)
     if result < minimum:
         raise CatalogAdminError(f"{field} must be >= {minimum}")
+    if maximum is not None and result > maximum:
+        raise CatalogAdminError(f"{field} must be <= {maximum}")
     return result
 
 
@@ -157,10 +162,11 @@ def validate_presets(value: Any) -> dict[str, dict[str, Any]]:
             if "participants" in discussion:
                 normalized["participants"] = _int_field(
                     discussion["participants"], f"{name}.discussion.participants",
-                    minimum=2)
+                    minimum=2, maximum=_DISCUSSION_MAX_PARTICIPANTS)
             if "rounds" in discussion:
                 normalized["rounds"] = _int_field(
-                    discussion["rounds"], f"{name}.discussion.rounds", minimum=1)
+                    discussion["rounds"], f"{name}.discussion.rounds",
+                    minimum=1, maximum=_DISCUSSION_MAX_ROUNDS)
             if "judge" in discussion:
                 judge = str(discussion["judge"] or "").strip().lower()
                 if judge != "auto":

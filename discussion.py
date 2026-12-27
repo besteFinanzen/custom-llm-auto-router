@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
@@ -43,6 +44,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
 DEFAULT_POLL_TTL_SECONDS = 600.0
 DEFAULT_DEADLINE_SECONDS = 300.0
 DEFAULT_MAX_COST_USD = 0.0
+MAX_PARTICIPANTS = 16
+MAX_ROUNDS = 10
 
 
 class DiscussionError(Exception):
@@ -64,21 +67,35 @@ def _error(status: int, message: str, typ: str = "discussion_error",
     return JSONResponse(status_code=status, content={"error": error})
 
 
+def _bool_config(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lower = value.strip().lower()
+        if lower in {"true", "1", "yes", "on"}:
+            return True
+        if lower in {"false", "0", "no", "off", ""}:
+            return False
+    return default
+
+
 def config(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     out = dict(DEFAULT_CONFIG)
     if isinstance(raw, Mapping):
         if "participants" in raw:
             try:
-                out["participants"] = max(2, int(raw["participants"]))
+                out["participants"] = min(
+                    MAX_PARTICIPANTS, max(2, int(raw["participants"])))
             except (TypeError, ValueError):
                 pass
         if "rounds" in raw:
             try:
-                out["rounds"] = max(1, int(raw["rounds"]))
+                out["rounds"] = min(MAX_ROUNDS, max(1, int(raw["rounds"])))
             except (TypeError, ValueError):
                 pass
         if "show_thinking" in raw:
-            out["show_thinking"] = bool(raw["show_thinking"])
+            out["show_thinking"] = _bool_config(
+                raw["show_thinking"], bool(DEFAULT_CONFIG["show_thinking"]))
         if raw.get("judge"):
             out["judge"] = str(raw["judge"]).strip().lower() or "auto"
     return out
@@ -179,14 +196,36 @@ def strip_question_exchange(messages: Any) -> list[dict[str, Any]]:
     return [dict(item) for item in items if isinstance(item, Mapping)]
 
 
-def is_judge_tool_continuation(messages: Any) -> bool:
-    """True when the caller is returning a judge tool result, not a new turn.
+def conversation_prefix(messages: Any) -> list[dict[str, Any]]:
+    """Return the user/assistant history before any trailing tool exchange.
 
-    The judge receives the original tools. If it emits a tool call, the next
-    request carries the assistant tool call followed by tool results; those
-    continuations must go straight back to the judge instead of restarting the
-    whole debate. A ``question`` tool result is handled by the poll-resume path
-    before this check.
+    Used as the identity of a discussion turn: poll answers and repeated judge
+    tool continuations append tool exchanges to the same base prefix.
+    """
+    items: list[Any] = _without_bootstrap(messages)
+    while items:
+        cut = len(items)
+        while cut > 0 and isinstance(items[cut - 1], Mapping) \
+                and items[cut - 1].get("role") == "tool":
+            cut -= 1
+        if cut == len(items):
+            break
+        if cut > 0 and isinstance(items[cut - 1], Mapping) \
+                and items[cut - 1].get("role") == "assistant" \
+                and items[cut - 1].get("tool_calls"):
+            items = items[:cut - 1]
+            continue
+        break
+    return [dict(item) for item in items if isinstance(item, Mapping)]
+
+
+def is_judge_tool_continuation(messages: Any) -> bool:
+    """True when the caller is returning a tool result for the judge.
+
+    Gated by a recorded judge turn in :func:`handle_discussion`, so arbitrary
+    tool history without an earlier debate still runs the full discussion. A
+    ``question`` tool call from the judge is a judge continuation too, unlike
+    the participant short-pool poll handled before this check.
     """
     items = _without_bootstrap(messages)
     if not items:
@@ -206,22 +245,15 @@ def is_judge_tool_continuation(messages: Any) -> bool:
         item = items[index]
         if isinstance(item, Mapping) and item.get("role") == "assistant":
             calls = item.get("tool_calls") or []
-            names = []
-            for call in calls:
-                if not isinstance(call, Mapping):
-                    continue
-                function = call.get("function")
-                if isinstance(function, Mapping):
-                    names.append(function.get("name"))
-            return any(name and name != "question" for name in names)
+            return any(isinstance(call, Mapping) for call in calls)
         index -= 1
     return False
 
 
 def turn_key(session: str | None, messages: Any) -> str:
-    # strip_question_exchange also removes the router's first-run setup message,
+    # conversation_prefix also removes the router's first-run setup message,
     # which is transport scaffolding rather than part of the turn identity.
-    prefix = strip_question_exchange(messages)
+    prefix = conversation_prefix(messages)
     raw = json.dumps(prefix, sort_keys=True, separators=(",", ":"), default=str)
     digest = hashlib.sha256(raw.encode()).hexdigest()[:24]
     return f"{session or 'anon'}:{digest}"
@@ -261,27 +293,37 @@ def _parse_poll_choice(content: Any) -> tuple[str, int | None]:
     if not lower:
         raise DiscussionError(400, "empty answer to the discussion participant question",
                               "discussion_bad_answer")
-    if "cancel" in lower:
+    match = re.search(r"\buse\s+(\d+)\b", lower)
+    if match:
+        return "use", int(match.group(1))
+    negative_cancel = re.search(r"\b(?:don'?t|do\s+not|not)\s+cancel\b", lower)
+    if re.search(r"\bcancel\b", lower) and not negative_cancel:
         return "cancel", None
-    count = None
-    if "use" in lower and "participant" in lower:
-        import re
-        match = re.search(r"use\s+(\d+)", lower)
-        if match:
-            count = int(match.group(1))
-    return "use", count
+    raise DiscussionError(
+        400,
+        "could not understand the answer to the discussion participant question; "
+        "reply with 'Use N participants' or 'Cancel'",
+        "discussion_bad_answer")
+
+
+def _purge_state(rt: Any, attribute: str) -> dict[str, dict[str, Any]]:
+    states = getattr(rt, attribute, None)
+    if not isinstance(states, dict):
+        states = {}
+        setattr(rt, attribute, states)
+    now = time.time()
+    for key, value in list(states.items()):
+        if float(value.get("expires_at") or 0) <= now:
+            states.pop(key, None)
+    return states
 
 
 def _purge_pending(rt: Any) -> dict[str, dict[str, Any]]:
-    pending = getattr(rt, "discussion_pending", None)
-    if not isinstance(pending, dict):
-        pending = {}
-        rt.discussion_pending = pending
-    now = time.time()
-    for key, value in list(pending.items()):
-        if float(value.get("expires_at") or 0) <= now:
-            pending.pop(key, None)
-    return pending
+    return _purge_state(rt, "discussion_pending")
+
+
+def _purge_judge_turns(rt: Any) -> dict[str, dict[str, Any]]:
+    return _purge_state(rt, "discussion_judge_turns")
 
 
 def _sse_chunk(payload: Mapping[str, Any]) -> bytes:
@@ -579,7 +621,8 @@ def _reasoning_frames(model_name: str, text: str, chunk_size: int = 400) -> list
 def _discussion_metadata(cfg: dict[str, Any], participants: list[str],
                          rounds: int, judge_id: str, participant_cost: float,
                          total_cost: float | None = None,
-                         stopped: str | None = None) -> dict[str, Any]:
+                         stopped: str | None = None,
+                         tool_continuation: bool = False) -> dict[str, Any]:
     meta: dict[str, Any] = {
         "mode": "discussion",
         "participants": participants,
@@ -591,7 +634,27 @@ def _discussion_metadata(cfg: dict[str, Any], participants: list[str],
         meta["total_cost_usd"] = round(total_cost, 6)
     if stopped:
         meta["stopped_early"] = stopped
+    if tool_continuation:
+        meta["tool_continuation"] = True
     return meta
+
+
+def _remember_judge_turn(rt: Any, rec: dict[str, Any], messages: list[dict[str, Any]],
+                         *, preset_name: str, cfg: dict[str, Any],
+                         judge_group: list[Model], participant_ids: list[str],
+                         rounds: int, participant_cost: float,
+                         stopped: str | None) -> None:
+    ttl = float(rt.policy.get("discussion_poll_ttl_seconds") or DEFAULT_POLL_TTL_SECONDS)
+    _purge_judge_turns(rt)[turn_key(rec.get("session"), messages)] = {
+        "preset": preset_name,
+        "judge_ids": [model.id for model in judge_group],
+        "participants": participant_ids,
+        "rounds": rounds,
+        "show_thinking": cfg.get("show_thinking", True),
+        "participant_cost_usd": participant_cost,
+        "stopped": stopped,
+        "expires_at": time.time() + ttl,
+    }
 
 
 async def _run_debate(rt: Any, body: dict[str, Any], rec: dict[str, Any], *,
@@ -683,8 +746,40 @@ async def _run_debate(rt: Any, body: dict[str, Any], rec: dict[str, Any], *,
     judge_rec = _call_rec(rec, role="judge", round_no=None)
     judge_rec["discussion_preset"] = preset_name
     judge_request = _judge_body(body, messages, transcript, stream=stream)
-    judge_model, judge_response = await _call_group(
-        rt, judge_group, judge_request, judge_rec, stream=stream)
+    try:
+        judge_model, judge_response = await _call_group(
+            rt, judge_group, judge_request, judge_rec, stream=stream)
+    except DiscussionError as exc:
+        rec["error"] = exc.message
+        rt.log_decision(rec)
+        return _error(
+            exc.status, exc.message, exc.typ,
+            discussion={
+                "mode": "discussion",
+                "preset": preset_name,
+                "participants": participant_ids,
+                "rounds": len(all_rounds),
+                "participant_cost_usd": round(participant_cost, 6),
+            })
+    except Exception as exc:
+        rec["error"] = f"{type(exc).__name__}: {exc}"
+        rt.log_decision(rec)
+        return _error(
+            503, f"discussion judge failed: {rec['error']}",
+            "discussion_upstream_error",
+            discussion={
+                "mode": "discussion",
+                "preset": preset_name,
+                "participants": participant_ids,
+                "rounds": len(all_rounds),
+                "participant_cost_usd": round(participant_cost, 6),
+            })
+
+    _remember_judge_turn(
+        rt, rec, messages, preset_name=preset_name, cfg=cfg,
+        judge_group=judge_group, participant_ids=participant_ids,
+        rounds=len(all_rounds), participant_cost=participant_cost,
+        stopped=stopped)
 
     base_meta = _discussion_metadata(
         cfg, participant_ids, len(all_rounds), judge_model.id, participant_cost,
@@ -812,7 +907,17 @@ async def handle_discussion(rt: Any, *, body: dict[str, Any], rec: dict[str, Any
     judge_group = plan["judge_group"]
     participant_groups = plan["participant_groups"]
 
-    if is_judge_tool_continuation(messages):
+    judge_turn = (
+        _purge_judge_turns(rt).get(key)
+        if is_judge_tool_continuation(messages) else None)
+    if judge_turn is not None:
+        stored_group: list[Model] = []
+        for model_id in judge_turn.get("judge_ids") or []:
+            model = rt.models.get(str(model_id))
+            if model is not None:
+                stored_group.append(model)
+        if stored_group:
+            judge_group = stored_group
         judge_rec = _call_rec(rec, role="judge", round_no=None)
         judge_rec["discussion_preset"] = preset_name
         judge_rec["discussion_tool_continuation"] = True
@@ -823,15 +928,66 @@ async def handle_discussion(rt: Any, *, body: dict[str, Any], rec: dict[str, Any
             rec["error"] = exc.message
             rt.log_decision(rec)
             return _error(exc.status, exc.message, exc.typ)
-        meta = {
-            "mode": "discussion",
-            "judge": judge_model.id,
-            "tool_continuation": True,
+        except Exception as exc:
+            rec["error"] = f"{type(exc).__name__}: {exc}"
+            rt.log_decision(rec)
+            return _error(503, f"discussion judge failed: {rec['error']}",
+                          "discussion_upstream_error")
+
+        ttl = float(rt.policy.get("discussion_poll_ttl_seconds")
+                    or DEFAULT_POLL_TTL_SECONDS)
+        judge_turn["expires_at"] = time.time() + ttl
+        participants = [str(item) for item in (judge_turn.get("participants") or [])]
+        rounds_count = int(judge_turn.get("rounds") or 0)
+        participant_cost = float(judge_turn.get("participant_cost_usd") or 0.0)
+        meta = _discussion_metadata(
+            cfg, participants, rounds_count, judge_model.id, participant_cost,
+            tool_continuation=True)
+        headers = {
+            "x-router-model": judge_model.id,
+            "x-router-discussion": json.dumps(meta, separators=(",", ":")),
         }
-        judge_response.headers.setdefault(
-            "x-router-discussion", json.dumps(meta, separators=(",", ":")))
-        judge_response.headers.setdefault("x-router-model", judge_model.id)
-        return judge_response
+        if stream:
+            media_type = judge_response.headers.get("content-type", "text/event-stream")
+
+            async def continued() -> AsyncIterator[bytes]:
+                held_done: bytes | None = None
+                iterator = cast(Any, judge_response).body_iterator
+                async for frame in iterator:
+                    if b"DONE]" in frame:
+                        held_done = frame
+                        continue
+                    yield frame
+                total = participant_cost + float(judge_rec.get("cost_usd") or 0.0)
+                final_meta = _discussion_metadata(
+                    cfg, participants, rounds_count, judge_model.id, participant_cost,
+                    total_cost=total, tool_continuation=True)
+                yield _sse_chunk({
+                    "id": "chatcmpl-discussion-" + uuid.uuid4().hex[:16],
+                    "object": "chat.completion.chunk",
+                    "created": int(time.time()),
+                    "model": judge_model.id,
+                    "choices": [],
+                    "discussion": final_meta,
+                })
+                if held_done is not None:
+                    yield held_done
+
+            return StreamingResponse(continued(), media_type=media_type, headers=headers)
+
+        raw = _response_raw(judge_response)
+        total = participant_cost + float(judge_rec.get("cost_usd") or 0.0)
+        meta["total_cost_usd"] = round(total, 6)
+        headers["x-router-discussion"] = json.dumps(meta, separators=(",", ":"))
+        headers["x-router-cost-usd"] = f"{total:.6f}"
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            payload = None
+        if isinstance(payload, dict):
+            payload["discussion"] = meta
+            return JSONResponse(content=payload, headers=headers)
+        return Response(content=raw, media_type="application/json", headers=headers)
 
     available = len(participant_groups)
     if available < 2 or not judge_group:

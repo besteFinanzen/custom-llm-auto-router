@@ -397,6 +397,7 @@ class Runtime:
         self.model_index = ModelIndex(self.models, self.catalog.presets, self.ranks)
         self.rate_events: dict[str, tuple[int, float]] = {}
         self.discussion_pending: dict[str, dict[str, Any]] = {}
+        self.discussion_judge_turns: dict[str, dict[str, Any]] = {}
         self.bootstrap_cache: tuple[float, str, str, str] | None = None
         self.bootstrap_sent: dict[str, float] = {}
         self.tracker_error: str | None = None
@@ -1766,10 +1767,27 @@ def create_app(config_dir: pathlib.Path | None = None,
             active_preset = rt.catalog.presets.get(active_name) or {}
             if str(active_preset.get("mode") or "").strip().lower() == "discussion":
                 import discussion as discussion_mod
-                response = await discussion_mod.handle_discussion(
-                    rt, body=body, rec=rec, stream=stream, preset_name=active_name,
-                    candidates=candidates,
-                    raw_config=active_preset.get("discussion"))
+                try:
+                    response = await discussion_mod.handle_discussion(
+                        rt, body=body, rec=rec, stream=stream, preset_name=active_name,
+                        candidates=candidates,
+                        raw_config=active_preset.get("discussion"))
+                except discussion_mod.DiscussionError as exc:
+                    rec["error"] = exc.message
+                    rt.log_decision(rec)
+                    return discussion_mod._error(exc.status, exc.message, exc.typ)
+                except Exception as exc:
+                    rec["error"] = f"{type(exc).__name__}: {exc}"
+                    logging.getLogger("uvicorn.error").exception(
+                        "discussion request failed for preset %s", active_name)
+                    rt.log_decision(rec)
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": {
+                            "message": f"discussion failed: {rec['error']}",
+                            "type": "discussion_error",
+                            "code": "503",
+                        }})
                 if setup_headers:
                     response.headers.update(setup_headers)
                 return response

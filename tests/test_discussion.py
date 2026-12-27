@@ -341,10 +341,48 @@ def test_short_pool_cancel_does_not_run(discussion_client, stub):
     assert stub.httpd.state["received"] == []
 
 
-def test_judge_tool_result_continuation_does_not_restart_debate(discussion_client, stub):
+@pytest.mark.parametrize("tool_name,tool", [
+    ("read", OTHER_TOOL),
+    ("question", QUESTION_TOOL),
+])
+def test_judge_tool_result_continuation_does_not_restart_debate(
+        discussion_client, stub, tool_name, tool):
+    client, _app = discussion_client
+    stub.httpd.state["behavior"]["strong"] = f"json_tool_call:{tool_name}"
+    first = run(client.post("/v1/chat/completions", json=_body(tools=[tool])))
+    assert first.status_code == 200
+    call = first.json()["choices"][0]["message"]["tool_calls"][0]
+    assert call["id"] == f"call_stub_{tool_name}"
+    # 2 participants x 2 rounds + the judge tool call.
+    assert len(stub.httpd.state["received"]) == 5
+
+    stub.httpd.state["behavior"]["strong"] = "ok"
+    messages = [
+        {"role": "user", "content": "solve this"},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": "tool result"},
+    ]
+    second = run(client.post(
+        "/v1/chat/completions", json={**_body(tools=[tool]), "messages": messages}))
+    assert second.status_code == 200
+    payload = second.json()
+    assert payload["choices"][0]["message"]["content"] == "hello from strong"
+    meta = payload["discussion"]
+    assert meta["tool_continuation"] is True
+    assert meta["judge"] == "fake/strong"
+    assert meta["participants"] == ["fake/mid", "fake2/cheap"]
+    assert meta["rounds"] == 2
+    assert meta["total_cost_usd"] > 0
+    received = stub.httpd.state["received"]
+    assert len(received) == 6
+    assert received[-1]["model"] == "strong"
+
+
+def test_fresh_tool_history_without_debate_runs_full_discussion(
+        discussion_client, stub):
     client, _app = discussion_client
     call = {
-        "id": "call_judge_read",
+        "id": "call_fresh_read",
         "type": "function",
         "function": {"name": "read", "arguments": "{}"},
     }
@@ -355,11 +393,27 @@ def test_judge_tool_result_continuation_does_not_restart_debate(discussion_clien
     ])
     r = run(client.post("/v1/chat/completions", json=body))
     assert r.status_code == 200
-    assert r.headers["x-router-discussion"]
-    assert json.loads(r.headers["x-router-discussion"])["tool_continuation"] is True
-    received = stub.httpd.state["received"]
-    assert len(received) == 1
-    assert received[0]["model"] == "strong"
+    meta = r.json()["discussion"]
+    assert meta["participants"] == ["fake/mid", "fake2/cheap"]
+    assert meta["rounds"] == 2
+    assert "tool_continuation" not in meta
+    assert len(stub.httpd.state["received"]) == 5
+
+
+def test_judge_upstream_failure_returns_structured_error(discussion_client, stub):
+    client, _app = discussion_client
+    stub.httpd.state["behavior"]["strong"] = "err"
+    r = run(client.post("/v1/chat/completions", json=_body(tools=[OTHER_TOOL])))
+    assert r.status_code == 503
+    error = r.json()["error"]
+    assert error["type"] == "discussion_upstream_error"
+    assert error["discussion"]["participants"] == ["fake/mid", "fake2/cheap"]
+    assert error["discussion"]["rounds"] == 2
+    # Participants still ran both rounds; only the judge failed.
+    models = [item["model"] for item in stub.httpd.state["received"]]
+    assert models.count("mid") == 2
+    assert models.count("cheap") == 2
+    assert models.count("strong") == 1
 
 
 def test_discussion_cost_cap_stops_debate_early(discussion_client, stub):
@@ -374,12 +428,34 @@ def test_discussion_cost_cap_stops_debate_early(discussion_client, stub):
     assert meta["stopped_early"] == "cost_cap"
 
 
-def test_discussion_show_thinking_false_omits_transcript(discussion_client, stub):
+@pytest.mark.parametrize("show_thinking", [False, "false", "0"])
+def test_discussion_show_thinking_false_omits_transcript(
+        discussion_client, stub, show_thinking):
     client, app = discussion_client
     rt = app.state.wt_runtime
-    rt.catalog.presets["discuss"]["discussion"]["show_thinking"] = False
+    rt.catalog.presets["discuss"]["discussion"]["show_thinking"] = show_thinking
     r = run(client.post("/v1/chat/completions", json=_body()))
     assert r.status_code == 200
     message = r.json()["choices"][0]["message"]
     assert "reasoning_content" not in message
     assert r.json()["discussion"]["judge"] == "fake/strong"
+
+
+def test_poll_rejects_unrecognised_answer(discussion_client, stub):
+    client, app = discussion_client
+    rt = app.state.wt_runtime
+    rt.catalog.presets["discuss"]["discussion"]["participants"] = 3
+    body = _body(tools=[QUESTION_TOOL], stream=False)
+    headers = {"x-oc-session": "sess-bad-answer"}
+    first = run(client.post("/v1/chat/completions", json=body, headers=headers))
+    call = first.json()["choices"][0]["message"]["tool_calls"][0]
+    messages = [
+        *body["messages"],
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": call["id"], "content": "do not cancel"},
+    ]
+    second = run(client.post(
+        "/v1/chat/completions", json={**body, "messages": messages}, headers=headers))
+    assert second.status_code == 400
+    assert second.json()["error"]["type"] == "discussion_bad_answer"
+    assert stub.httpd.state["received"] == []
