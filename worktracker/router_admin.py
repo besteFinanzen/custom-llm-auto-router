@@ -43,6 +43,8 @@ _OVERRIDE_OPTIONAL = {"canonical", "rank_override", "cost_override"}
 # dashboard already restricts new routers to.
 _PRESET_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _ON_NO_MATCH = ("fallback", "error")
+_DISCUSSION_FIELDS = ("participants", "rounds", "judge", "show_thinking")
+_DISCUSSION_DEFAULTS = {"participants": 3, "rounds": 2, "judge": "auto", "show_thinking": True}
 
 # Balance types and the numeric caps each one understands. The UI renders one
 # field per entry, and anything outside the map is dropped on save.
@@ -65,6 +67,21 @@ def _number(value: Any, field: str, *, minimum: float | None = None) -> float:
     if minimum is not None and number < minimum:
         raise CatalogAdminError(f"{field} must be >= {minimum}")
     return number
+
+
+def _int_field(value: Any, field: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool):
+        raise CatalogAdminError(f"{field} must be an integer")
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise CatalogAdminError(f"{field} must be an integer") from exc
+    if not number.is_integer():
+        raise CatalogAdminError(f"{field} must be an integer")
+    result = int(number)
+    if result < minimum:
+        raise CatalogAdminError(f"{field} must be >= {minimum}")
+    return result
 
 
 def validate_presets(value: Any) -> dict[str, dict[str, Any]]:
@@ -117,6 +134,47 @@ def validate_presets(value: Any) -> dict[str, dict[str, Any]]:
                 raise CatalogAdminError(
                     f"{name}.on_no_match must be one of {'/'.join(_ON_NO_MATCH)}")
             record["on_no_match"] = mode
+        raw_mode = record.get("mode")
+        mode = str(raw_mode).strip().lower() if raw_mode not in (None, "") else ""
+        if mode and mode != "discussion":
+            raise CatalogAdminError(f"{name}.mode must be 'discussion' when set")
+        if mode:
+            record["mode"] = mode
+        else:
+            record.pop("mode", None)
+        discussion = record.get("discussion")
+        if discussion is not None:
+            if mode != "discussion":
+                raise CatalogAdminError(
+                    f"{name}.discussion requires mode: discussion")
+            if not isinstance(discussion, dict):
+                raise CatalogAdminError(f"{name}.discussion must be an object")
+            unknown = sorted(set(discussion) - set(_DISCUSSION_FIELDS))
+            if unknown:
+                raise CatalogAdminError(
+                    f"{name}.discussion has unknown field(s): {', '.join(unknown)}")
+            normalized = dict(_DISCUSSION_DEFAULTS)
+            if "participants" in discussion:
+                normalized["participants"] = _int_field(
+                    discussion["participants"], f"{name}.discussion.participants",
+                    minimum=2)
+            if "rounds" in discussion:
+                normalized["rounds"] = _int_field(
+                    discussion["rounds"], f"{name}.discussion.rounds", minimum=1)
+            if "judge" in discussion:
+                judge = str(discussion["judge"] or "").strip().lower()
+                if judge != "auto":
+                    raise CatalogAdminError(
+                        f"{name}.discussion.judge must be 'auto'")
+                normalized["judge"] = judge
+            if "show_thinking" in discussion:
+                if not isinstance(discussion["show_thinking"], bool):
+                    raise CatalogAdminError(
+                        f"{name}.discussion.show_thinking must be a boolean")
+                normalized["show_thinking"] = discussion["show_thinking"]
+            record["discussion"] = normalized
+        elif mode == "discussion":
+            record["discussion"] = dict(_DISCUSSION_DEFAULTS)
         out[name] = record
     return out
 

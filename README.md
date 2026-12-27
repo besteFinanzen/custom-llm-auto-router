@@ -143,6 +143,23 @@ only offers `low`/`medium`/`high`. Models that cannot reason never receive the
 parameter. A client-sent level — for example an OpenCode variant such as
 `router/coder#high` — overrides the router default and is mapped the same way.
 
+A router can also run as a **discussion** (`mode: discussion`,
+`discussion: {participants, rounds, judge: auto, show_thinking}`). Distinct
+canonical models answer in parallel in round 1, then critique and revise each
+other's answers for the remaining rounds, and the top-ranked eligible model is
+reserved as the judge to synthesize the final answer with the caller's original
+tools. Other providers of a participant's canonical model stay available as
+failover; the judge's canonical group is excluded from the debaters. The debate
+transcript streams as `reasoning_content` (or `message.reasoning_content` when
+not streaming) and is never stored server-side. When fewer distinct participant
+models remain than requested, a request with a `question` tool gets an in-chat
+`question` tool call poll and resumes on its tool result (short-lived,
+session+turn keyed); requests without that tool shrink to the available models
+with a minimum of two, and fewer than two returns a clear `discussion_short_pool`
+error. Each participant and judge call is recorded as its own usage event with a
+unique event id, shared parent request id and role/round metadata; the response
+metadata reports the participants, rounds, judge and total cost.
+
 Weights are irrelevant to an ordered router: when `candidates` is set, the list
 defines the order and weights never reorder it. They only seed **Load benchmark
 order** and rank the fallback when the list is empty (or nothing in it is

@@ -232,3 +232,38 @@ def test_router_overrides_provider_crud_and_key_drop(tmp_path):
     admin.delete_provider("added")
     assert admin.provider_config("added") is None
     assert "providers" not in store.sections
+
+def test_discussion_presets_default_and_normalize_config(tmp_path):
+    path = _write(tmp_path, {"presets": {"low": {"max_cost": 0}}})
+    result = RouterAdmin(path).update({"presets": {
+        "debate": {"max_cost": 0, "mode": "DISCUSSION"},
+        "deep-debate": {"max_cost": 0, "mode": "discussion", "discussion": {
+            "participants": "4", "rounds": 3, "judge": "AUTO",
+            "show_thinking": False,
+        }},
+    }})
+    assert result["presets"]["debate"]["mode"] == "discussion"
+    assert result["presets"]["debate"]["discussion"] == {
+        "participants": 3, "rounds": 2, "judge": "auto", "show_thinking": True,
+    }
+    assert result["presets"]["deep-debate"]["discussion"] == {
+        "participants": 4, "rounds": 3, "judge": "auto", "show_thinking": False,
+    }
+
+
+@pytest.mark.parametrize("preset", [
+    {"mode": "debate"},
+    {"discussion": {"participants": 2}},
+    {"mode": "discussion", "discussion": {"participants": 1}},
+    {"mode": "discussion", "discussion": {"participants": "two"}},
+    {"mode": "discussion", "discussion": {"rounds": 0}},
+    {"mode": "discussion", "discussion": {"rounds": 1.5}},
+    {"mode": "discussion", "discussion": {"judge": "first"}},
+    {"mode": "discussion", "discussion": {"show_thinking": "yes"}},
+    {"mode": "discussion", "discussion": {"unknown": True}},
+])
+def test_discussion_presets_reject_invalid_config(tmp_path, preset):
+    path = _write(tmp_path, {"presets": {"low": {"max_cost": 0}}})
+    with pytest.raises(CatalogAdminError):
+        RouterAdmin(path).update({"presets": {"debate": {"max_cost": 0, **preset}}})
+
