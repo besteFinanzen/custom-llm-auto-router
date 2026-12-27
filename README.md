@@ -297,7 +297,7 @@ number drills down:
 | `/` | Am I spending too much right now? Today vs daily budget, month-to-date vs target, projection, top spenders, attention list, live strip, heatmap and year calendar. |
 | `/live` | What is happening this minute? Request feed, active sessions, last-hour chart, per-session inspector and missing-project assignment. |
 | `/spend` | Where did the money go? Range and group-by controls (project, model, provider, kind, device, tool, branch, job, day), cumulative chart, project × model matrix, time split. |
-| `/projects`, `/p?key=…` | Per-project overview, individual Requests tab, commits, features and budgets, with daily/weekly/monthly chart buckets; read-only share links. |
+| `/projects`, `/p?key=…` | Per-project overview, individual Requests tab, commits, features, budgets and PR review, with daily/weekly/monthly chart buckets; read-only share links. |
 | `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding, renameable custom ordered routers, presets/policy/blocklist, catalog editing and benchmarks. |
 | `/health` | Router health: model availability and first rejection reason, cooldown countdowns, provider balance/cap state, router status and the latest failed decisions. |
 | `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup/unassigned-request correction and runtime/refresh. |
@@ -327,6 +327,16 @@ are encrypted with AES-256-GCM using a master key mounted outside `/data`
 `ROUTER_MASTER_KEY_FILE`); the API never returns the key. Changing a provider's
 base-URL origin clears the stored key. Native-only providers are marked
 unsupported — the gateway deliberately keeps one OpenAI-compatible proxy path.
+
+**Automatic PR review** — each project has a **PR review** tab (backed by the
+`/worktracker/api/pr-review` API) where you configure a GitHub repository, trigger
+actions, optional case-sensitive base-branch globs, a router model/preset or job
+profile, and write-only secrets. Signed GitHub `pull_request` webhooks at
+`/worktracker/api/webhooks/github` enqueue durable jobs; the worker calls the
+router with normal attribution and posts one `COMMENT` review, using a hidden
+marker for idempotency. Prompts, diffs and review bodies are never stored, and the
+router records token/cost usage. See
+[Automatic PR review](docs/worktracker.md#automatic-pr-review).
 
 Spend health is evaluated in one place and drives both the Home screen and email
 alerts: budgets past their warning line, budgets projected to exceed by period

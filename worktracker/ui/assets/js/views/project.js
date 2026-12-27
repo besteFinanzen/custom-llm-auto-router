@@ -18,6 +18,7 @@ const TABS = [
   { key: "features", label: "Features" },
   { key: "sessions", label: "Sessions" },
   { key: "budgets", label: "Budgets" },
+  { key: "review", label: "PR review" },
 ];
 
 const BUCKETS = [
@@ -25,6 +26,22 @@ const BUCKETS = [
   { key: "week", label: "Weekly" },
   { key: "month", label: "Monthly" },
 ];
+
+const REVIEW_ACTIONS = [
+  { key: "opened", label: "Opened" },
+  { key: "reopened", label: "Reopened" },
+  { key: "synchronize", label: "Synchronize" },
+  { key: "ready_for_review", label: "Ready for review" },
+];
+
+const REVIEW_STATUS_TONE = {
+  queued: "warn",
+  running: "accent",
+  succeeded: "good",
+  failed: "bad",
+  skipped: "",
+  superseded: "",
+};
 
 const BUCKET_DATA = { day: "daily", week: "weekly", month: "monthly" };
 const BUCKET_X = { day: dayLabel, week: weekLabel, month: monthLabel };
@@ -407,6 +424,583 @@ function renderBudgets(project, check, features, days) {
   </div>`;
 }
 
+export function githubRepoParts(value) {
+  const text = String(value || "").trim();
+  if (!text) return null;
+  let path;
+  const scp = text.match(/^git@github\.com:(.+)$/i);
+  if (scp) {
+    path = scp[1];
+  } else {
+    const rest = text
+      .replace(/^ssh:\/\/git@github\.com\//i, "github.com/")
+      .replace(/^https?:\/\//i, "")
+      .replace(/^www\./i, "");
+    const prefixed = rest.match(/^github\.com\/(.*)$/i);
+    if (prefixed) {
+      path = prefixed[1];
+    } else if (/^[^/]+\.[^/]+\//.test(rest)) {
+      return null;
+    } else {
+      path = rest;
+    }
+  }
+  path = path.replace(/\/+$/, "");
+  const match = path.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
+  if (!match) return null;
+  const owner = match[1];
+  const repo = match[2].replace(/\.git$/i, "");
+  if (!owner || !repo || owner === "." || owner === ".." || repo === "." || repo === "..") {
+    return null;
+  }
+  return { owner, repo };
+}
+
+export function reviewSecretState(
+  { source, has, locked, stored },
+  { envName = "", fallback },
+) {
+  const normalized = source === "db" || source === "env" ? source : has ? "db" : "none";
+  const hasStored = stored == null ? source === "db" : Boolean(stored);
+  const label = normalized === "db" ? "Database"
+    : normalized === "env" ? "Environment" : "Not set";
+  const tone = normalized === "db" ? "good" : normalized === "env" ? "accent" : "";
+  let placeholder = fallback;
+  if (normalized === "env") {
+    placeholder = envName ? `Using environment token (${envName})` : "Using environment secret";
+  } else if (locked) {
+    placeholder = "Stored secret locked — re-enter to replace";
+  } else if (has || hasStored) {
+    placeholder = "Saved — leave blank to keep";
+  }
+  return {
+    source: normalized,
+    label,
+    tone,
+    placeholder,
+    stored: hasStored,
+    canClear: hasStored,
+  };
+}
+
+export function parseBranchList(value) {
+  const seen = new Set();
+  const branches = [];
+  for (const item of String(value || "").split(/[\s,]+/)) {
+    const branch = item.trim();
+    if (!branch || seen.has(branch)) continue;
+    seen.add(branch);
+    branches.push(branch);
+  }
+  return branches;
+}
+
+export function buildPrReviewPayload(values) {
+  const selectionKind = values.selection_kind === "job" ? "job" : "model";
+  const payload = {
+    enabled: Boolean(values.enabled),
+    repo_remote: String(values.repo_remote || "").trim(),
+    trigger_actions: [...(values.trigger_actions || [])],
+    base_branches: [...(values.base_branches || [])],
+    selection_kind: selectionKind,
+    model: selectionKind === "model" ? (String(values.model || "").trim() || null) : null,
+    job_profile: selectionKind === "job"
+      ? (String(values.job_profile || "").trim() || null) : null,
+  };
+  const token = String(values.github_token || "").trim();
+  if (token) payload.github_token = token;
+  else if (values.clear_github_token) payload.clear_github_token = true;
+  const secret = String(values.webhook_secret || "").trim();
+  if (secret) payload.webhook_secret = secret;
+  else if (values.clear_webhook_secret) payload.clear_webhook_secret = true;
+  return payload;
+}
+
+export function reviewStatusHtml(ok, message) {
+  return `${pill(ok ? "ok" : "failed", ok ? "good" : "bad")} ${esc(message ?? "")}`;
+}
+
+function reviewModeHtml(selectionKind) {
+  const options = [{ key: "job", label: "Job profile" }, { key: "model", label: "Model" }];
+  return `<div id="review-mode-seg" class="seg" role="group"
+    aria-labelledby="review-mode-label">${options.map((option) => {
+      const active = option.key === selectionKind;
+      return `<button type="button" data-value="${attr(option.key)}"
+        class="${active ? "active" : ""}" aria-pressed="${active}">${esc(option.label)}</button>`;
+    }).join("")}</div>`;
+}
+
+async function fetchReview(key) {
+  const query = `key=${encodeURIComponent(key)}`;
+  const configPromise = api.get(`/pr-review?${query}`);
+  const jobsPromise = api.get(`/pr-review/jobs?${query}&limit=25`)
+    .then((data) => ({ jobs: data.jobs || [] }))
+    .catch((error) => ({ jobs: null, error }));
+  const [config, jobsResult] = await Promise.all([configPromise, jobsPromise]);
+  const jobs = jobsResult.jobs != null ? jobsResult.jobs : (config.recent_jobs || []);
+  return { config, jobs, jobsError: jobsResult.error || null };
+}
+
+function secretFieldHtml({ id, label, clearId, clearLabel, state, locked, note }) {
+  const clear = state.canClear
+    ? `<label class="row" style="font-size:12px"><input type="checkbox" id="${attr(clearId)}">
+      ${esc(clearLabel)}</label>`
+    : "";
+  const lockedPill = locked ? ` ${pill("locked", "warn")}` : "";
+  const storedPill = state.stored && state.source === "env"
+    ? ` ${pill("stored in database", "good")}` : "";
+  const pills = `<div class="row" style="flex-wrap:wrap;gap:6px">
+    ${pill(state.label, state.tone)}${storedPill}${lockedPill}
+  </div>`;
+  return field(label, `<div class="stack" style="gap:6px">
+    <input id="${attr(id)}" type="password" autocomplete="new-password" spellcheck="false"
+      placeholder="${attr(state.placeholder)}">
+    ${pills}
+    ${clear}
+  </div>`, `${esc(note)} Write-only: the saved value is never shown again.`, { forId: id });
+}
+
+export function renderReviewConfig(project, config) {
+  const archived = Boolean(project.project.archived);
+  const selectedActions = new Set(
+    Array.isArray(config.trigger_actions) ? config.trigger_actions : [],
+  );
+  const baseBranches = Array.isArray(config.base_branches) ? config.base_branches : [];
+  const selectionKind = config.selection_kind === "job" ? "job" : "model";
+  const presets = Array.isArray(config.presets) ? config.presets.filter(Boolean) : [];
+  const profiles = Array.isArray(config.jobs) ? config.jobs.filter(Boolean) : [];
+  const selectedProfile = config.job_profile || "";
+  const profileOptions = profiles.map((item) => ({ value: item, label: item }));
+  if (selectedProfile && !profileOptions.some((item) => item.value === selectedProfile)) {
+    profileOptions.unshift({ value: selectedProfile, label: selectedProfile });
+  }
+  const profileSelectOptions = [
+    {
+      value: "",
+      label: profileOptions.length ? "Select a job profile" : "No job profiles configured",
+    },
+    ...profileOptions,
+  ];
+  const selectedModel = config.model || "";
+  const tokenState = reviewSecretState({
+    source: config.github_token_source,
+    has: config.has_github_token,
+    locked: config.github_token_locked,
+    stored: config.github_token_stored,
+  }, { envName: "TRACKER_PR_REVIEW_GITHUB_TOKEN", fallback: "ghp_..." });
+  const secretState = reviewSecretState({
+    source: config.webhook_secret_source,
+    has: config.has_webhook_secret,
+    locked: config.webhook_secret_locked,
+    stored: config.webhook_secret_stored,
+  }, { fallback: "Webhook secret" });
+  const tokenNote = tokenState.source === "env"
+    ? (tokenState.stored
+      ? "Environment token is active. Clearing removes only the stored database copy; " +
+        "the environment token still applies."
+      : "Environment token takes precedence over any stored database value.")
+    : tokenState.source === "db" ? "Stored in the tracker database."
+      : "No GitHub token configured yet.";
+  const secretNote = secretState.source === "env"
+    ? (secretState.stored
+      ? "Environment webhook secret is active. Clearing removes only the stored database copy; " +
+        "the environment secret still applies."
+      : "Environment webhook secret takes precedence over any stored database value.")
+    : secretState.source === "db" ? "Stored in the tracker database."
+      : "No webhook secret configured yet.";
+  const readiness = `<div class="row" style="flex-wrap:wrap;gap:6px">
+    ${pill(config.router_configured ? "router configured" : "router not configured",
+      config.router_configured ? "good" : "warn")}
+    ${pill(config.worker_enabled ? "worker enabled" : "worker disabled",
+      config.worker_enabled ? "good" : "warn")}
+    ${pill(config.enabled ? "review enabled" : "review disabled", config.enabled ? "good" : "")}
+  </div>`;
+  const archivedNote = archived ? `<div class="alert notice" style="cursor:default">
+    <div class="a-main">
+      <div class="a-title">Archived project</div>
+      <div class="a-detail">Restore this project before enabling automatic PR review.</div>
+    </div>
+  </div>` : "";
+  const disabledNote = config.enabled ? "" : `<div class="muted" style="font-size:11.5px">
+    Automatic review is disabled; webhook deliveries are ignored until you enable it and save.
+  </div>`;
+  const readinessNote = config.router_configured && config.worker_enabled ? ""
+    : `A configured router and enabled worker are required before queued jobs can run.`;
+  const body = `<div class="stack" style="gap:12px">
+    <div class="muted" style="font-size:12px">When enabled, GitHub pull_request webhooks queue
+      an AI review and post the result back to the pull request.</div>
+    ${readiness}
+    ${archivedNote}
+    ${disabledNote}
+    ${field("Webhook URL", `<div class="row">
+      <input id="review-webhook-url" readonly value="${attr(config.webhook_url || "")}"
+        placeholder="Not available yet">
+      <button class="btn sm" id="review-copy-webhook" type="button"
+        ${config.webhook_url ? "" : "disabled"}>Copy</button></div>`,
+      "Add this URL as a GitHub repository webhook with content type application/json.",
+      { forId: "review-webhook-url" })}
+    <label class="row" style="font-size:12px">
+      <input type="checkbox" id="review-enabled" ${config.enabled ? "checked" : ""}>
+      Enable automatic PR review</label>
+    ${field("Repository", `<input id="review-repo" autocomplete="off"
+      value="${attr(config.repo_remote || project.project.repo_remote || "")}"
+      placeholder="github.com/owner/repo">`,
+      `Accepts github.com/owner/repo, full URLs or git@github.com:owner/repo.git. ` +
+      `Stored normalized as github.com/owner/repo.`, { forId: "review-repo" })}
+    ${field("Trigger actions", `<div class="row" role="group"
+      aria-labelledby="review-actions-label"
+      style="flex-wrap:wrap;gap:12px;font-size:12px">
+      ${REVIEW_ACTIONS.map((action) => `<label class="row" style="gap:5px">
+        <input type="checkbox" data-review-action="${attr(action.key)}"
+          value="${attr(action.key)}" ${selectedActions.has(action.key) ? "checked" : ""}>
+        ${esc(action.label)}</label>`).join("")}
+    </div>`, "GitHub pull_request actions that enqueue a review.",
+      { labelId: "review-actions-label" })}
+    ${field("Base branches", `<textarea id="review-base-branches" rows="2"
+      style="min-height:54px"
+      placeholder="main, release/*">${esc(baseBranches.join(", "))}</textarea>`,
+      "Comma, space or newline separated. Leave empty to review PRs targeting any branch.",
+      { forId: "review-base-branches" })}
+    <div class="field-row">
+      ${field("Selection mode", reviewModeHtml(selectionKind),
+        "How the worker chooses which model reviews the pull request.",
+        { labelId: "review-mode-label" })}
+      <div id="review-job-wrap">${field("Job profile",
+        select("review-job-profile", profileSelectOptions, selectedProfile),
+        "Uses the job profile's base preset attribution and reasoning settings.",
+        { forId: "review-job-profile" })}</div>
+      <div id="review-model-wrap">${field("Model",
+        `<input id="review-model" list="review-presets" autocomplete="off"
+          value="${attr(selectedModel)}" placeholder="provider/model">
+        <datalist id="review-presets">${presets.map((preset) =>
+          `<option value="${attr(preset)}"></option>`).join("")}</datalist>`,
+        "Choose a router preset or type any model id.", { forId: "review-model" })}</div>
+    </div>
+    <div class="field-row">
+      ${secretFieldHtml({
+        id: "review-github-token",
+        label: "GitHub token",
+        clearId: "review-clear-token",
+        clearLabel: "Clear stored token",
+        state: tokenState,
+        locked: config.github_token_locked,
+        note: tokenNote,
+      })}
+      ${secretFieldHtml({
+        id: "review-webhook-secret",
+        label: "Webhook secret",
+        clearId: "review-clear-secret",
+        clearLabel: "Clear stored secret",
+        state: secretState,
+        locked: config.webhook_secret_locked,
+        note: secretNote,
+      })}
+    </div>
+    <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center">
+      <button class="btn primary" id="review-save" type="button">Save PR review</button>
+      <button class="btn" id="review-test" type="button">Test connection</button>
+      <span class="muted" id="review-test-status" role="status" aria-live="polite"
+        aria-atomic="true" style="font-size:11.5px"></span>
+    </div>
+    <div class="muted" style="font-size:11px">Secrets are write-only. Test connection uses
+      the saved configuration; save changes first.</div>
+  </div>`;
+  const note = "GitHub sends pull_request webhooks to the URL above; only selected actions and " +
+    `base branches are queued.${readinessNote ? ` ${readinessNote}` : ""}`;
+  return card({
+    title: "Automatic PR review",
+    meta: config.enabled ? "enabled" : "disabled",
+    body,
+    note,
+  });
+}
+
+export function renderReviewJobCells(job) {
+  const parts = githubRepoParts(job.repo_remote);
+  const prNumber = job.pr_number;
+  const hasPr = prNumber != null && prNumber !== "";
+  const prText = hasPr ? `#${prNumber}` : "—";
+  const prUrl = parts && hasPr
+    ? `https://github.com/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.repo)}`
+      + `/pull/${encodeURIComponent(String(prNumber))}`
+    : "";
+  const prCell = prUrl
+    ? `<a class="link mono" href="${attr(prUrl)}" target="_blank"
+        rel="noopener noreferrer">${esc(prText)}</a>`
+    : `<span class="mono">${esc(prText)}</span>`;
+  const refsCell = job.base_ref || job.head_ref
+    ? `<div class="stack" style="gap:1px">
+        <span class="mono truncate" style="max-width:150px">${esc(job.base_ref || "—")}</span>
+        <span class="sub mono truncate" style="max-width:150px">← ${esc(job.head_ref || "—")}</span>
+      </div>`
+    : `<span class="muted">—</span>`;
+  const headSha = String(job.head_sha || "");
+  const headCell = headSha
+    ? `<span class="mono" title="${attr(headSha)}">${esc(headSha.slice(0, 8))}</span>`
+    : `<span class="muted">—</span>`;
+  const action = REVIEW_ACTIONS.find((item) => item.key === job.trigger_action);
+  const triggerCell = job.trigger_action
+    ? pill(action ? action.label : job.trigger_action)
+    : `<span class="muted">—</span>`;
+  const status = job.status || "queued";
+  const statusCell = pill(status, REVIEW_STATUS_TONE[status] || "");
+  const attempts = job.attempts == null ? 0 : job.attempts;
+  const maxAttempts = job.max_attempts == null ? 0 : job.max_attempts;
+  const attemptsCell = `<span class="num">${esc(`${attempts}/${maxAttempts}`)}</span>`;
+  const requestedLabel = job.model
+    ? `<span class="mono">${esc(job.model)}</span>`
+    : job.job_profile
+      ? `<span class="mono">job: ${esc(job.job_profile)}</span>`
+      : `<span class="muted">—</span>`;
+  const servedLabel = job.served_model
+    ? `<span class="sub mono">served ${esc(job.served_model)}</span>` : "";
+  const modelCell = `<div class="stack" style="gap:1px">${requestedLabel}${servedLabel}</div>`;
+  const hasTokens = job.tokens_in != null || job.tokens_out != null;
+  const tokenCount = Number(job.tokens_in || 0) + Number(job.tokens_out || 0);
+  const tokenTitle = `in ${integer(job.tokens_in)} · out ${integer(job.tokens_out)}`;
+  const usageParts = [];
+  if (hasTokens) {
+    usageParts.push(
+      `<span class="num" title="${attr(tokenTitle)}">${esc(compact(tokenCount))} tok</span>`,
+    );
+  }
+  if (job.cost_usd != null && job.cost_usd !== "") {
+    usageParts.push(`<span class="sub num">${esc(usd(job.cost_usd, { precise: true }))}</span>`);
+  }
+  const usageCell = usageParts.length
+    ? `<div class="stack" style="gap:1px">${usageParts.join("")}</div>`
+    : `<span class="muted">—</span>`;
+  const createdCell = `<span class="muted"
+    title="${attr(dateTime(job.created_at))}">${esc(ago(job.created_at))}</span>`;
+  const errorCode = job.error_code
+    ? `<span class="mono truncate" style="display:block;max-width:220px"
+        title="${attr(job.error_code)}">${esc(job.error_code)}</span>` : "";
+  const errorMessage = job.error
+    ? `<span class="sub truncate" style="display:block;max-width:220px"
+        title="${attr(job.error)}">${esc(job.error)}</span>` : "";
+  const errorCell = errorCode || errorMessage
+    ? `<div class="stack" style="gap:1px">${errorCode}${errorMessage}</div>`
+    : `<span class="muted">—</span>`;
+  const retryCell = job.status === "failed" && job.id
+    ? `<button class="btn sm" type="button" data-retry="${attr(job.id)}">Retry</button>`
+    : "";
+  return [
+    prCell, refsCell, triggerCell, headCell, statusCell, attemptsCell,
+    modelCell, usageCell, createdCell, errorCell, retryCell,
+  ];
+}
+
+function renderReviewJobsCard(jobs, jobsError = "") {
+  const list = Array.isArray(jobs) ? jobs : [];
+  const built = table({
+    columns: [
+      { label: "PR" }, { label: "Refs" }, { label: "Trigger" }, { label: "Head" },
+      { label: "Status" }, { label: "Attempts", num: true }, { label: "Model" },
+      { label: "Usage" }, { label: "Created" }, { label: "Error" }, { label: "" },
+    ],
+    rows: list.map(renderReviewJobCells),
+    compact: true,
+    empty: empty({
+      title: "No PR review jobs yet",
+      sub: "Point a GitHub webhook at this project's webhook URL to queue reviews.",
+    }),
+  });
+  const errorNote = jobsError ? `<div class="muted" style="padding:10px 12px;font-size:11.5px">
+    Could not refresh jobs: ${esc(jobsError.message || String(jobsError))}
+  </div>` : "";
+  return card({
+    title: "Recent PR review jobs",
+    meta: `${list.length} job${list.length === 1 ? "" : "s"}`,
+    actions: `<button class="btn sm" id="review-refresh-jobs" type="button">Refresh</button>`,
+    body: errorNote + built.html,
+    flush: true,
+    note: "Retry requeues failed jobs. Usage and cost are never rewritten.",
+  });
+}
+
+function renderReview(project, config, jobs, jobsError = "") {
+  return `<div class="stack" style="gap:16px">
+    ${renderReviewConfig(project, config)}
+    <div id="review-jobs">${renderReviewJobsCard(jobs, jobsError)}</div>
+  </div>`;
+}
+
+function applyReviewMode(root, mode) {
+  const isJob = mode === "job";
+  const jobWrap = root.querySelector("#review-job-wrap");
+  const modelWrap = root.querySelector("#review-model-wrap");
+  const jobSelect = root.querySelector("#review-job-profile");
+  const modelInput = root.querySelector("#review-model");
+  if (jobWrap) jobWrap.style.display = isJob ? "" : "none";
+  if (modelWrap) modelWrap.style.display = isJob ? "none" : "";
+  if (jobSelect) jobSelect.disabled = !isJob;
+  if (modelInput) modelInput.disabled = isJob;
+}
+
+function wireReview(host, key, project, initialConfig, initialJobs, initialJobsError) {
+  let config = initialConfig;
+  let jobs = initialJobs || [];
+  let jobsError = initialJobsError || null;
+  const root = host.querySelector("#review-root");
+  const query = () => `key=${encodeURIComponent(key)}`;
+
+  const reloadJobs = async ({ quiet = false } = {}) => {
+    try {
+      const data = await api.get(`/pr-review/jobs?${query()}&limit=25`);
+      jobs = data.jobs || [];
+      jobsError = null;
+    } catch (error) {
+      jobsError = error;
+      if (!quiet) toast(error.message, "err");
+    }
+    const container = root.querySelector("#review-jobs");
+    if (container) container.innerHTML = renderReviewJobsCard(jobs, jobsError);
+    bindJobs();
+  };
+
+  const reloadReview = async () => {
+    const data = await fetchReview(key);
+    config = data.config;
+    jobs = data.jobs;
+    jobsError = data.jobsError;
+    root.innerHTML = renderReview(project, config, jobs, jobsError);
+    bind();
+  };
+
+  const bindJobs = () => {
+    root.querySelectorAll("[data-retry]").forEach((button) => {
+      button.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        const jobId = button.dataset.retry;
+        button.disabled = true;
+        try {
+          await api.post(`/pr-review/jobs/${encodeURIComponent(jobId)}/retry?${query()}`);
+          toast("PR review job requeued", "good");
+          await reloadJobs({ quiet: true });
+        } catch (error) {
+          toast(error.message, "err");
+          button.disabled = false;
+        }
+      });
+    });
+    const refresh = root.querySelector("#review-refresh-jobs");
+    if (refresh) {
+      refresh.addEventListener("click", async () => {
+        refresh.disabled = true;
+        try {
+          await reloadJobs();
+        } catch (error) {
+          toast(error.message, "err");
+        } finally {
+          refresh.disabled = false;
+        }
+      });
+    }
+  };
+
+  const bind = () => {
+    let mode = config.selection_kind === "job" ? "job" : "model";
+    applyReviewMode(root, mode);
+    const modeSeg = root.querySelector("#review-mode-seg");
+    if (modeSeg) {
+      modeSeg.querySelectorAll("button").forEach((button) => {
+        button.addEventListener("click", () => {
+          mode = button.dataset.value === "job" ? "job" : "model";
+          modeSeg.querySelectorAll("button").forEach((item) => {
+            const active = item === button;
+            item.classList.toggle("active", active);
+            item.setAttribute("aria-pressed", String(active));
+          });
+          applyReviewMode(root, mode);
+        });
+      });
+    }
+    root.querySelector("#review-copy-webhook")?.addEventListener("click", async () => {
+      const input = root.querySelector("#review-webhook-url");
+      const url = input ? input.value : "";
+      if (!url) {
+        toast("No webhook URL available", "err");
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(url);
+        toast("Webhook URL copied", "good");
+      } catch {
+        if (input) {
+          input.select();
+          if (typeof input.setSelectionRange === "function") {
+            input.setSelectionRange(0, url.length);
+          }
+        }
+        toast("Select the URL and copy it manually", "err");
+      }
+    });
+    root.querySelector("#review-save")?.addEventListener("click", async () => {
+      const saveButton = root.querySelector("#review-save");
+      const status = root.querySelector("#review-test-status");
+      const tokenInput = root.querySelector("#review-github-token");
+      const secretInput = root.querySelector("#review-webhook-secret");
+      const clearToken = root.querySelector("#review-clear-token");
+      const clearSecret = root.querySelector("#review-clear-secret");
+      const payload = buildPrReviewPayload({
+        enabled: Boolean(root.querySelector("#review-enabled")?.checked),
+        repo_remote: root.querySelector("#review-repo")?.value || "",
+        trigger_actions: [...root.querySelectorAll("[data-review-action]:checked")]
+          .map((input) => input.value),
+        base_branches: parseBranchList(root.querySelector("#review-base-branches")?.value),
+        selection_kind: mode,
+        model: root.querySelector("#review-model")?.value || "",
+        job_profile: root.querySelector("#review-job-profile")?.value || "",
+        github_token: tokenInput ? tokenInput.value : "",
+        webhook_secret: secretInput ? secretInput.value : "",
+        clear_github_token: Boolean(clearToken && clearToken.checked),
+        clear_webhook_secret: Boolean(clearSecret && clearSecret.checked),
+      });
+      saveButton.disabled = true;
+      if (status) status.textContent = "Saving…";
+      try {
+        const updated = await api.put(`/pr-review?${query()}`, payload);
+        if (updated && typeof updated === "object") config = { ...config, ...updated };
+        toast("PR review settings saved", "good");
+        try {
+          await reloadReview();
+        } catch (error) {
+          root.innerHTML = renderReview(project, config, jobs, jobsError);
+          bind();
+          toast(`Saved, but could not reload: ${error.message}`, "err");
+        }
+      } catch (error) {
+        if (status) status.innerHTML = reviewStatusHtml(false, error.message);
+        toast(error.message, "err");
+      } finally {
+        saveButton.disabled = false;
+      }
+    });
+    root.querySelector("#review-test")?.addEventListener("click", async () => {
+      const testButton = root.querySelector("#review-test");
+      const status = root.querySelector("#review-test-status");
+      testButton.disabled = true;
+      if (status) status.textContent = "Testing…";
+      try {
+        const result = await api.post(`/pr-review/test?${query()}`);
+        const ok = Boolean(result && result.ok);
+        const message = (result && (result.message || result.error))
+          || (ok ? "GitHub connection ok" : "GitHub connection failed");
+        if (status) status.innerHTML = reviewStatusHtml(ok, message);
+        toast(message, ok ? "good" : "err");
+      } catch (error) {
+        if (status) status.innerHTML = reviewStatusHtml(false, error.message);
+        toast(error.message, "err");
+      } finally {
+        testButton.disabled = false;
+      }
+    });
+    bindJobs();
+  };
+
+  bind();
+}
+
 function shareDialog(project, reload) {
   modal({
     title: "Share this project",
@@ -539,21 +1133,38 @@ export async function render(host, ctx) {
   const bucketSeg = segmented(BUCKETS, bucket, (value) => navigate(projectPath(key, {
     tab, range: ctx.range, bucket: value === "day" ? undefined : value,
   })));
-  const [featuresData, suggestionsData, check, sessionsData, requestsData] = await Promise.all([
-    api.get(`/features?project_key=${encodeURIComponent(key)}&days=${days}`).catch(() => ({ features: [] })),
-    api.get(`/features/suggest?project_key=${encodeURIComponent(key)}`).catch(() => ({ suggestions: [] })),
-    api.get(`/budget/check?project_key=${encodeURIComponent(key)}&include_branches=true`).catch(() => ({ budgets: [] })),
-    api.get(`/sessions?days=${days}&project_key=${encodeURIComponent(key)}`).catch(() => ({ sessions: [] })),
-    tab === "requests"
-      ? api.get(`/usage?project_key=${encodeURIComponent(key)}&days=${days}&limit=200`).catch(() => ({ usage: [] }))
-      : Promise.resolve({ usage: [] }),
-  ]);
+  const reviewPromise = tab === "review"
+    ? fetchReview(key).then((data) => ({ data }), (error) => ({ error }))
+    : Promise.resolve(null);
+  const [featuresData, suggestionsData, check, sessionsData, requestsData, reviewResult] =
+    await Promise.all([
+      api.get(`/features?project_key=${encodeURIComponent(key)}&days=${days}`)
+        .catch(() => ({ features: [] })),
+      api.get(`/features/suggest?project_key=${encodeURIComponent(key)}`)
+        .catch(() => ({ suggestions: [] })),
+      api.get(`/budget/check?project_key=${encodeURIComponent(key)}&include_branches=true`)
+        .catch(() => ({ budgets: [] })),
+      api.get(`/sessions?days=${days}&project_key=${encodeURIComponent(key)}`)
+        .catch(() => ({ sessions: [] })),
+      tab === "requests"
+        ? api.get(`/usage?project_key=${encodeURIComponent(key)}&days=${days}&limit=200`)
+          .catch(() => ({ usage: [] }))
+        : Promise.resolve({ usage: [] }),
+      reviewPromise,
+    ]);
   const features = featuresData.features || [];
   const suggestions = suggestionsData.suggestions || [];
   const sessions = sessionsData.sessions || [];
   const requests = requestsData.usage || [];
-  const tabs = `<div class="tabs">${TABS.map((item) =>
-    `<a href="${tabHref(key, item.key, ctx.range, bucket)}" data-link class="${tab === item.key ? "active" : ""}">${item.label}</a>`).join("")}</div>`;
+  const review = reviewResult && reviewResult.data ? reviewResult.data : null;
+  const reviewError = reviewResult && reviewResult.error ? reviewResult.error : null;
+  const tabs = `<div class="tabs" role="navigation" aria-label="Project sections">${
+    TABS.map((item) => {
+      const active = tab === item.key;
+      const href = tabHref(key, item.key, ctx.range, bucket);
+      return `<a href="${href}" data-link class="${active ? "active" : ""}"${
+        active ? ' aria-current="page"' : ""}>${item.label}</a>`;
+    }).join("")}</div>`;
 
   let body = "";
   if (tab === "overview") body = renderOverview(project, check, days, bucket, ctx.range);
@@ -564,6 +1175,16 @@ export async function render(host, ctx) {
     body = renderFeatures(project, features, suggestions, days, bucket, ctx.range);
   }
   if (tab === "budgets") body = renderBudgets(project, check, features, days);
+  if (tab === "review") {
+    if (reviewError || !review) {
+      body = errorBox(reviewError || new Error("Could not load PR review"),
+        `<button class="btn" id="review-retry-load" type="button">Retry</button>`);
+    } else {
+      body = `<div id="review-root">
+        ${renderReview(project, review.config, review.jobs, review.jobsError)}
+      </div>`;
+    }
+  }
 
   const showBucket = tab === "overview" || tab === "features";
   const rangeActive = Number(project.totals.active_s || 0);
@@ -602,6 +1223,14 @@ export async function render(host, ctx) {
   host.querySelector("#rename-project")?.addEventListener("click", () => renameDialog(project, () => ctx.reload()));
   host.querySelector("#delete-project")?.addEventListener("click", () => archiveProject(project));
   host.querySelector("#restore-project")?.addEventListener("click", () => restoreProject(project, () => ctx.reload()));
+
+  if (tab === "review") {
+    if (reviewError || !review) {
+      host.querySelector("#review-retry-load")?.addEventListener("click", () => ctx.reload());
+    } else {
+      wireReview(host, key, project, review.config, review.jobs, review.jobsError);
+    }
+  }
 
   if (tab === "commits") {
     const rows = [...host.querySelectorAll(".tbl tbody tr")];

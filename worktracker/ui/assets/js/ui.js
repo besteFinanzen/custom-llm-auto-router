@@ -273,8 +273,11 @@ export function bindSegmented(host, onPick) {
 }
 
 // `control` and `hint` are trusted markup; callers escape dynamic values.
-export function field(label, control, hint = "") {
-  return `<div class="field"><label>${esc(label)}</label>${control}
+// `options.forId` and `options.labelId` let callers associate labels with controls.
+export function field(label, control, hint = "", { forId = "", labelId = "" } = {}) {
+  const labelAttrs = `${labelId ? ` id="${attr(labelId)}"` : ""}` +
+    `${forId ? ` for="${attr(forId)}"` : ""}`;
+  return `<div class="field"><label${labelAttrs}>${esc(label)}</label>${control}
     ${hint ? `<span class="hint">${hint}</span>` : ""}</div>`;
 }
 

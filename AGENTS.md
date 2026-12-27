@@ -15,7 +15,7 @@ model, plus a self-hosted AI work tracker. One image runs either role, or both:
 | `gateway.py` | FastAPI app, routing endpoint, tracker mount |
 | `selector.py`, `catalog.py`, `catalog.yaml` | model catalog and selection |
 | `state.py`, `tracker.py`, `sse.py`, `refresh.py` | runtime state, usage, live feed, refresh |
-| `worktracker/` | tracker: `api.py`, `store.py`, `attribution.py`, `budgets.py`, `jobs.py`, `benchmarks.py`, `cli.py`, `ui/` |
+| `worktracker/` | tracker: `api.py`, `store.py`, `attribution.py`, `budgets.py`, `jobs.py`, `benchmarks.py`, `pr_review.py`, `pr_review_api.py`, `cli.py`, `ui/` |
 | `integrations/opencode/plugins/router-tags` | TypeScript plugin that tags requests with identity |
 | `integrations/git/` | stdlib `post-commit` hook + installer |
 | `tests/` | pytest suite (`postgres` marker for DB tests) |
