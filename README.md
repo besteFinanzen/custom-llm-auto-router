@@ -122,6 +122,13 @@ minimum (and escalate to a bigger preset when nothing fits). Set `context_tiers:
 to make every preset enforce its static `min_context`. Every preset uses the same
 tier table; only the fallback `min_context` differs.
 
+Finally, a request rejected only because the output reserve or safety headroom
+pushes prompt + reserve just past every eligible window is fitted automatically:
+the reserve is reduced to the room the largest window leaves (dropping the
+headroom only when necessary), and the upstream `max_tokens` is capped to the
+fitted reserve. Only a prompt that genuinely exceeds every eligible window
+returns `400 context_too_large`.
+
 ### Custom routers and model overrides
 
 In **Models → Presets & policy**, **Add router** creates a named preset. Each

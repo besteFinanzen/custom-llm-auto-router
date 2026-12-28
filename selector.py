@@ -369,6 +369,56 @@ def context_requirement(preset: Mapping, policy: Mapping,
     }
 
 
+def fit_context_requirement(requirement: Mapping, available_context: int, *,
+                            floor: int = 0) -> dict | None:
+    """Clamp a context requirement so the largest eligible window can serve it.
+
+    The output reserve (and, only when unavoidable, the safety headroom) is
+    reduced so a request whose prompt genuinely fits is served instead of
+    failing solely because ``max_tokens`` or the padding pushed prompt + reserve
+    just past every eligible model's context.  Returns ``None`` when the prompt
+    itself cannot fit, or when the policy floor for this prompt size is larger
+    than every available window.
+    """
+    prompt = int(requirement.get("prompt_tokens") or 0)
+    available = int(available_context or 0)
+    if prompt <= 0 or available <= 0:
+        return None
+    required_floor = int(floor or 0)
+    if required_floor and available < required_floor:
+        return None
+    min_reserve = 512
+    if prompt + min_reserve > available:
+        return None
+    requested_reserve = int(requirement.get("output_reserve") or 0)
+    headroom = max(1.0, float(requirement.get("headroom") or 1.0))
+    safe_prompt = math.ceil(prompt * headroom)
+    reserve = min(requested_reserve, max(min_reserve, available - safe_prompt))
+    used_headroom = headroom
+    if safe_prompt + reserve > available:
+        # Preserve room for output by dropping the safety headroom instead of
+        # rejecting a prompt that truly fits.
+        used_headroom = 1.0
+        reserve = min(requested_reserve, max(min_reserve, available - prompt))
+        safe_prompt = available - reserve
+    required = max(safe_prompt + reserve, required_floor)
+    if required > available:
+        return None
+    adjusted = dict(requirement)
+    adjusted.update({
+        "output_reserve": reserve,
+        "headroom": used_headroom,
+        "required_context": required,
+        "requested_output_reserve": requested_reserve,
+        "requested_required_context": int(requirement.get("required_context") or 0),
+    })
+    # Mark the relaxation only when something actually changed, so callers
+    # (decision log, upstream max_tokens clamp) know the reserve was reduced.
+    if reserve < requested_reserve or used_headroom < headroom:
+        adjusted["clamped"] = True
+    return adjusted
+
+
 def _preset_for_job(preset: dict, job: Mapping | None) -> dict:
     if not job:
         return preset
@@ -552,6 +602,36 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
             required_context=requirement["required_context"], job=job, metrics=metrics,
             require_tools=False)
         tools_relaxed = bool(candidates)
+    if not candidates and any("context too small" in str(item.get("reason"))
+                              for item in rejected):
+        # A request can be rejected only because the requested output reserve or
+        # safety headroom pushed prompt + reserve just past the largest eligible
+        # model. Try fitting the requirement before escalating or failing: keep
+        # the headroom and shrink the reserve to the largest eligible window, and
+        # only drop the headroom if that still leaves room for output.
+        prompt = int(requirement.get("prompt_tokens") or 0)
+        floor = _effective_context_floor(
+            _preset_for_job(catalog.presets[preset_name], job), catalog.policy, prompt)
+        if job and job.get("min_context") is not None:
+            floor = max(floor, int(job["min_context"]))
+        tool_options = [need_tools, False] if need_tools else [False]
+        for fit_tools in tool_options:
+            largest = largest_context(
+                catalog, ranks, models, preset_name=preset_name, state=state,
+                job=job, metrics=metrics, require_tools=fit_tools)
+            adjusted = fit_context_requirement(requirement, largest["context"], floor=floor)
+            if adjusted is None:
+                continue
+            fitted, fitted_rejected = rank_candidates(
+                catalog, preset_name, ranks, state, models,
+                required_context=adjusted["required_context"], job=job, metrics=metrics,
+                require_tools=fit_tools)
+            if fitted:
+                candidates, rejected = fitted, fitted_rejected
+                requirement = adjusted
+                if need_tools and not fit_tools:
+                    tools_relaxed = True
+                break
     result = {
         "preset": preset_name,
         "requested_preset": preset_name,
@@ -611,7 +691,9 @@ def context_error(catalog: Catalog, ranks: Ranks, preset_name: str,
             "context": dict(requirement),
             "largest_context": largest,
             "fix": (
-                "Reduce attachments/history, lower max_tokens, enable compaction with a "
+                "The router automatically reduces the output reserve when the prompt itself "
+                "fits, so this error means the prompt alone won't fit any eligible model. "
+                "Reduce attachments/history, enable compaction with a "
                 "larger-context preset, or raise the preset's max_cost so larger-context "
                 "models become eligible."
             ),

@@ -754,3 +754,85 @@ def test_client_variant_overrides_the_preset_effort(tmp_path, stub, monkeypatch)
     assert received[0]["reasoning_effort"] == "low"
     # The preset's xhigh maps to the nearest advertised level.
     assert received[1]["reasoning_effort"] == "medium"
+
+
+def test_clamp_output_caps_fitted_reserve_on_upstream_body():
+    from gateway import _clamp_output
+
+    body = {"messages": [], "max_tokens": 32000, "max_completion_tokens": 32000}
+    rec = {"context": {"clamped": True, "output_reserve": 22197}}
+    _clamp_output(body, rec)
+    assert body["max_tokens"] == 22197
+    assert body["max_completion_tokens"] == 22197
+    assert rec["to_upstream"] == {"max_tokens": 22197, "max_completion_tokens": 22197}
+
+
+def test_clamp_output_leaves_unclamped_or_smaller_requests_alone():
+    from gateway import _clamp_output
+
+    body = {"messages": [], "max_tokens": 32000}
+    _clamp_output(body, {"context": {"output_reserve": 30000}})  # not clamped
+    assert body["max_tokens"] == 32000
+    _clamp_output(body, {})  # no context recorded (direct/canonical route)
+    assert body["max_tokens"] == 32000
+    _clamp_output(body, {"context": {"clamped": True, "output_reserve": 0}})
+    assert body["max_tokens"] == 32000
+    body = {"messages": [], "max_completion_tokens": 1000}
+    _clamp_output(body, {"context": {"clamped": True, "output_reserve": 2000}})
+    assert body["max_completion_tokens"] == 1000  # already under the cap
+
+
+FIT_CATALOG = """
+policy:
+  aux_kinds: [title, compaction, generate]
+  aux_preset: low
+  cooldown_seconds: 5
+  cooldown_max_seconds: 5
+  balance_cache_seconds: 60
+  request_timeout_seconds: 5
+  max_failovers: 2
+providers:
+  fake:
+    base_url: PLACEHOLDER
+    api_key_env: FAKE_KEY
+presets:
+  low:
+    max_cost: 0.0
+    min_context: 0
+    require_tools: false
+    weights: {aa_intelligence: 1}
+models:
+  - {id: fake/big, provider: fake, upstream: big, cost_in: 0, cost_out: 0, seed_rank: 90, context: 131072, tools: true}
+"""
+
+
+def test_context_fit_caps_upstream_max_tokens(tmp_path, stub, monkeypatch):
+    """The fitted output reserve is enforced on the upstream call."""
+    monkeypatch.setenv("FAKE_KEY", "k1")
+    (tmp_path / "catalog.yaml").write_text(FIT_CATALOG.replace("PLACEHOLDER", stub.base_url))
+    (tmp_path / ".env").write_text("")
+    c = build_client(tmp_path)
+    try:
+        r = run(c.post("/v1/chat/completions", json={
+            "model": "low",
+            "messages": [{"role": "user", "content": "a" * 400_000}],
+            "max_tokens": 32000,
+        }))
+    finally:
+        run(c.aclose())
+
+    assert r.status_code == 200
+    received = stub.httpd.state["received"][0]
+    assert received["model"] == "big"
+
+    rec = json.loads((tmp_path / "state" / "decisions.jsonl")
+                     .read_text().strip().splitlines()[-1])
+    ctx = rec["context"]
+    assert ctx["clamped"] is True
+    # A request that only overflows due to padding/reserve is fitted exactly
+    # into the largest eligible window, and the upstream call inherits the
+    # fitted reserve so generation cannot overflow the context.
+    assert ctx["required_context"] == 131072
+    assert received["max_tokens"] == ctx["output_reserve"]
+    assert 512 <= received["max_tokens"] < 32000
+    assert rec["to_upstream"] == {"max_tokens": received["max_tokens"]}

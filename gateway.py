@@ -1124,6 +1124,28 @@ def _apply_effort(rt: Runtime, model: Model, body: dict, rec: dict) -> None:
         body.pop("reasoning_effort", None)
 
 
+def _clamp_output(body: dict, rec: dict) -> None:
+    """Cap the upstream ``max_tokens`` to the fitted output reserve.
+
+    When routing fitted an oversized request by shrinking the output reserve
+    (``context.clamped``), the client's original ``max_tokens`` could still let
+    the model overflow the context window if the real prompt is bigger than the
+    estimate.  Rewriting it to the fitted reserve keeps the generation inside
+    the model's context; the change is recorded for the decision log.
+    """
+    ctx = rec.get("context") or {}
+    if not ctx.get("clamped"):
+        return
+    cap = int(ctx.get("output_reserve") or 0)
+    if cap <= 0:
+        return
+    for key in ("max_tokens", "max_completion_tokens"):
+        value = body.get(key)
+        if value is not None and int(value) > cap:
+            body[key] = cap
+            rec.setdefault("to_upstream", {})[key] = cap
+
+
 async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: dict, *,
                      explicit: bool = False) -> Response:
     """Send one upstream attempt.
@@ -1145,6 +1167,7 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
 
     upstream_body = dict(body)
     _apply_effort(rt, model, upstream_body, rec)
+    _clamp_output(upstream_body, rec)
     if stream and prov.stream_usage:
         options = dict(upstream_body.get("stream_options") or {})
         options["include_usage"] = True

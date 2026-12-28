@@ -632,6 +632,19 @@ required size. A 4M-token model that is over the cost ceiling, outside a pinned
 list or cooling down is not reported as "available"; in that case the response
 is the normal `503` with the concrete rejection reasons.
 
+The router also fits requests that only miss because of the output reserve or
+safety padding. When the prompt itself fits the largest eligible window but
+prompt + reserve + headroom does not, the output reserve is reduced to the room
+the window leaves (dropping the 10% safety headroom only when the padded prompt
+alone would not leave room for output), so the request is served instead of
+failing at the margin. The reduction is recorded in the decision log as
+`context.clamped` with `context.requested_output_reserve` /
+`context.requested_required_context`, and the upstream call's `max_tokens` is
+capped to the fitted reserve so generation cannot overflow the window if the
+real prompt is larger than the estimate. A prompt that genuinely exceeds every
+eligible window (there is no room even for the 512-token minimum reserve) still
+returns `400 context_too_large`.
+
 In YAML:
 
 ```yaml

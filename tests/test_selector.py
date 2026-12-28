@@ -13,6 +13,7 @@ from selector import (
     context_requirement,
     effective,
     efforts_for,
+    fit_context_requirement,
     nearest_effort,
     preset_estimate,
     rank_candidates,
@@ -97,6 +98,52 @@ def test_dynamic_context_tiers(cat, st, rk):
                                  required_context=big["required_context"])
     assert "p2/small" not in [m.id for m in cands]
     assert any(r["id"] == "p2/small" and "context too small" in r["reason"] for r in rej)
+
+
+def test_fit_context_requirement_clamps_reserve_keeps_headroom():
+    """The reported case: 98977 prompt + 32000 reserve fits 131072 once the
+    reserve is shrunk while the 1.1 safety headroom is kept."""
+    req = {"prompt_tokens": 98977, "output_reserve": 32000, "headroom": 1.1,
+           "required_context": 140875}
+    fitted = fit_context_requirement(req, 131072)
+    assert fitted is not None
+    assert fitted["clamped"] is True
+    # ceil(98977 * 1.1) = 108875; largest window leaves 22197 for output.
+    assert fitted["headroom"] == 1.1
+    assert fitted["output_reserve"] == 22197
+    assert fitted["required_context"] == 131072
+    assert fitted["requested_output_reserve"] == 32000
+    assert fitted["requested_required_context"] == 140875
+
+
+def test_fit_context_requirement_drops_headroom_when_padding_does_not_fit():
+    req = {"prompt_tokens": 98977, "output_reserve": 32000, "headroom": 1.1,
+           "required_context": 140875}
+    # Window fits the prompt (98977 + 512) but not the padded prompt plus any output.
+    fitted = fit_context_requirement(req, 108000)
+    assert fitted["headroom"] == 1.0
+    assert fitted["output_reserve"] == 9023  # 108000 - 98977
+    assert fitted["required_context"] == 108000
+    assert fitted["clamped"] is True
+
+
+def test_fit_context_requirement_no_clamp_when_it_already_fits():
+    req = {"prompt_tokens": 1000, "output_reserve": 512, "headroom": 1.1,
+           "required_context": 1612}
+    fitted = fit_context_requirement(req, 100000)
+    assert "clamped" not in fitted
+    assert fitted["output_reserve"] == 512
+    assert fitted["headroom"] == 1.1
+    assert fitted["required_context"] == 1612
+
+
+def test_fit_context_requirement_returns_none_when_prompt_does_not_fit():
+    req = {"prompt_tokens": 98977, "output_reserve": 32000, "headroom": 1.1,
+           "required_context": 140875}
+    assert fit_context_requirement(req, 90000) is None        # prompt + 512 won't fit
+    assert fit_context_requirement(req, 131072, floor=200000) is None  # floor too big
+    assert fit_context_requirement(req, 0) is None            # no usable context
+    assert fit_context_requirement({}, 131072) is None        # no prompt estimate
 
 
 def test_job_min_context_is_a_hard_floor(cat, st, rk):
