@@ -208,13 +208,13 @@ def test_preset_candidates_snapshot_ignores_pinned_order(tmp_path):
     listed = _run(app, "GET", "/settings/router/presets/low/candidates", headers=read)
     assert listed.status_code == 200
     body = listed.json()
-    # Benchmark order (higher seed rank first), not the pinned candidate order.
+    # Unmeasured models keep the seed-prior order, not the pinned order.
     assert [item["id"] for item in body["candidates"]] == ["p2/small", "p1/free"]
     assert body["count"] == 2
     top = body["candidates"][0]
     assert top["provider"] == "p2" and top["upstream"] == "small"
     assert top["context"] == 8000 and top["cost_in"] == 0.0
-    assert top["score"] >= body["candidates"][1]["score"]
+    assert top["score"] is None and body["candidates"][1]["score"] is None
 
 
 def test_router_health_reports_cooldowns_providers_and_errors(tmp_path):

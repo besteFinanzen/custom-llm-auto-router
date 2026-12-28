@@ -30,9 +30,21 @@ export const PRESET_DEFAULTS: Readonly<Record<string, PresetDefault>> = {
   high: { name: "Router High (<=$5/1M)", context: 131_072, output: 32_000 },
   orchestrator: { name: "Router Orchestrator (<=$5/1M, agentic)", context: 200_000, output: 32_000 },
   coder: { name: "Router Coder (<=$2/1M)", context: 131_072, output: 32_768 },
+  "free-coding-router": {
+    name: "Router Free Coding (free, planning + coding)",
+    context: 131_072,
+    output: 32_000,
+  },
 }
 
-export const PRESET_ORDER = ["low", "medium", "high", "orchestrator", "coder"] as const
+export const PRESET_ORDER = [
+  "low",
+  "medium",
+  "high",
+  "orchestrator",
+  "coder",
+  "free-coding-router",
+] as const
 
 /**
  * Reasoning levels the gateway understands, cheapest/shallowest first.

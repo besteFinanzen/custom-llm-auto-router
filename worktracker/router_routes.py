@@ -436,12 +436,13 @@ async def preset_candidates(name: str, request: Request):
     out = []
     for model in candidates:
         cost_in, cost_out, context, _ = effective(model, runtime.ranks)
+        raw_score = score(model, preset, runtime.ranks, None)
         out.append({
             "id": model.id,
             "provider": model.provider,
             "upstream": model.upstream,
             "canonical": getattr(model, "canonical", None),
-            "score": round(score(model, preset, runtime.ranks, None), 4),
+            "score": round(raw_score, 4) if raw_score is not None else None,
             "cost_in": cost_in,
             "cost_out": cost_out,
             "context": context,

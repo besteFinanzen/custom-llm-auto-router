@@ -90,3 +90,21 @@ def test_compose_keeps_paid_prices_for_non_free_models():
     data = out["models"]["openrouter/paid"]["data"]
     assert data["cost_in"] == 1.5
     assert data["cost_out"] == 2.5
+
+
+def test_compose_shares_confident_benchmark_with_canonical_alias():
+    matched = Model({"id": "openrouter/gpt-oss", "provider": "openrouter",
+                     "upstream": "openai/gpt-oss-120b", "canonical": "gpt-oss-120b"})
+    local = Model({"id": "saia/local-model-x", "provider": "saia",
+                   "upstream": "mystery-local", "canonical": "gpt-oss-120b"})
+    aa = {"data": [{"slug": "openai/gpt-oss-120b", "name": "GPT-OSS 120B",
+                    "artificial_analysis_intelligence_index": 70,
+                    "artificial_analysis_coding_index": 65}]}
+    out = compose(None, {"openrouter/gpt-oss": matched, "saia/gpt-oss": local},
+                  aa, None, None, {})
+    entry = out["models"]["saia/local-model-x"]
+    assert entry["aa_intelligence"] == 70
+    assert entry["aa_coding"] == 65
+    assert entry["match"]["aa"]["how"] == "canonical"
+    assert entry["match"]["aa"]["from"] == "openrouter/gpt-oss"
+    assert "saia/local-model-x" not in out["unmatched"]

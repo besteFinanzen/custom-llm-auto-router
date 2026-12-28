@@ -601,7 +601,7 @@ catalog (`APP_MODE=all`) and returns `503` otherwise.
 
 ## Router models and providers
 
-`/v1/models` exposes the five presets plus canonical model IDs and
+`/v1/models` exposes the six presets plus canonical model IDs and
 `provider/upstream` aliases. Canonical IDs route across every provider serving
 that model, cheapest blended cost first (`0.75 × input + 0.25 × output`), with
 same-model failover before falling back to `policy.canonical_fallback_preset`.
@@ -609,6 +609,17 @@ Aliases pin one provider and never fall back to another provider. A canonical ID
 is only minted when two or more providers serve the same upstream model; with a
 single provider it would route exactly like the alias while doubling the model
 list, so those models stay alias-only.
+
+The shipped `free-coding-router` preset is a dynamic free-only router: it has
+no pinned candidates and always considers every eligible zero-cost model. It
+ranks them 50/50 by `aa_intelligence` (planning/reasoning) and `aa_coding`,
+keeping models with both scores ahead of partial scores and unmeasured models
+last, and it sets `escalate: false` so a request that no free model fits fails
+instead of falling back to a paid preset. Missing benchmark data is shown as
+`—` rather than a placeholder score; benchmark matches are shared between
+providers of the same canonical model. The same **Discussion mode** toggle is
+available on this preset, using the ordered free pool and reserving the
+top-ranked eligible free model as judge.
 
 **Models → Presets & policy** can create custom named routers. With no ordered
 list, a router uses live benchmark scoring. Adding `candidates` pins an ordered
@@ -701,8 +712,9 @@ lost on restart.
 
 `/v1/models` exposes the configuration as `router.mode` (`standard` or
 `discussion`) and `router.discussion` for discussion presets. The dashboard's
-custom router card has a **Discussion mode** toggle with participants, rounds,
-auto judge and show-thinking controls.
+router card has a **Discussion mode** toggle with participants, rounds,
+auto judge and show-thinking controls; it works for any preset, including
+`free-coding-router`.
 
 Reasoning effort is applied per selected model: discovery, models.dev and a
 catalog `efforts:` list provide the levels a model accepts, and an unsupported

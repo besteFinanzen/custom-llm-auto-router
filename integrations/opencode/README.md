@@ -4,7 +4,7 @@ The `router-tags` plugin is the primary integration:
 
 1. **Dynamic provider** — registers `router` as an OpenAI-compatible provider
    and mirrors the gateway's `/v1/models` inventory at startup and on a timer.
-   `discovery.ts` supplies the five preset models until the first successful
+   `discovery.ts` supplies the six preset models until the first successful
    fetch, so OpenCode is usable even during a gateway restart.
 2. **Identity tags** — adds the OpenCode flow kind (`x-oc-kind`), session id
    (`x-oc-session`), stable project id (`x-oc-project`), project root
@@ -16,7 +16,7 @@ The `router-tags` plugin is the primary integration:
    while the session is active.
 
 `opencode.jsonc.example` is the static fallback for environments that cannot
-load the plugin: it registers the five preset models directly. With the plugin,
+load the plugin: it registers the six preset models directly. With the plugin,
 the config needs only the plugin entry and a minimal provider block — do not
 hand-maintain a model list.
 

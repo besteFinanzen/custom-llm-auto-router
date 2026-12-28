@@ -174,12 +174,72 @@ def match_model(model, aa_recs, aa_i, aa_q, oc_i, oc_r) -> tuple[dict, dict[str,
     return comps, audit
 
 
+def _canonical_key(model, rec: dict | None) -> str:
+    """Provider-independent identity used to share benchmark results."""
+    explicit = getattr(model, "canonical", None)
+    if explicit:
+        return "c:" + str(explicit).strip().lower()
+    canonical = str((rec or {}).get("canonical_model_id") or "").strip().lower()
+    if canonical:
+        return "c:" + canonical
+    upstream = str(getattr(model, "upstream", "") or "").strip().lower()
+    base = upstream.rsplit("/", 1)[-1]
+    base = base.removesuffix(":free")
+    return "n:" + base if base else ""
+
+
+def _propagate_benchmarks(out_models: dict[str, dict],
+                          group_keys: dict[str, list[str]]) -> None:
+    """Share confident benchmark components between aliases of one model.
+
+    A model served by SAIA and OpenRouter is the same model for benchmark
+    purposes; a provider-specific name mismatch must not leave one copy
+    unmeasured.  Only confident matches are donors, and only missing components
+    are copied (provider cost/context data is never shared).
+    """
+    for members in group_keys.values():
+        if len(members) < 2:
+            continue
+        donors: list[tuple[int, str, str]] = []
+        for model_id in members:
+            entry = out_models.get(model_id) or {}
+            for source in ("aa", "oc"):
+                audit = (entry.get("match") or {}).get(source) or {}
+                confidence = float(audit.get("confidence") or 0.0)
+                if audit.get("how") in {"explicit", "exact", "base"} or confidence >= 0.86:
+                    count = sum(1 for key in entry
+                                if key.startswith(f"{source}_"))
+                    if count:
+                        donors.append((count, model_id, source))
+        donors.sort(reverse=True)
+        for _count, donor_id, source in donors:
+            donor = out_models[donor_id]
+            prefix = f"{source}_"
+            values = {k: donor[k] for k in donor if k.startswith(prefix)}
+            audit = (donor.get("match") or {}).get(source) or {}
+            for model_id in members:
+                if model_id == donor_id:
+                    continue
+                entry = out_models[model_id]
+                missing = {k: v for k, v in values.items() if k not in entry}
+                if not missing:
+                    continue
+                entry.update(missing)
+                entry.setdefault("match", {})[source] = {
+                    "how": "canonical",
+                    "from": donor_id,
+                    "matched": audit.get("slug") or audit.get("id"),
+                    "confidence": audit.get("confidence"),
+                }
+
+
 def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> dict:
     """Pure composition of the ranks snapshot. Returns the ranks.json payload."""
     aa_recs, aa_i, aa_q = aa_records(aa)
     oc_i, oc_r, oc_p = oc_indexes(oc)
 
     out_models: dict[str, dict] = {}
+    group_keys: dict[str, list[str]] = {}
     unmatched: list[str] = []
     review: list[dict] = []
 
@@ -249,9 +309,10 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
             entry["data"] = data
         entry["match"] = {"aa": audit_aa, "oc": audit_oc}
         out_models[m.id] = entry
+        key = _canonical_key(m, rec)
+        if key:
+            group_keys.setdefault(key, []).append(m.id)
 
-        if not any(k.startswith(("aa_", "oc_")) for k in comps):
-            unmatched.append(m.id)
         for src, a in (("aa", audit_aa), ("oc", audit_oc)):
             if a.get("how") in REVIEW_HOWS or (a.get("confidence", 1.0) < 0.9 and
                                                (a.get("slug") or a.get("id"))):
@@ -260,6 +321,10 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
                                "confidence": a.get("confidence"),
                                "how": a.get("how"),
                                "alternatives": a.get("alternatives", [])})
+
+    _propagate_benchmarks(out_models, group_keys)
+    unmatched = [mid for mid, entry in out_models.items()
+                 if not any(k.startswith(("aa_", "oc_")) for k in entry)]
 
     return {
         "version": 2,

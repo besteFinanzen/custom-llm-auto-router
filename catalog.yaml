@@ -138,6 +138,10 @@ providers:
 # availability walks that order. Without it, benchmark scores set the order.
 # `on_no_match: error` fails when all listed models are unavailable, rather
 # than falling back to scored routing (default: fallback).
+# `escalate: false` keeps a fail-closed router (such as free-only) from
+# escalating to a more expensive preset when nothing in this preset fits.
+# `prefer_coverage: true` ranks models with more measured benchmark components
+# first, before comparing their average score.
 # `effort: minimal | low | medium | high | xhigh` selects reasoning effort;
 # omit it to keep the model default and pass a client value through.
 presets:
@@ -166,6 +170,13 @@ presets:
     min_context: 131072
     require_tools: true
     weights: {aa_coding: 0.60, aa_agentic: 0.20, aa_intelligence: 0.10, oc_retention: 0.10}
+  free-coding-router:  # every free model, best planning + coding benchmark first
+    max_cost: 0.0
+    min_context: 0
+    require_tools: false
+    escalate: false
+    prefer_coverage: true     # models with both planning + coding scores come first
+    weights: {aa_intelligence: 0.5, aa_coding: 0.5}
 
 # models: deliberate exceptions only. The routing pool is discovered from each
 # enabled provider's /models endpoint (policy.discovery below), enriched with

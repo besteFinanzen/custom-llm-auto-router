@@ -242,22 +242,32 @@ def test_ranks_json_overrides_seed(cat, st, rk, tmp_path):
     }}))
     rk.load()
     cands, _ = rank_candidates(cat, "high", rk, st)
-    # ranks.json beats seeds: paid(5) < free(10) although seeds were 92/40;
-    # p2/small has no ranks data -> seed 70 still applies
-    assert [m.id for m in cands][:3] == ["p2/small", "p1/free", "p1/paid"]
+    # Measured models beat unmeasured ones regardless of their seed prior:
+    # free(10) > paid(5) > unmeasured small (seed 70).
+    assert [m.id for m in cands][:3] == ["p1/free", "p1/paid", "p2/small"]
 
 
-def test_weight_renormalization(cat, st, rk):
+def test_weight_renormalization_and_missing_scores(cat, st, rk):
     preset = {"weights": {"aa_intelligence": 0.5, "oc_retention": 0.5}}
-    cat.models["p1/free"].seed_rank = 80
-    s = score(cat.models["p1/free"], preset, rk)  # only aa_ available -> falls back to seed
+    # No measured components: seed is an ordering prior, not a 30.0 benchmark.
+    assert score(cat.models["p1/free"], preset, rk) is None
+    (rk.path).write_text(json.dumps({"models": {
+        "p1/free": {"aa_intelligence": 80}}}))
+    rk.load()
+    s = score(cat.models["p1/free"], preset, rk)  # only aa_ available
     assert s == pytest.approx(80)
 
 
-def test_no_aa_data_uses_seed(cat, st, rk):
-    preset = {"weights": {"oc_retention": 1}}
-    s = score(cat.models["p1/free"], preset, rk)  # no components at all -> seed prior
-    assert s == 40
+def test_coverage_first_ranks_complete_benchmarks_above_partial(cat, st, rk):
+    (rk.path).write_text(json.dumps({"models": {
+        "p1/free": {"aa_intelligence": 99},
+        "p1/paid": {"aa_intelligence": 60, "aa_coding": 60},
+    }}))
+    rk.load()
+    cat.presets["high"].update(prefer_coverage=True,
+                               weights={"aa_intelligence": 0.5, "aa_coding": 0.5})
+    cands, _ = rank_candidates(cat, "high", rk, st)
+    assert [m.id for m in cands][:2] == ["p1/paid", "p1/free"]
 
 
 def test_failed_model_excluded(cat, st, rk):
@@ -382,3 +392,15 @@ def test_ignore_order_ignores_pinned_candidates(cat, st, rk):
     cat.presets["high"]["candidates"] = ["p2/small", "p1/paid"]
     cands, _ = rank_candidates(cat, "high", rk, st, ignore_order=True)
     assert [m.id for m in cands] == ["p1/paid", "p2/small", "p1/free"]
+
+
+def test_no_escalation_keeps_free_router_free(cat, st, rk):
+    cat.models["p1/free"].context = 8000
+    cat.models["p2/small"].context = 8000
+    cat.models["p1/paid"].context = 200000
+    cat.presets["low"].update(escalate=False)
+    body = {"messages": [{"role": "user", "content": "x" * 40000}]}
+    result = rank_for_request(cat, "low", rk, st, cat.models, body)
+    assert result["candidates"] == []
+    assert result["escalated"] is False
+    assert result["preset"] == "low"

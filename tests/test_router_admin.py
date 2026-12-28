@@ -269,3 +269,22 @@ def test_discussion_presets_reject_invalid_config(tmp_path, preset):
     with pytest.raises(CatalogAdminError):
         RouterAdmin(path).update({"presets": {"debate": {"max_cost": 0, **preset}}})
 
+
+
+def test_settings_preserve_free_coding_router_flags_and_discussion(tmp_path):
+    path = _write(tmp_path, {"presets": {"low": {"max_cost": 0}}})
+    result = RouterAdmin(path).update({"presets": {
+        "free-coding-router": {
+            "max_cost": "0", "min_context": "0", "require_tools": False,
+            "escalate": False, "prefer_coverage": True,
+            "weights": {"aa_intelligence": 0.5, "aa_coding": 0.5},
+            "mode": "discussion",
+            "discussion": {"participants": 3, "rounds": 1, "judge": "auto"},
+        },
+    }})
+    preset = result["presets"]["free-coding-router"]
+    assert preset["escalate"] is False
+    assert preset["prefer_coverage"] is True
+    assert preset["mode"] == "discussion"
+    assert preset["discussion"]["participants"] == 3
+    assert preset["discussion"]["judge"] == "auto"

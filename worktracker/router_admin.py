@@ -106,6 +106,10 @@ def validate_presets(value: Any) -> dict[str, dict[str, Any]]:
             record.get("min_context", 0), f"{name}.min_context", minimum=0))
         if "require_tools" in record:
             record["require_tools"] = bool(record["require_tools"])
+        if "escalate" in record:
+            record["escalate"] = bool(record["escalate"])
+        if "prefer_coverage" in record:
+            record["prefer_coverage"] = bool(record["prefer_coverage"])
         effort = record.get("effort")
         if effort in (None, ""):
             record.pop("effort", None)
