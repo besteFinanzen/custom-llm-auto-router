@@ -599,6 +599,25 @@ async function renderKeys(host) {
   });
 }
 
+// Jobs preview: maps the editor form to the backend payload and renders the
+// server's `eligible` rows (nullable `score` and `cost_blended` as em-dashes).
+export function jobPreviewPayload(fields) {
+  return {
+    name: fields.name || null,
+    prompt: fields.prompt,
+    base_preset: fields.base,
+    min_scores: fields.scores,
+  };
+}
+
+export function eligibleRows(eligible) {
+  return (eligible || []).map((item) => [
+    `<span class="mono">${esc(item.id)}</span>`,
+    `<span class="num">${item.score != null ? Number(item.score).toFixed(2) : "—"}</span>`,
+    `<span class="num">${item.cost_blended != null ? usd(item.cost_blended, { precise: true }) : "—"}</span>`,
+  ]);
+}
+
 async function renderJobs(host) {
   const data = await api.get("/jobs");
   const jobs = data.jobs || [];
@@ -663,19 +682,17 @@ async function renderJobs(host) {
     });
     editor.querySelector("#job-preview").addEventListener("click", async () => {
       try {
-        const result = await api.post("/jobs/preview", {
-          job: editor.querySelector("#job-name").value.trim() || null,
+        const result = await api.post("/jobs/preview", jobPreviewPayload({
+          name: editor.querySelector("#job-name").value.trim(),
           prompt: editor.querySelector("#job-prompt").value,
-          base_preset: editor.querySelector("#job-base").value.trim() || "medium",
-          min_scores: JSON.parse(editor.querySelector("#job-scores").value || "{}"),
-        });
+          base: editor.querySelector("#job-base").value.trim() || "medium",
+          scores: JSON.parse(editor.querySelector("#job-scores").value || "{}"),
+        }));
         editor.querySelector("#job-result").innerHTML = `<div class="card pad" style="margin-top:8px">
           <div class="eyebrow">Would route to</div>
           <div class="mono" style="margin:4px 0 10px">${esc(result.would_route || "(none)")}</div>
           ${table({ columns: [{ label: "Candidate" }, { label: "Score", num: true }, { label: "$/1M", num: true }],
-            rows: (result.candidates || []).map((item) => [`<span class="mono">${esc(item.model)}</span>`,
-              `<span class="num">${Number(item.score).toFixed(2)}</span>`,
-              `<span class="num">${usd(item.blended_cost, { precise: true })}</span>`]), compact: true }).html}
+            rows: eligibleRows(result.eligible), compact: true }).html}
         </div>`;
       } catch (error) { toast(error.message, "err"); }
     });

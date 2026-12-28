@@ -658,8 +658,12 @@ presets:
 ```
 
 The preset's `min_context` is also advertised as `router.context` in
-`/v1/models` (a zero/blank value stays `null`), so clients can size their
-compaction against the window the router actually requires.
+`/v1/models`, so clients can size their compaction against the window the
+router actually requires. A positive `min_context` is the guaranteed floor; when
+it is zero/blank the smallest context window among the router's eligible
+candidate pool is advertised instead (the free-coding-router pool is dynamic, so
+this is the tightest window any free model currently offers), and an empty pool
+stays `null`.
 
 ### Discussion routers
 

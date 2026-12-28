@@ -135,11 +135,13 @@ def score_details(model: Model, preset: dict, ranks: Ranks,
 
     A missing benchmark is not a score: ``seed_rank`` is only an ordering prior
     for unmeasured models and must never masquerade as a measured 30.0.  Manual
-    ``rank_override`` remains authoritative and counts as measured.
+    ``rank_override`` remains authoritative and counts as full coverage
+    (``len(weights)`` components), so it is never demoted by `prefer_coverage`
+    ranking just because one number was entered by hand.
     """
-    if model.rank_override is not None and not job:
-        return float(model.rank_override), 1
     weights = dict(preset.get("weights") or {})
+    if model.rank_override is not None and not job:
+        return float(model.rank_override), max(1, len(weights))
     if job and job.get("weights"):
         weights.update({str(k): float(v) for k, v in job["weights"].items()})
     total = weight_sum = 0.0
@@ -688,12 +690,22 @@ def preset_estimate(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                                            job=job, metrics=metrics)
     recovering = sum(1 for item in rejected
                      if transient_rejection(str(item.get("reason") or "")))
+    # Advertise a window the client can compact against: a positive configured
+    # floor is the guaranteed minimum (and stays advertised even while the pool
+    # is momentarily empty, e.g. during a cooldown), otherwise the smallest
+    # context actually present in the candidate pool.  With no floor and an
+    # empty pool there is nothing to advertise.
+    min_context = int(preset.get("min_context") or 0)
+    if min_context > 0:
+        advertised = min_context
+    elif candidates:
+        advertised = min(effective(m, ranks)[2] for m in candidates)
+    else:
+        advertised = None
     est = {
         "preset": preset_name,
         "max_cost": preset["max_cost"],           # ceiling ($/1M blended)
-        # Advertise the preset's configured context floor. Clients use this to
-        # decide when to compact; a null here leaves them with no window size.
-        "context": int(preset.get("min_context") or 0) or None,
+        "context": advertised,
         "candidates": len(candidates),
         # A router whose every candidate is merely cooling down is still worth
         # offering: the cooldown expires and the next request can use it, so the

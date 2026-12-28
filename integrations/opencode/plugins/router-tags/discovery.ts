@@ -23,6 +23,15 @@ export interface PresetDefault {
   output: number
 }
 
+/**
+ * Conservative windows used when the gateway explicitly reports an unknown
+ * context/output. Better to compact more aggressively than to be rejected by
+ * the router for exceeding a free-model window, so `free-coding-router` and
+ * any `context: null` from the gateway never fall back to a large number.
+ */
+export const UNKNOWN_CONTEXT = 8_192
+export const UNKNOWN_OUTPUT = 4_096
+
 /** Fallback inventory used until the gateway responds (and when the first fetch fails). */
 export const PRESET_DEFAULTS: Readonly<Record<string, PresetDefault>> = {
   low: { name: "Router Low (~free)", context: 200_000, output: 32_000 },
@@ -32,8 +41,8 @@ export const PRESET_DEFAULTS: Readonly<Record<string, PresetDefault>> = {
   coder: { name: "Router Coder (<=$2/1M)", context: 131_072, output: 32_768 },
   "free-coding-router": {
     name: "Router Free Coding (free, planning + coding)",
-    context: 131_072,
-    output: 32_000,
+    context: UNKNOWN_CONTEXT,
+    output: UNKNOWN_OUTPUT,
   },
 }
 
@@ -167,6 +176,28 @@ function pickNumber(record: Record<string, unknown> | undefined, ...keys: string
   for (const key of keys) {
     const value = asNumber(record[key])
     if (value !== undefined) return value
+  }
+  return undefined
+}
+
+/**
+ * Read a numeric field across several records while distinguishing "absent"
+ * from "explicitly unknown" (`null`/non-numeric). The gateway sends
+ * `context: null` when it cannot advertise a real window; a plain fallback
+ * chain would then skip to the large preset default and make OpenCode skip
+ * compaction only to be rejected by the router.
+ */
+function explicitNumber(
+  records: Array<Record<string, unknown> | undefined>,
+  keys: string[],
+): number | null | undefined {
+  for (const record of records) {
+    if (!record) continue
+    for (const key of keys) {
+      if (!(key in record)) continue
+      const value = asNumber(record[key])
+      return value === undefined ? null : value
+    }
   }
   return undefined
 }
@@ -522,16 +553,22 @@ export function toModelInfo(
     pickBoolean(meta, "enabled") !== false &&
     pickBoolean(meta, "disabled") !== true
 
+  const metaContext = explicitNumber(
+    [meta, asRecord(meta?.limit)],
+    ["context", "context_window"],
+  )
+  const metaOutput = explicitNumber(
+    [meta, asRecord(meta?.limit)],
+    ["output", "max_output", "max_output_tokens"],
+  )
   const context =
-    pickNumber(meta, "context", "context_window") ??
-    pickNumber(asRecord(meta?.limit), "context") ??
-    preset?.context ??
-    200_000
+    metaContext === null
+      ? UNKNOWN_CONTEXT
+      : metaContext ?? preset?.context ?? 200_000
   const output =
-    pickNumber(meta, "output", "max_output", "max_output_tokens") ??
-    pickNumber(asRecord(meta?.limit), "output") ??
-    preset?.output ??
-    32_000
+    metaOutput === null
+      ? UNKNOWN_OUTPUT
+      : metaOutput ?? preset?.output ?? 32_000
   const costIn =
     pickNumber(meta, "cost_in", "approx_cost_in", "input_cost") ??
     pickNumber(asRecord(meta?.cost), "input")

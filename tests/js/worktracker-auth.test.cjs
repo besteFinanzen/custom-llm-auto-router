@@ -386,3 +386,31 @@ test("PR review render helpers escape dynamic values and secrets", async () => {
   assert.ok(cells.includes("&lt;img src=x"));
   assert.ok(!cells.includes("<img src=x"));
 });
+
+test("jobs preview uses the backend contract and renders missing scores as em-dashes", async () => {
+  const view = await import(pathToFileURL(path.join(JS_DIR, "views/settings.js")).href);
+
+  const payload = view.jobPreviewPayload({
+    name: "review", prompt: "hello", base: "free-coding-router", scores: {aa_intelligence: 40},
+  });
+  assert.deepEqual(payload, {
+    name: "review", prompt: "hello",
+    base_preset: "free-coding-router", min_scores: {aa_intelligence: 40},
+  });
+  assert.equal("job" in payload, false, "preview must post `name`, not the old `job` key");
+  assert.equal(view.jobPreviewPayload({name: "", prompt: "", base: "medium", scores: {}}).name,
+    null, "a blank job name is sent as null, not an empty string");
+
+  const rows = view.eligibleRows([
+    {id: 'openai/<script>alert(1)</script>', score: 0, cost_blended: 0.5},
+    {id: "free/one", score: null, cost_blended: null},
+    {id: "free/two"},
+  ]);
+  assert.equal(rows[0][0], '<span class="mono">openai/&lt;script&gt;alert(1)&lt;/script&gt;</span>');
+  assert.match(rows[0][1], />0\.00<\/span>/);
+  assert.match(rows[0][2], /\$0\.50<\/span>/);
+  assert.equal(rows[1][1], '<span class="num">—</span>');
+  assert.equal(rows[1][2], '<span class="num">—</span>');
+  assert.equal(rows[2][1], '<span class="num">—</span>');
+  assert.equal(rows[2][2], '<span class="num">—</span>');
+});

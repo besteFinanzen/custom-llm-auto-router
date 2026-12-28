@@ -46,7 +46,7 @@ The helper:
    entry. The dynamic plugin registers the `router` provider and mirrors the
    gateway's `/v1/models` inventory at runtime, so the config only gets a
    minimal provider block (no stale model list).
-4. Writes the five preset models only when the plugin is unavailable, when the
+4. Writes the six preset models only when the plugin is unavailable, when the
    plugin source has no `discovery.ts`, or when `--no-plugin` is used.
 5. Copies the plugin only from a local checkout or an explicit
    `--plugin-source`; it never downloads a model list or plugin.
@@ -94,8 +94,9 @@ never includes the secret value.
 - **Plugin available** (normal): the config gets the `router-tags` plugin entry
   with `baseURL` options and a minimal `providers.router` block. The plugin adds
   the live models and refreshes them every few minutes.
-- **`--no-plugin` or source missing**: the config gets the five preset models
-  (`low`, `medium`, `high`, `orchestrator`, `coder`) and no new plugin entry.
+- **`--no-plugin` or source missing**: the config gets the six preset models
+  (`low`, `medium`, `high`, `orchestrator`, `coder`, `free-coding-router`) and
+  no new plugin entry.
   Existing unrelated plugin entries are preserved.
 - **`--no-provider`**: only the plugin entry is configured; the plugin registers
   the provider itself.

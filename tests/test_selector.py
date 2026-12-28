@@ -270,6 +270,52 @@ def test_coverage_first_ranks_complete_benchmarks_above_partial(cat, st, rk):
     assert [m.id for m in cands][:2] == ["p1/paid", "p1/free"]
 
 
+def test_rank_override_counts_as_full_coverage_under_prefer_coverage(cat, st, rk):
+    """A manual rank_override must not be demoted for having one number: it
+    counts as fully weighted, so it beats a high score built on half the
+    weights and only loses to a genuinely higher full-coverage score."""
+    (rk.path).write_text(json.dumps({"models": {
+        "p1/paid": {"aa_coding": 90},  # only one of the two weighted components
+    }}))
+    rk.load()
+    cat.presets["high"].update(prefer_coverage=True,
+                               weights={"aa_intelligence": 0.5, "aa_coding": 0.5})
+    cat.models["p1/free"].rank_override = 10
+    cands, _ = rank_candidates(cat, "high", rk, st)
+    assert [m.id for m in cands][:2] == ["p1/free", "p1/paid"]
+    # ... but a genuinely higher full-coverage 89 still outranks the manual 10.
+    (rk.path).write_text(json.dumps({"models": {
+        "p1/paid": {"aa_intelligence": 90, "aa_coding": 90},
+    }}))
+    rk.load()
+    cands, _ = rank_candidates(cat, "high", rk, st)
+    assert cands[0].id == "p1/paid"
+
+
+def test_preset_estimate_advertises_pool_minimum_when_no_context_floor(cat, st, rk):
+    """With no configured floor the smallest candidate window is advertised,
+    so a client can compact to a size every free model accepts."""
+    est = preset_estimate(cat, "low", rk, st)
+    assert est["context"] == 8000  # p2/small (8k) is the smallest candidate
+
+
+def test_preset_estimate_advertises_nothing_without_candidates(cat, st, rk):
+    """A preset whose pool is empty does not fabricate a window."""
+    for model_id in ("p1/free", "p1/paid", "p2/small"):
+        st.data["cooldowns"][model_id] = 9e12  # every candidate cooling down
+    est = preset_estimate(cat, "low", rk, st)
+    assert est["candidates"] == 0 and est["context"] is None
+    assert est["available"] is True
+
+
+def test_preset_estimate_keeps_positive_configured_floor_above_pool(cat, st, rk):
+    """A positive configured floor is a guarantee; it stays the advertised
+    window even when every candidate is larger."""
+    cat.presets["high"]["min_context"] = 65536
+    est = preset_estimate(cat, "high", rk, st)
+    assert est["context"] == 65536
+
+
 def test_failed_model_excluded(cat, st, rk):
     cat.policy["failures"] = {"enabled": True, "model_threshold": 1,
                               "provider_threshold": 99,

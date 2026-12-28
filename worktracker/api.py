@@ -1999,7 +1999,7 @@ def _preset_names(request: Request) -> set[str]:
     runtime = getattr(request.app.state, "wt_runtime", None)
     if runtime is not None:
         return set(runtime.catalog.presets.keys())
-    return {"low", "medium", "high", "orchestrator", "coder"}
+    return {"low", "medium", "high", "orchestrator", "coder", "free-coding-router"}
 
 
 def _job_profiles(request: Request) -> dict:

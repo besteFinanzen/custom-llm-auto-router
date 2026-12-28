@@ -288,3 +288,27 @@ def test_settings_preserve_free_coding_router_flags_and_discussion(tmp_path):
     assert preset["mode"] == "discussion"
     assert preset["discussion"]["participants"] == 3
     assert preset["discussion"]["judge"] == "auto"
+
+
+@pytest.mark.parametrize("bad", ["false", "true", "1", 1, 0, None, 1.5])
+@pytest.mark.parametrize("flag", ["require_tools", "escalate", "prefer_coverage"])
+def test_preset_boolean_flags_reject_non_boolean_values(tmp_path, flag, bad):
+    """A quoted "false" must not silently become `True`: that would e.g. let a
+    free-only router escalate to paid models."""
+    path = _write(tmp_path, {"presets": {"low": {"max_cost": 0}}})
+    with pytest.raises(CatalogAdminError, match="must be a boolean"):
+        RouterAdmin(path).update(
+            {"presets": {"low": {flag: bad}}})
+
+
+@pytest.mark.parametrize("good", [True, False])
+def test_preset_boolean_flags_accept_real_booleans(tmp_path, good):
+    path = _write(tmp_path, {"presets": {"low": {"max_cost": 0}}})
+    result = RouterAdmin(path).update({"presets": {
+        "low": {"require_tools": good, "escalate": good,
+                "prefer_coverage": good},
+    }})
+    preset = result["presets"]["low"]
+    assert preset["require_tools"] is good
+    assert preset["escalate"] is good
+    assert preset["prefer_coverage"] is good

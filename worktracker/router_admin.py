@@ -104,12 +104,15 @@ def validate_presets(value: Any) -> dict[str, dict[str, Any]]:
         record["max_cost"] = _number(record.get("max_cost", 0), f"{name}.max_cost", minimum=0)
         record["min_context"] = int(_number(
             record.get("min_context", 0), f"{name}.min_context", minimum=0))
-        if "require_tools" in record:
-            record["require_tools"] = bool(record["require_tools"])
-        if "escalate" in record:
-            record["escalate"] = bool(record["escalate"])
-        if "prefer_coverage" in record:
-            record["prefer_coverage"] = bool(record["prefer_coverage"])
+        # Strict booleans: a quoted "false" must not silently become `True`,
+        # e.g. enabling paid escalation on a free-only router.
+        for bool_field in ("require_tools", "escalate", "prefer_coverage"):
+            if bool_field in record:
+                value = record[bool_field]
+                if not isinstance(value, bool):
+                    raise CatalogAdminError(
+                        f"{name}.{bool_field} must be a boolean")
+                record[bool_field] = value
         effort = record.get("effort")
         if effort in (None, ""):
             record.pop("effort", None)

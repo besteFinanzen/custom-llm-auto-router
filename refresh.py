@@ -38,6 +38,10 @@ AA_FIELDS = [("artificial_analysis_intelligence_index", "aa_intelligence"),
              ("artificial_analysis_coding_index", "aa_coding"),
              ("artificial_analysis_agentic_index", "aa_agentic")]
 REVIEW_HOWS = {"family", "similar-ambiguous", "base-ambiguous", "exact-ambiguous"}
+# Confident, unambiguous matches may donate benchmark components to canonical
+# aliases. Everything in REVIEW_HOWS is excluded even when its confidence is
+# high (e.g. exact-ambiguous scores 0.9) because it points at several models.
+_DONOR_HOWS = {"explicit", "exact", "base", "similar"}
 
 
 def fetch_json(client: httpx.Client, url: str, headers: dict | None = None):
@@ -189,34 +193,40 @@ def _canonical_key(model, rec: dict | None) -> str:
 
 
 def _propagate_benchmarks(out_models: dict[str, dict],
-                          group_keys: dict[str, list[str]]) -> None:
+                          group_keys: dict[str, list[str]],
+                          fresh_map: dict[str, set[str]]) -> None:
     """Share confident benchmark components between aliases of one model.
 
     A model served by SAIA and OpenRouter is the same model for benchmark
     purposes; a provider-specific name mismatch must not leave one copy
-    unmeasured.  Only confident matches are donors, and only missing components
-    are copied (provider cost/context data is never shared).
+    unmeasured.  Only confident, unambiguous matches donate (explicit/exact/
+    base/similar), only components matched in the *current* fetch are eligible
+    (stale `prev`-carried values are never re-propagated), and each copied key
+    records per-field provenance so partial recipient matches are preserved
+    instead of being overwritten by a blanket "canonical" audit.
     """
     for members in group_keys.values():
         if len(members) < 2:
             continue
-        donors: list[tuple[int, str, str]] = []
+        donors: list[tuple[int, str, str, dict]] = []
         for model_id in members:
             entry = out_models.get(model_id) or {}
+            fresh = fresh_map.get(model_id) or set()
             for source in ("aa", "oc"):
                 audit = (entry.get("match") or {}).get(source) or {}
-                confidence = float(audit.get("confidence") or 0.0)
-                if audit.get("how") in {"explicit", "exact", "base"} or confidence >= 0.86:
-                    count = sum(1 for key in entry
-                                if key.startswith(f"{source}_"))
-                    if count:
-                        donors.append((count, model_id, source))
+                if audit.get("how") not in _DONOR_HOWS:
+                    continue
+                count = sum(1 for key in fresh if key.startswith(f"{source}_"))
+                if count:
+                    donors.append((count, model_id, source, audit))
         donors.sort(reverse=True)
-        for _count, donor_id, source in donors:
+        for _count, donor_id, source, audit in donors:
             donor = out_models[donor_id]
+            donor_fresh = fresh_map.get(donor_id) or set()
             prefix = f"{source}_"
-            values = {k: donor[k] for k in donor if k.startswith(prefix)}
-            audit = (donor.get("match") or {}).get(source) or {}
+            values = {k: donor[k] for k in donor
+                      if k.startswith(prefix) and k in donor_fresh}
+            matched = audit.get("slug") or audit.get("id")
             for model_id in members:
                 if model_id == donor_id:
                     continue
@@ -225,12 +235,22 @@ def _propagate_benchmarks(out_models: dict[str, dict],
                 if not missing:
                     continue
                 entry.update(missing)
-                entry.setdefault("match", {})[source] = {
-                    "how": "canonical",
-                    "from": donor_id,
-                    "matched": audit.get("slug") or audit.get("id"),
-                    "confidence": audit.get("confidence"),
-                }
+                provenance = entry.setdefault("benchmark_sources", {})
+                for key in missing:
+                    provenance[key] = {
+                        "from": donor_id,
+                        "how": audit.get("how"),
+                        "matched": matched,
+                        "confidence": audit.get("confidence"),
+                    }
+                own = (entry.get("match") or {}).get(source)
+                if not own or own.get("how") in (None, "none"):
+                    entry.setdefault("match", {})[source] = {
+                        "how": "canonical",
+                        "from": donor_id,
+                        "matched": matched,
+                        "confidence": audit.get("confidence"),
+                    }
 
 
 def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> dict:
@@ -240,6 +260,7 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
 
     out_models: dict[str, dict] = {}
     group_keys: dict[str, list[str]] = {}
+    fresh_map: dict[str, set[str]] = {}
     unmatched: list[str] = []
     review: list[dict] = []
 
@@ -247,10 +268,15 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
         prev = old_models.get(m.id) or {}
         comps = {k: v for k, v in prev.items() if k.startswith(("aa_", "oc_"))}
         data = dict(prev.get("data") or {})
+        # Only benchmark components matched during *this* fetch may be donated
+        # to canonical aliases; anything else (prev-stale or re-matched today)
+        # stays private to the model that carried it.
+        fresh: set[str] = set()
 
         if aa_recs:
             aa_comps, audit = match_model(m, aa_recs, aa_i, aa_q, {}, {})
             comps.update(aa_comps)
+            fresh.update(aa_comps)
             audit_aa = audit["aa"]
         else:
             audit_aa = {"how": "skipped"}
@@ -262,8 +288,10 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
             oc_id = None if audit_oc.get("how", "").endswith("missing") else audit_oc.get("id")
             if oc_id in oc_r:
                 comps["oc_retention"] = oc_r[oc_id]
+                fresh.add("oc_retention")
             if oc_id in oc_p:
                 comps["oc_popularity"] = oc_p[oc_id]
+                fresh.add("oc_popularity")
         else:
             audit_oc = {"how": "skipped"}
 
@@ -309,6 +337,7 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
             entry["data"] = data
         entry["match"] = {"aa": audit_aa, "oc": audit_oc}
         out_models[m.id] = entry
+        fresh_map[m.id] = fresh
         key = _canonical_key(m, rec)
         if key:
             group_keys.setdefault(key, []).append(m.id)
@@ -322,7 +351,7 @@ def compose(catalog: Catalog, models: dict, aa, oc, mdev, old_models: dict) -> d
                                "how": a.get("how"),
                                "alternatives": a.get("alternatives", [])})
 
-    _propagate_benchmarks(out_models, group_keys)
+    _propagate_benchmarks(out_models, group_keys, fresh_map)
     unmatched = [mid for mid, entry in out_models.items()
                  if not any(k.startswith(("aa_", "oc_")) for k in entry)]
 
