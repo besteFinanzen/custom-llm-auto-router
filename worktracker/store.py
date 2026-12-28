@@ -17,6 +17,7 @@ from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
 import psycopg
+from psycopg import errors as pg_errors
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -664,6 +665,70 @@ class TrackerStore:
             "CREATE INDEX IF NOT EXISTS tracker_alert_log_dedupe_idx "
             "ON tracker_alert_log (dedupe_key, ts DESC)",
             "ALTER TABLE tracker_budgets ADD COLUMN IF NOT EXISTS feature_id uuid",
+            """CREATE TABLE IF NOT EXISTS tracker_pr_review_configs (
+                   project_key        text PRIMARY KEY
+                                      REFERENCES tracker_projects(key) ON DELETE CASCADE,
+                   enabled            boolean NOT NULL DEFAULT false,
+                   repo_remote        text NOT NULL UNIQUE,
+                   trigger_actions    jsonb NOT NULL DEFAULT
+                                      '["opened","reopened","synchronize","ready_for_review"]'::jsonb,
+                   base_branches      jsonb NOT NULL DEFAULT '[]'::jsonb,
+                   selection_kind     text NOT NULL DEFAULT 'job'
+                                      CHECK (selection_kind IN ('model', 'job')),
+                   model              text,
+                   job_profile        text,
+                   github_token_enc   jsonb,
+                   webhook_secret_enc jsonb,
+                   created_at         timestamptz NOT NULL DEFAULT now(),
+                   updated_at         timestamptz NOT NULL DEFAULT now(),
+                   CHECK (
+                       (selection_kind = 'model' AND model IS NOT NULL AND job_profile IS NULL)
+                       OR
+                       (selection_kind = 'job' AND job_profile IS NOT NULL AND model IS NULL)
+                   ))""",
+            """CREATE UNIQUE INDEX IF NOT EXISTS tracker_pr_review_configs_repo_lower_idx
+                   ON tracker_pr_review_configs (lower(repo_remote))""",
+            """CREATE TABLE IF NOT EXISTS tracker_pr_review_jobs (
+                   id                uuid PRIMARY KEY,
+                   project_key       text NOT NULL
+                                     REFERENCES tracker_projects(key) ON DELETE CASCADE,
+                   repo_remote       text NOT NULL,
+                   pr_number         integer NOT NULL CHECK (pr_number > 0),
+                   head_sha          text NOT NULL CHECK (char_length(head_sha) BETWEEN 7 AND 64),
+                   base_ref          text,
+                   head_ref          text,
+                   trigger_action    text NOT NULL,
+                   delivery_id       text NOT NULL,
+                   status            text NOT NULL DEFAULT 'queued'
+                                     CHECK (status IN ('queued','running','succeeded','failed','skipped','superseded')),
+                   attempts          integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                   max_attempts      integer NOT NULL DEFAULT 3,
+                   available_at      timestamptz NOT NULL DEFAULT now(),
+                   lease_expires_at  timestamptz,
+                   locked_at         timestamptz,
+                   worker_id         text,
+                   started_at        timestamptz,
+                   finished_at       timestamptz,
+                   model             text,
+                   job_profile       text,
+                   served_model      text,
+                   tokens_in         bigint,
+                   tokens_out        bigint,
+                   cost_usd          numeric(20,10),
+                   github_review_id  bigint,
+                   error_code        text,
+                   error             text,
+                   created_at        timestamptz NOT NULL DEFAULT now(),
+                   updated_at        timestamptz NOT NULL DEFAULT now(),
+                   UNIQUE (delivery_id),
+                   UNIQUE (repo_remote, pr_number, head_sha)
+               )""",
+            """CREATE INDEX IF NOT EXISTS tracker_pr_review_jobs_queue_idx
+                   ON tracker_pr_review_jobs (available_at, created_at) WHERE status = 'queued'""",
+            """CREATE INDEX IF NOT EXISTS tracker_pr_review_jobs_stale_idx
+                   ON tracker_pr_review_jobs (lease_expires_at) WHERE status = 'running'""",
+            """CREATE INDEX IF NOT EXISTS tracker_pr_review_jobs_pr_idx
+                   ON tracker_pr_review_jobs (repo_remote, pr_number, created_at DESC)""",
         ]
         with self._lock:
             for statement in statements:
@@ -1046,6 +1111,36 @@ class TrackerStore:
                 f"UPDATE {table} SET {column} = %s WHERE {column} = %s",
                 (target, source))
             moved += cur.rowcount
+
+        # PR review jobs collide on (repo_remote, pr_number, head_sha): keep the
+        # target's copy and drop duplicate source rows so the merge cannot fail.
+        deleted_jobs = self._conn.execute(
+            """DELETE FROM tracker_pr_review_jobs s
+               USING tracker_pr_review_jobs t
+               WHERE s.project_key = %s AND t.project_key = %s
+                 AND s.repo_remote = t.repo_remote
+                 AND s.pr_number = t.pr_number
+                 AND s.head_sha = t.head_sha""",
+            (source, target)).rowcount
+        moved_jobs = self._conn.execute(
+            "UPDATE tracker_pr_review_jobs SET project_key = %s WHERE project_key = %s",
+            (target, source)).rowcount
+        moved += max(0, deleted_jobs) + max(0, moved_jobs)
+        # Keep the target's PR review config when both exist; otherwise move the
+        # source config untouched (envelopes are bound to the deployment key).
+        target_config = self._conn.execute(
+            "SELECT 1 FROM tracker_pr_review_configs WHERE project_key = %s",
+            (target,)).fetchone()
+        if target_config:
+            self._conn.execute(
+                "DELETE FROM tracker_pr_review_configs WHERE project_key = %s",
+                (source,))
+        else:
+            moved_config = self._conn.execute(
+                """UPDATE tracker_pr_review_configs
+                   SET project_key = %s, updated_at = now() WHERE project_key = %s""",
+                (target, source)).rowcount
+            moved += max(0, moved_config)
 
         self._conn.execute(
             """INSERT INTO tracker_project_aliases (project_key, kind, value)
@@ -1940,6 +2035,393 @@ class TrackerStore:
                 "UPDATE tracker_job_profiles SET base_preset = %s, updated_at = now() "
                 "WHERE base_preset = %s", (new, old))
             return cur.rowcount
+
+    # ------------------------------------------------------------------ PR review
+    _PR_REVIEW_CONFIG_COLUMNS = frozenset({
+        "enabled", "repo_remote", "trigger_actions", "base_branches",
+        "selection_kind", "model", "job_profile", "github_token_enc",
+        "webhook_secret_enc",
+    })
+    _PR_REVIEW_CONFIG_JSONB = frozenset({
+        "trigger_actions", "base_branches", "github_token_enc", "webhook_secret_enc",
+    })
+    _PR_REVIEW_CONFIG_NULLABLE_JSONB = frozenset({
+        "github_token_enc", "webhook_secret_enc",
+    })
+    _PR_REVIEW_FINISH_FIELDS = frozenset({
+        "status", "served_model", "tokens_in", "tokens_out", "cost_usd", "github_review_id",
+    })
+    _PR_REVIEW_JOB_TIMESTAMPS = (
+        "available_at", "lease_expires_at", "locked_at", "started_at",
+        "finished_at", "created_at", "updated_at",
+    )
+
+    @staticmethod
+    def _pr_review_config_row(row: Mapping) -> dict:
+        return {**row, "created_at": _iso(row.get("created_at")),
+                "updated_at": _iso(row.get("updated_at"))}
+
+    @staticmethod
+    def _pr_review_job_row(row: Mapping) -> dict:
+        out = {**row, "id": str(row.get("id"))}
+        for field in TrackerStore._PR_REVIEW_JOB_TIMESTAMPS:
+            if field in out:
+                out[field] = _iso(out[field])
+        if out.get("cost_usd") is not None:
+            out["cost_usd"] = float(out["cost_usd"])
+        return out
+
+    @staticmethod
+    def _pr_review_uuid(value: Any) -> uuid.UUID | None:
+        try:
+            return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    @classmethod
+    def _pr_review_config_value(cls, column: str, value: Any) -> Any:
+        if column not in cls._PR_REVIEW_CONFIG_JSONB:
+            return value
+        if column in cls._PR_REVIEW_CONFIG_NULLABLE_JSONB and value is None:
+            return None
+        return Jsonb(value)
+
+    @staticmethod
+    def _sanitize_error(value: Any, limit: int) -> str:
+        text = str(value or "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+        return text[:limit]
+
+    def get_pr_review_config(self, project_key: str) -> dict | None:
+        row = self._fetchone(
+            "SELECT * FROM tracker_pr_review_configs WHERE project_key = %s",
+            (project_key,))
+        return self._pr_review_config_row(row) if row else None
+
+    def get_pr_review_config_by_repo(self, repo_remote: str) -> dict | None:
+        row = self._fetchone(
+            "SELECT * FROM tracker_pr_review_configs "
+            "WHERE lower(repo_remote) = lower(%s)",
+            (repo_remote,))
+        return self._pr_review_config_row(row) if row else None
+
+    def get_pr_review_job(self, job_id: str) -> dict | None:
+        uid = self._pr_review_uuid(job_id)
+        if uid is None:
+            return None
+        row = self._fetchone(
+            "SELECT * FROM tracker_pr_review_jobs WHERE id = %s",
+            (uid,))
+        return self._pr_review_job_row(row) if row else None
+
+    def upsert_pr_review_config(self, project_key: str,
+                                values: Mapping[str, Any]) -> dict:
+        unknown = set(values) - self._PR_REVIEW_CONFIG_COLUMNS
+        if unknown:
+            raise ValueError("unknown PR review config field(s): "
+                             + ", ".join(sorted(str(key) for key in unknown)))
+        key = (project_key or "").strip()
+        if not key:
+            raise ValueError("project_key is required")
+        project_key = self.resolve_project(key)["key"]
+        normalized = {
+            column: self._pr_review_config_value(column, values[column])
+            for column in values
+        }
+        try:
+            with self._lock, self._conn.transaction():
+                existing = self._conn.execute(
+                    """SELECT * FROM tracker_pr_review_configs
+                       WHERE project_key = %s FOR UPDATE""",
+                    (project_key,)).fetchone()
+                columns = list(normalized.keys())
+                if existing is None:
+                    if "repo_remote" not in normalized:
+                        raise ValueError("repo_remote is required")
+                    placeholders = ", ".join(["%s"] * (len(columns) + 1))
+                    params: list[Any] = [project_key] + [
+                        normalized[column] for column in columns]
+                    row = require(self._conn.execute(
+                        "INSERT INTO tracker_pr_review_configs (project_key, "
+                        + ", ".join(columns) + f") VALUES ({placeholders}) RETURNING *",
+                        tuple(params)).fetchone())
+                else:
+                    assignments = [f"{column} = %s" for column in columns]
+                    assignments.append("updated_at = now()")
+                    params = [normalized[column] for column in columns] + [project_key]
+                    row = require(self._conn.execute(
+                        "UPDATE tracker_pr_review_configs SET "
+                        + ", ".join(assignments)
+                        + " WHERE project_key = %s RETURNING *",
+                        tuple(params)).fetchone())
+        except pg_errors.UniqueViolation as exc:
+            raise ValueError(
+                "repo_remote is already configured for another project") from exc
+        return self._pr_review_config_row(row)
+
+    def enqueue_pr_review_job(self, *, job: Mapping[str, Any]) -> tuple[dict, str]:
+        project_key = str(job.get("project_key") or "").strip()
+        repo_remote = str(job.get("repo_remote") or "").strip()
+        if not project_key or not repo_remote:
+            raise ValueError("project_key and repo_remote are required")
+        raw_id = job.get("id")
+        try:
+            job_id = str(uuid.UUID(str(raw_id))) if raw_id else str(uuid.uuid4())
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise ValueError("job id must be a UUID") from exc
+        raw_available = job.get("available_at")
+        available_at = parse_ts(raw_available) if raw_available is not None else None
+        raw_max_attempts = job.get("max_attempts")
+        max_attempts = int(raw_max_attempts) if raw_max_attempts is not None else 3
+        pr_number = int(job["pr_number"])
+        head_sha = str(job["head_sha"])
+        delivery_id = str(job["delivery_id"])
+        with self._lock, self._conn.transaction():
+            inserted = self._conn.execute(
+                """INSERT INTO tracker_pr_review_jobs
+                   (id, project_key, repo_remote, pr_number, head_sha, base_ref,
+                    head_ref, trigger_action, delivery_id, max_attempts, available_at,
+                    model, job_profile)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s, now()),%s,%s)
+                   ON CONFLICT DO NOTHING
+                   RETURNING *""",
+                (job_id, project_key, repo_remote, pr_number, head_sha,
+                 job.get("base_ref"), job.get("head_ref"), str(job["trigger_action"]),
+                 delivery_id, max_attempts, available_at, job.get("model"),
+                 job.get("job_profile"))).fetchone()
+            if inserted is None:
+                existing = self._conn.execute(
+                    "SELECT * FROM tracker_pr_review_jobs WHERE delivery_id = %s",
+                    (delivery_id,)).fetchone()
+                if existing is not None:
+                    return self._pr_review_job_row(existing), "duplicate_delivery"
+                existing = self._conn.execute(
+                    """SELECT * FROM tracker_pr_review_jobs
+                       WHERE repo_remote = %s AND pr_number = %s AND head_sha = %s
+                       FOR UPDATE""",
+                    (repo_remote, pr_number, head_sha)).fetchone()
+                if existing is not None:
+                    if existing["status"] not in ("superseded", "skipped"):
+                        return self._pr_review_job_row(existing), "duplicate_sha"
+                    requeued = self._conn.execute(
+                        """UPDATE tracker_pr_review_jobs
+                           SET status = 'queued', delivery_id = %s,
+                               trigger_action = %s, base_ref = %s, head_ref = %s,
+                               model = %s, job_profile = %s, max_attempts = %s,
+                               attempts = 0, available_at = COALESCE(%s, now()),
+                               worker_id = NULL, lease_expires_at = NULL,
+                               locked_at = NULL, started_at = NULL,
+                               finished_at = NULL, error_code = NULL, error = NULL,
+                               served_model = NULL, tokens_in = NULL,
+                               tokens_out = NULL, cost_usd = NULL,
+                               github_review_id = NULL, updated_at = now()
+                           WHERE id = %s RETURNING *""",
+                        (delivery_id, str(job["trigger_action"]),
+                         job.get("base_ref"), job.get("head_ref"),
+                         job.get("model"), job.get("job_profile"), max_attempts,
+                         available_at, existing["id"])).fetchone()
+                    assert requeued is not None  # RETURNING always yields the row
+                    self._conn.execute(
+                        """UPDATE tracker_pr_review_jobs
+                           SET status = 'superseded', finished_at = now(), updated_at = now()
+                           WHERE repo_remote = %s AND pr_number = %s
+                             AND status = 'queued' AND head_sha <> %s""",
+                        (repo_remote, pr_number, head_sha))
+                    return self._pr_review_job_row(requeued), "requeued"
+                raise ValueError("could not enqueue PR review job")
+            self._conn.execute(
+                """UPDATE tracker_pr_review_jobs
+                   SET status = 'superseded', finished_at = now(), updated_at = now()
+                   WHERE repo_remote = %s AND pr_number = %s
+                     AND status = 'queued' AND head_sha <> %s""",
+                (repo_remote, pr_number, head_sha))
+            return self._pr_review_job_row(inserted), "queued"
+
+    def claim_pr_review_job(self, worker_id: str, lease_seconds: int) -> dict | None:
+        lease = max(1, int(lease_seconds))
+        row = self._fetchone(
+            """UPDATE tracker_pr_review_jobs AS j
+               SET status = 'running', attempts = j.attempts + 1,
+                   worker_id = %s, started_at = COALESCE(j.started_at, now()),
+                   locked_at = now(),
+                   lease_expires_at = now() + (%s * interval '1 second'),
+                   updated_at = now()
+               WHERE j.id = (
+                   SELECT id FROM tracker_pr_review_jobs
+                   WHERE status = 'queued' AND available_at <= now()
+                   ORDER BY available_at, created_at
+                   FOR UPDATE SKIP LOCKED
+                   LIMIT 1)
+               RETURNING j.*""",
+            (worker_id, lease))
+        return self._pr_review_job_row(row) if row else None
+
+    def renew_pr_review_lease(self, job_id: str, worker_id: str,
+                              lease_seconds: int) -> bool:
+        uid = self._pr_review_uuid(job_id)
+        if uid is None:
+            return False
+        changed = self._execute_count(
+            """UPDATE tracker_pr_review_jobs
+               SET lease_expires_at = now() + (%s * interval '1 second'),
+                   updated_at = now()
+               WHERE id = %s AND worker_id = %s AND status = 'running'""",
+            (max(1, int(lease_seconds)), uid, worker_id))
+        return changed > 0
+
+    def finish_pr_review_job(self, job_id: str, worker_id: str,
+                             result: Mapping[str, Any]) -> bool:
+        unknown = set(result) - self._PR_REVIEW_FINISH_FIELDS
+        if unknown:
+            raise ValueError("unknown PR review result field(s): "
+                             + ", ".join(sorted(str(key) for key in unknown)))
+        status = str(result.get("status") or "succeeded")
+        if status not in {"succeeded", "skipped", "superseded"}:
+            raise ValueError("status must be succeeded, skipped or superseded")
+        uid = self._pr_review_uuid(job_id)
+        if uid is None:
+            return False
+        assignments = ["status = %s", "finished_at = now()", "lease_expires_at = NULL",
+                       "error_code = NULL", "error = NULL", "updated_at = now()"]
+        params: list[Any] = [status]
+        for field in ("served_model", "tokens_in", "tokens_out", "cost_usd",
+                      "github_review_id"):
+            if field in result:
+                assignments.append(f"{field} = %s")
+                params.append(result[field])
+        params.extend([uid, worker_id])
+        changed = self._execute_count(
+            "UPDATE tracker_pr_review_jobs SET " + ", ".join(assignments) +
+            " WHERE id = %s AND worker_id = %s AND status = 'running'", params)
+        return changed > 0
+
+    def fail_pr_review_job(self, job_id: str, worker_id: str, *, error_code: str,
+                           error: str, retryable: bool, backoff_seconds: float,
+                           max_backoff_seconds: float,
+                           retry_after_seconds: float | None = None) -> dict:
+        uid = self._pr_review_uuid(job_id)
+        if uid is None:
+            raise KeyError(str(job_id))
+        code = self._sanitize_error(error_code, 80)
+        message = self._sanitize_error(error, 500)
+        with self._lock, self._conn.transaction():
+            current = self._conn.execute(
+                """SELECT * FROM tracker_pr_review_jobs
+                   WHERE id = %s AND worker_id = %s AND status = 'running'
+                   FOR UPDATE""",
+                (uid, worker_id)).fetchone()
+            if current is None:
+                raise KeyError(str(job_id))
+            attempts = int(current["attempts"])
+            max_attempts = int(current["max_attempts"])
+            if retryable and attempts < max_attempts:
+                exponent = max(0, attempts - 1)
+                backoff_delay = (max(float(backoff_seconds), 0.0)
+                                 * (2 ** exponent))
+                retry_after = (max(float(retry_after_seconds), 0.0)
+                               if retry_after_seconds is not None else 0.0)
+                delay = min(max(float(max_backoff_seconds), 0.0),
+                            max(backoff_delay, retry_after))
+                row = self._conn.execute(
+                    """UPDATE tracker_pr_review_jobs
+                       SET status = 'queued', worker_id = NULL, lease_expires_at = NULL,
+                           locked_at = NULL,
+                           available_at = now() + (%s::double precision * interval '1 second'),
+                           error_code = %s, error = %s, updated_at = now()
+                       WHERE id = %s RETURNING *""",
+                    (delay, code, message, uid)).fetchone()
+            else:
+                row = self._conn.execute(
+                    """UPDATE tracker_pr_review_jobs
+                       SET status = 'failed', finished_at = now(),
+                           lease_expires_at = NULL, error_code = %s, error = %s,
+                           updated_at = now()
+                       WHERE id = %s RETURNING *""",
+                    (code, message, uid)).fetchone()
+            assert row is not None  # RETURNING always yields the updated row
+            return self._pr_review_job_row(row)
+
+    def release_pr_review_job(self, job_id: str, worker_id: str) -> bool:
+        uid = self._pr_review_uuid(job_id)
+        if uid is None:
+            return False
+        changed = self._execute_count(
+            """UPDATE tracker_pr_review_jobs
+               SET status = 'queued', worker_id = NULL, lease_expires_at = NULL,
+                   locked_at = NULL, available_at = now(),
+                   attempts = GREATEST(attempts - 1, 0), updated_at = now()
+               WHERE id = %s AND worker_id = %s AND status = 'running'""",
+            (uid, worker_id))
+        return changed > 0
+
+    def recover_stale_pr_review_jobs(self, backoff_seconds: float = 30.0,
+                                     max_backoff_seconds: float = 3600.0) -> int:
+        cap = max(float(max_backoff_seconds), 0.0)
+        base = max(float(backoff_seconds), 0.0)
+        return self._execute_count(
+            """UPDATE tracker_pr_review_jobs
+               SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'queued' END,
+                   finished_at = CASE WHEN attempts >= max_attempts
+                                      THEN now() ELSE finished_at END,
+                   available_at = CASE WHEN attempts >= max_attempts
+                                       THEN available_at
+                                       ELSE now() + (LEAST(%s::double precision,
+                                                           %s::double precision
+                                                           * power(2::double precision,
+                                                                   GREATEST(attempts - 1, 0)))
+                                                     * interval '1 second') END,
+                   lease_expires_at = NULL, worker_id = NULL, locked_at = NULL,
+                   error_code = 'lease_expired', error = 'worker lease expired',
+                   updated_at = now()
+               WHERE status = 'running' AND lease_expires_at IS NOT NULL
+                 AND lease_expires_at < now()""",
+            (cap, base))
+
+    def supersede_pr_review_jobs(self, repo_remote: str, pr_number: int,
+                                 keep_head_sha: str | None = None) -> int:
+        sql = ("UPDATE tracker_pr_review_jobs SET status = 'superseded', "
+               "finished_at = now(), updated_at = now() "
+               "WHERE status = 'queued' AND repo_remote = %s AND pr_number = %s")
+        params: list[Any] = [repo_remote, int(pr_number)]
+        if keep_head_sha is not None:
+            sql += " AND head_sha <> %s"
+            params.append(keep_head_sha)
+        return self._execute_count(sql, params)
+
+    def supersede_pr_review_jobs_for_project(self, project_key: str) -> int:
+        return self._execute_count(
+            """UPDATE tracker_pr_review_jobs
+               SET status = 'superseded', finished_at = now(), updated_at = now()
+               WHERE project_key = %s AND status = 'queued'""",
+            (project_key,))
+
+    def list_pr_review_jobs(self, project_key: str, limit: int = 50) -> list[dict]:
+        clamped = max(1, min(int(limit), 200))
+        rows = self._fetchall(
+            """SELECT * FROM tracker_pr_review_jobs WHERE project_key = %s
+               ORDER BY created_at DESC LIMIT %s""",
+            (project_key, clamped))
+        return [self._pr_review_job_row(row) for row in rows]
+
+    def retry_pr_review_job(self, job_id: str) -> dict | None:
+        """Requeue a failed job with a fresh attempt budget.
+
+        Returns ``None`` when the job does not exist or is not in ``failed``
+        state, so a retry request cannot disturb queued or running work.
+        """
+        uid = self._pr_review_uuid(job_id)
+        if uid is None:
+            return None
+        row = self._fetchone(
+            """UPDATE tracker_pr_review_jobs
+               SET status = 'queued', attempts = 0, available_at = now(),
+                   worker_id = NULL, lease_expires_at = NULL, locked_at = NULL,
+                   started_at = NULL, finished_at = NULL,
+                   error_code = NULL, error = NULL,
+                   served_model = NULL, tokens_in = NULL, tokens_out = NULL,
+                   cost_usd = NULL, github_review_id = NULL, updated_at = now()
+               WHERE id = %s AND status = 'failed' RETURNING *""",
+            (uid,))
+        return self._pr_review_job_row(row) if row else None
 
     # ------------------------------------------------------------------ presence
     def upsert_presence(self, payload: Mapping) -> dict:
@@ -3837,6 +4319,7 @@ class TrackerStore:
                 "tracker_owner, tracker_web_sessions, tracker_passkeys, "
                 "tracker_passkey_challenges, tracker_features, "
                 "tracker_feature_links, tracker_share_links, tracker_alert_log, "
+                "tracker_pr_review_configs, tracker_pr_review_jobs, "
                 "skills, skill_versions, skill_files, skill_audit, skill_catalog_tokens, "
                 "router_model_stats "
                 "RESTART IDENTITY CASCADE")

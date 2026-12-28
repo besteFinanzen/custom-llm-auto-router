@@ -22,6 +22,7 @@ detailed map.
 | Attribution contract | `worktracker/attribution.py` |
 | Budgets & remote budget checks | `worktracker/budgets.py` |
 | Job profiles & validation | `worktracker/jobs.py`, `jobs.yaml` |
+| Automatic PR review | `worktracker/pr_review.py`, `worktracker/pr_review_api.py`, `worktracker/ui/assets/js/views/project.js` |
 | Benchmarks & refresh | `worktracker/benchmarks.py`, `worktracker/refresh_scheduler.py`, `refresh.py` |
 | Tracker UI | `worktracker/ui/` |
 | OpenCode identity headers | `integrations/opencode/plugins/router-tags/` |
@@ -43,6 +44,10 @@ detailed map.
 6. Skill uploads are validated, hashed and scanned before activation; the active
    versions are published at `/skills/<token>/…` and a missing-attribution
    request may receive the setup skill once per session/device/IP.
+7. Automatic PR review accepts signed GitHub webhooks, enqueues durable jobs and
+   calls the router from a background worker with normal attribution. It posts
+   one `COMMENT` review per job using a hidden marker; prompts, diffs and review
+   bodies are never stored.
 
 ## Contracts that must not drift
 
@@ -56,6 +61,20 @@ detailed map.
 - **Split mode**: `APP_MODE=router` mirrors usage to
   `<TRACKER_REMOTE_URL>/worktracker/api/usage` and checks
   `<TRACKER_REMOTE_URL>/worktracker/api/budget/check`.
+- **PR review**: repository lookup is case-insensitive, and base branches are
+  case-sensitive `fnmatchcase` globs. Webhook deliveries are HMAC-SHA256 verified
+  (`X-Hub-Signature-256`, uniform `401` for unknown/unparseable repositories,
+  secret failures and bad signatures) and body-capped; PR review secrets are
+  write-only, encrypted with the master key, and overridden by
+  `TRACKER_PR_REVIEW_GITHUB_TOKEN`/`TRACKER_PR_REVIEW_WEBHOOK_SECRET` (clearing
+  removes only the stored database copy). The worker posts `COMMENT` reviews
+  only, uses the hidden job marker for idempotency, never stores prompts, diffs
+  or review bodies, truncates without splitting HTML entities, and retryable
+  rate limits honor `Retry-After` / `x-ratelimit-reset`. Terminal finishes clear
+  prior attempt errors; requeue/retry resets per-attempt job metrics without
+  touching immutable `usage_events`. Split-mode tracker needs
+  `TRACKER_PR_REVIEW_ROUTER_URL`/`TRACKER_PR_REVIEW_ROUTER_TOKEN`; router mode
+  never starts the worker.
 - **Skill gate**: `clean` activates, `quarantined` needs an audited reason,
   `blocked` needs `force` plus an audited reason, `failed` needs `force` plus a
   reason only when the scan ran but coverage was partial; a scan that never

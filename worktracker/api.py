@@ -1089,11 +1089,15 @@ async def _projects_merge(request: Request):
 
 
 async def _project_archive(request: Request, key: str, archived: bool) -> dict:
+    store = _store(request)
     try:
-        return {"project": await _run(_store(request).set_project_archived,
-                                      key, archived)}
+        project = await _run(store.set_project_archived, key, archived)
+        if archived:
+            await _run(store.supersede_pr_review_jobs_for_project,
+                       str(project.get("key") or key))
     except Exception as exc:
         raise _bad(exc) from exc
+    return {"project": project}
 
 
 def _key(request: Request, key: str | None = None) -> str:

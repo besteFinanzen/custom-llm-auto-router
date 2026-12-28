@@ -39,13 +39,22 @@ backup.
 
 - Prefer the tracker UI for provider keys. They are encrypted at rest with
   AES-256-GCM and are write-only: the API returns only `has_key`/`key_source`.
+- Automatic PR review GitHub tokens and webhook secrets are also write-only and
+  encrypted with the same master key (env overrides
+  `TRACKER_PR_REVIEW_GITHUB_TOKEN` and `TRACKER_PR_REVIEW_WEBHOOK_SECRET` take
+  precedence and need no master key). The API exposes only presence, source,
+  locked and stored-copy flags; clearing removes only the stored database copy,
+  so an active environment override still applies. Without the master key,
+  stored secrets are reported locked and must be re-entered; the API never
+  returns plaintext or ciphertext.
 - The encryption master key must live **outside** `/data`, PostgreSQL and the
   repository — for example a Docker secret at `/run/secrets/router_master_key`, a
   systemd credential named `router_master_key`, or a mode-`0400` file at
   `/etc/llm-auto-router/master.key`. Generate one with:
   `python -m worktracker.secrets_cli generate --path ./router_master_key`.
 - Back up the master key in a password manager. Losing it makes stored provider
-  and SMTP passwords unrecoverable; re-enter them after mounting a new key.
+  and SMTP passwords and PR review secrets unrecoverable; re-enter them after
+  mounting a new key.
 - Environment values such as `OPENROUTER_API_KEY` still work and take precedence
   over stored keys. `.env` is gitignored and should be `chmod 600`; never put real
   values in `.env.example`.
@@ -69,7 +78,22 @@ backup.
 
 ## Deployment hardening
 
-- Set `TRACKER_PUBLIC_URL` so share links and CSRF checks use a fixed origin.
+- Set `TRACKER_PUBLIC_URL` so share links, CSRF checks and the PR review webhook
+  URL use a fixed origin.
+- The GitHub webhook route (`/worktracker/api/webhooks/github`) is
+  unauthenticated by API token, so treat its HMAC signature as the boundary: each
+  delivery must carry a valid `X-Hub-Signature-256` for the project's webhook
+  secret and a delivery ID, and the raw body is capped by
+  `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` (default 5 MiB). Missing/locked secrets,
+  unknown/unparseable repositories, and missing/malformed/non-ASCII/invalid
+  signatures all return the same `401` response, so unknown repositories are no
+  longer an enumeration oracle; the specific reason is logged server-side. Keep
+  the reverse-proxy body limit at least that high, terminate TLS at the proxy,
+  and restrict the route to GitHub where practical. Archived projects, forks,
+  drafts and non-configured actions are ignored; the worker only posts
+  HTML-escaped `COMMENT` reviews (never approvals), preserves a hidden job marker
+  for idempotency, truncates without splitting HTML entities, and never stores
+  prompts, diffs or review bodies.
 - Set `TRACKER_ALLOWED_HOSTS` and `TRACKER_TRUSTED_PROXIES` when running behind a
   reverse proxy. Forwarded headers from untrusted peers are ignored.
 - Set `TRACKER_SETUP_TOKEN` (or create `state/setup_token` with mode `0600`) on a

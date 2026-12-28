@@ -65,6 +65,8 @@ from worktracker.budgets import BudgetGate, RemoteBudgetClient, free_only_payloa
 from worktracker.budgets import payload as budget_payload
 from worktracker.catalog_admin import catalog_digest, load_yaml
 from worktracker.config import Settings as WorktrackerSettings
+from worktracker.pr_review import start_pr_review_worker, stop_pr_review_worker
+from worktracker.pr_review_api import router as pr_review_router
 from worktracker.refresh_scheduler import start_alerts, start_scheduler
 from worktracker.router_admin import apply_sections
 from worktracker.secrets import SecretStore
@@ -1449,10 +1451,11 @@ def create_app(config_dir: pathlib.Path | None = None,
     rt = Runtime(config_dir, state_dir, mode)
     scheduler_task: asyncio.Task | None = None
     alert_task: asyncio.Task | None = None
+    pr_review_task: asyncio.Task | None = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal scheduler_task, alert_task
+        nonlocal scheduler_task, alert_task, pr_review_task
         logging.getLogger("uvicorn.error").info("llm-auto-router: dashboard at %s", DASHBOARD_URL)
         # A catalog without curated models boots empty; discovery fills it here
         # so the first request can route instead of waiting for the daily run.
@@ -1468,10 +1471,12 @@ def create_app(config_dir: pathlib.Path | None = None,
         if mode == "all":
             scheduler_task = start_scheduler(app)
             alert_task = start_alerts(app)
+            pr_review_task = start_pr_review_worker(app)
         yield
         for task in (scheduler_task, alert_task):
             if task:
                 task.cancel()
+        await stop_pr_review_worker(pr_review_task)
         if rt.worktracker:
             rt.worktracker.close()
         if rt.tracker:
@@ -1495,6 +1500,7 @@ def create_app(config_dir: pathlib.Path | None = None,
     if mode == "all":
         app.include_router(worktracker_page)
         app.include_router(worktracker_router, prefix="/worktracker/api")
+        app.include_router(pr_review_router, prefix="/worktracker/api")
         app.include_router(worktracker_waka, prefix="/api/v1")
     if rt.worktracker is not None:
         app.include_router(skills_router, prefix="/worktracker/api")

@@ -16,9 +16,9 @@ standalone service (`APP_MODE=tracker`).
 
 | `APP_MODE` | Behaviour |
 | --- | --- |
-| `all` (default) | Router **and** tracker in one process. One database, one volume. |
-| `router` | Router only. Mirrors usage to, and runs budget checks against, `TRACKER_REMOTE_URL`. Never opens a local analytics database. |
-| `tracker` | Tracker only. Serves the UI and WakaTime API; does not route model requests. |
+| `all` (default) | Router **and** tracker in one process (including the PR review worker). One database, one volume. |
+| `router` | Router only. Mirrors usage to, and runs budget checks against, `TRACKER_REMOTE_URL`. Never opens a local analytics database or starts the PR review worker. |
+| `tracker` | Tracker only. Serves the UI, WakaTime API, PR review API/webhook and worker; does not route model requests. |
 
 In `router` mode a remote tracker that is unreachable makes budget checks **fail
 open** unless `TRACKER_BUDGET_FAIL_CLOSED=true`.
@@ -35,7 +35,7 @@ number drills into a row, page or right-side inspector.
 | `/live` | Minute buckets, request feed, failed calls with reason/latency, average latency by provider and model, active sessions/presence, per-request inspector. |
 | `/spend` | Range/group-by/cumulative controls, breakdown table, project × model matrix, human/AI/mixed time, outlier view (`?sort=cost`), single-day view (`?day=YYYY-MM-DD`). |
 | `/projects` | Project table with budget health, local filter (`?q=`), create dialog. |
-| `/p?key=…` | Project tabs: Overview, Requests (individual usage rows), Commits, Features, Sessions, Budgets; daily/weekly/monthly chart and feature buckets (`?bucket=`); share dialog. |
+| `/p?key=…` | Project tabs: Overview, Requests (individual usage rows), Commits, Features, Sessions, Budgets, PR review; daily/weekly/monthly chart and feature buckets (`?bucket=`); share dialog. |
 | `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding (models.dev), custom ordered routers, presets/policy/blocklist, catalog editor and benchmarks. Model detail: `?model=…`; tabs: `?tab=usage|models|providers|presets|catalog|benchmarks`. |
 | `/health` | Router health: every known model with its first eligibility rejection reason, cooldown countdown and failure count, provider balance/cap state, router availability and recent decision-log failures. |
 | `/settings` | General, Security, Alerts, Sharing, Backup, API keys, Jobs, Attribution, Runtime. |
@@ -318,6 +318,240 @@ Projects page always reports all-time active time (`active_s_total`) alongside
 the range value, so imported history outside the selected range is visible
 instead of looking like zero activity.
 
+## Automatic PR review
+
+Optional per-project GitHub pull-request review. Each project can point at one
+repository (`github.com/owner/repo`) and either a router model/preset or a job
+profile. A signed GitHub webhook queues a durable job; a background worker reads
+the pull request and diff from GitHub, calls the router, and posts one review
+back to GitHub. Configure it in the project's **PR review** tab (`/p?key=…`) or
+through the API below.
+
+### Configure
+
+The **PR review** tab shows the project's webhook URL, a readiness strip
+(`router configured`, `worker enabled`, `review enabled`), the config form and
+the recent jobs table with **Save PR review**, **Test connection**, **Refresh**
+and **Retry** actions. Secret fields show environment-active and
+stored-in-database state separately; **Clear** is offered only when a stored
+database copy exists. Fields:
+
+| Field | Meaning |
+| --- | --- |
+| Enable automatic PR review | When off, webhook deliveries are ignored (`disabled`) and queued jobs for the project are superseded. |
+| Repository | GitHub remote; accepts `github.com/owner/repo`, full URLs or `git@github.com:owner/repo.git`. Stored normalized with lowercased owner/repo as `github.com/owner/repo`; matching/lookup is case-insensitive and a repository can be configured for only one project. |
+| Trigger actions | Subset of `opened`, `reopened`, `synchronize`, `ready_for_review` (default: all four; at least one is required when enabled). |
+| Base branches | Comma/space/newline separated glob patterns matched case-sensitively against the PR base branch with Python `fnmatchcase` (`*` and `?`, e.g. `release/*`); empty means any base branch. |
+| Selection mode | `model` (a router preset or any model id the router accepts) or `job` (an enabled job profile). |
+| GitHub token | Write-only; used against the GitHub REST API. |
+| Webhook secret | Write-only; verifies `X-Hub-Signature-256`. |
+
+`PUT` rejects unknown fields and `*_enc` envelopes, validates `repo_remote`
+case-insensitive uniqueness, and refuses archived projects (409). GitHub token
+and webhook secret are encrypted at rest with AES-256-GCM using the router
+master key and bound to their GitHub origin. The API never returns ciphertext or
+plaintext: responses expose only `has_github_token`, `github_token_stored`,
+`github_token_source` (`env`/`db`/`none`), `github_token_locked` (and the same
+for `webhook_secret`), plus `webhook_url`, `presets`, `jobs`, `recent_jobs`,
+`router_configured` and `worker_enabled`. `github_token_stored` /
+`webhook_secret_stored` report whether a database ciphertext exists, regardless
+of an environment override or locked state. Saving a secret requires the master
+key (missing → 409); if the master key is missing or changed later, stored
+secrets are reported `locked` and must be re-entered or overridden by
+environment. Send `clear_github_token` / `clear_webhook_secret` to remove only
+the stored database copy; a global environment override remains effective.
+
+Environment overrides are global and take precedence over stored values for
+every project:
+
+- `TRACKER_PR_REVIEW_GITHUB_TOKEN` — GitHub API token (stored envelopes are
+  bound to `https://api.github.com`).
+- `TRACKER_PR_REVIEW_WEBHOOK_SECRET` — webhook HMAC secret (stored envelopes
+  are bound to `https://github.com`).
+
+**Test connection** uses the saved configuration and token to validate the
+config and call GitHub `GET /repos/{owner}/{repo}`; save changes first. It
+returns `ok` with the normalized repo, or an error code such as
+`github_token_missing`, `secret_locked`, `github_auth`, `github_not_found` or
+`github_rate_limited`.
+
+Selection: with `selection_kind=model` the configured model string (preset or
+model id) is sent to the router. With `selection_kind=job` the profile must exist
+and be enabled when saved; the worker requests the profile's `base_preset` and
+tags the request with `x-oc-job` / `x_oc.job` set to the profile name. A profile
+that is deleted, disabled or lacks a `base_preset` when the job runs fails with
+`job_profile_invalid`.
+
+### Webhook
+
+Point a GitHub repository webhook at the URL shown in the tab:
+
+- `POST /worktracker/api/webhooks/github` (content type `application/json`);
+- URL is `<base>/worktracker/api/webhooks/github`, where base comes from
+  `TRACKER_PUBLIC_URL` (falling back to the request base URL);
+- GitHub sends `X-GitHub-Event`, `X-GitHub-Delivery` and `X-Hub-Signature-256`
+  (`sha256=` plus 64 hex characters; HMAC of the raw body with the project's
+  webhook secret).
+
+The route has no API-token dependency; it verifies the HMAC signature and caps
+the body at `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` (default 5 MiB = 5,242,880
+bytes; returns 413 above it). `X-GitHub-Delivery` is required (400). Unknown,
+unparseable or missing repository, missing or locked secret, and
+missing/malformed/non-ASCII/invalid signature all return the same `401`
+`{"detail":"invalid webhook signature"}`; the specific reason (`unknown_repo`,
+`locked`, `missing`, etc.) is logged server-side. Status codes and behaviour:
+
+| Delivery | Result |
+| --- | --- |
+| Unknown/unparseable/missing repository, missing/locked secret or missing/malformed/non-ASCII/invalid `X-Hub-Signature-256` | `401` `{"detail":"invalid webhook signature"}` (reason logged server-side; unknown repositories are not distinguishable, avoiding enumeration) |
+| Missing/archived project, unsupported event/action, draft, fork or base-branch mismatch | `202` `ignored` with a reason (`unknown_project`, `archived_project`, `unsupported_event`, `unsupported_action`, `draft`, `fork`, `base_branch`, `disabled`, …) |
+| `X-GitHub-Event: ping` (after signature check) | `200` `{"status":"pong"}` |
+| `pull_request` action in the configured trigger actions, open non-draft non-fork PR | `202` `{"status":"queued","job_id":…}` |
+| Duplicate `X-GitHub-Delivery`, or same `(repo, PR, head SHA)` with status `queued`/`running`/`succeeded`/`failed` | `200` `{"status":"duplicate",…}` |
+| Same `(repo, PR, head SHA)` with status `superseded` or `skipped` | Requeues that job and returns `202` `{"status":"queued","job_id":…}` |
+| `pull_request` action `closed` | Supersedes queued jobs for that repo/PR and returns `202` `ignored` (`closed`) |
+
+Only same-repository PRs are reviewed: forks are ignored because the head
+repository must equal the configured base repository. Drafts are ignored at
+webhook time and skipped again if the PR is draft/closed/merged when the worker
+runs. Base-branch filters are case-sensitive glob patterns (`fnmatchcase`; `*`,
+`?`, e.g. `release/*`). A new head SHA supersedes older queued jobs for the same
+repo/PR; a later delivery for the same SHA with a `superseded` or `skipped` job
+reopens it as a fresh queued job instead of being treated as a duplicate.
+
+### Worker and pipeline
+
+The background worker runs in `APP_MODE=all` (default) and `APP_MODE=tracker`;
+it never starts in `APP_MODE=router`. It is enabled by default
+(`TRACKER_PR_REVIEW_WORKER_ENABLED=true`) and only claims jobs when a tracker
+store exists and both `router_url` and `router_token` are configured; otherwise
+it logs an idle warning and leaves jobs queued. Jobs lease with
+`TRACKER_PR_REVIEW_LEASE_SECONDS` (renewed while running; lease renewal retries
+transient database errors), stale leases are recovered with exponential backoff
+(a stale job at `TRACKER_PR_REVIEW_MAX_ATTEMPTS` fails with `lease_expired`),
+and retryable failures back off up to `TRACKER_PR_REVIEW_MAX_ATTEMPTS` using
+`min(TRACKER_PR_REVIEW_MAX_BACKOFF_SECONDS, max(backoff, Retry-After))`. Router
+HTTP 429 (`router_rate_limited`) and GitHub 429 or rate-limit 403
+(`github_rate_limited`) are retryable and honor `Retry-After` /
+`x-ratelimit-reset`. Claiming uses `FOR UPDATE SKIP LOCKED` and leases, so
+multiple instances can share the queue; if a claimed task is cancelled before
+work starts, its orphaned claim is released back to `queued`. On shutdown
+in-flight jobs get `TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` (default 10) to
+finish before cancellation. Failed jobs can be retried from the UI or API with
+a fresh attempt budget; succeeded/skipped/superseded jobs cannot be retried.
+Requeued and retried job rows reset per-attempt metrics (`served_model`,
+`tokens_in`, `tokens_out`, `cost_usd`, `github_review_id`) because the row
+represents a fresh attempt; authoritative usage history in `usage_events`
+remains immutable and untouched.
+
+Before calling GitHub or the router, the pipeline returns `skipped` when the
+project's config is missing/disabled or the project is archived. Disabling PR
+review or archiving a project supersedes that project's queued jobs.
+
+For each claimed job the worker:
+
+1. fetches the PR from GitHub; if it is closed, merged or a draft the job ends
+   `skipped`; if the live head SHA differs it ends `superseded`;
+2. checks existing PR reviews for the hidden marker
+   `<!-- worktracker-pr-review:{job_id} -->`, following GitHub `Link`
+   `rel=next` pagination up to 20 pages; if found it finishes `succeeded` with
+   that review id (idempotent, no duplicate review);
+3. lists changed files and patches, capped by `TRACKER_PR_REVIEW_MAX_FILES` and
+   `TRACKER_PR_REVIEW_MAX_PATCH_CHARS` (remaining files are listed as omitted);
+4. calls `POST {router_url}/v1/chat/completions` with the selected model/preset
+   (or the job profile's `base_preset`) and a strict-JSON review prompt
+   (`temperature: 0.1`, `max_tokens: 1200`). Attribution is sent both as
+   `x-oc-*` headers and an `x_oc` body object: kind `primary`, session
+   `pr-review-{job_id}`, device `worktracker`, tool `worktracker-pr-review`,
+   agent `pr-review`, the job's project/root, branch `head_ref`, git head
+   `head_sha`, repository remote and (for job-profile selection)
+   `job`/`x-oc-job`; `x-oc-no-git` is sent when there is no branch. The router
+   therefore records usage, cost and project/commit attribution like any other
+   request;
+5. re-checks the live PR state (closed/merged/draft → `skipped`, new SHA →
+   `superseded`), re-checks the marker immediately before posting (if found it
+   finishes `succeeded` with that review id without posting again), and posts
+   **one** review via GitHub with `event: COMMENT` and `commit_id` = head SHA
+   (never `APPROVE` or `REQUEST_CHANGES`). The body is a summary plus up to 20
+   severity-tagged comments; summary, file paths and comment text are
+   HTML-escaped and truncated to `TRACKER_PR_REVIEW_MAX_REVIEW_CHARS` (capped at
+   65,536 chars) without splitting HTML entities, while always preserving the
+   full hidden job marker even if that leaves less room for content.
+   Model-supplied marker-like text is stripped to avoid spoofing.
+
+The job row stores only operational metadata (status, attempts, timestamps,
+configured model/job profile, `served_model`, `tokens_in`, `tokens_out`,
+`cost_usd`, `github_review_id`, `error_code`, `error`). Terminal finish
+(`succeeded`/`skipped`/`superseded`) clears `error_code`/`error` left by earlier
+attempts; unexpected internal exceptions persist the generic error `Unexpected
+internal error` (details logged server-side) rather than raw exception text.
+Prompts, diffs and the rendered review body are never stored in the tracker
+database. Job statuses are
+`queued`, `running`, `succeeded`, `failed`, `skipped` and `superseded`.
+
+### API
+
+Routes live under `/worktracker/api`; project-scoped routes accept `?key=…` and
+the usual token/cookie auth. `read` scope can view configuration and jobs;
+`admin` scope (with a configured owner/token; open mode is refused) is required
+for changes and retries.
+
+| Method and path | Scope | Purpose |
+| --- | --- | --- |
+| `GET /worktracker/api/pr-review?key=…` | `read` | Public config (including `webhook_url`, secret presence/source/locked/stored, presets, jobs) |
+| `PUT /worktracker/api/pr-review?key=…` | `admin` | Save config and/or secrets (write-only; `409` archived project) |
+| `POST /worktracker/api/pr-review/test?key=…` | `admin` | Test GitHub connection with saved config |
+| `GET /worktracker/api/pr-review/jobs?key=…&limit=` | `read` | Recent jobs, newest first (`limit` 1–200, default 25) |
+| `POST /worktracker/api/pr-review/jobs/{job_id}/retry?key=…` | `admin` | Requeue a `failed` job with fresh attempts (`404` unknown/foreign job, `409` not failed or archived project) |
+| `POST /worktracker/api/webhooks/github` | HMAC | GitHub webhook ingestion (no API token; `X-Hub-Signature-256` verified) |
+
+### Environment variables
+
+| Variable | Default / fallback |
+| --- | --- |
+| `TRACKER_PR_REVIEW_WORKER_ENABLED` | `true` |
+| `TRACKER_PR_REVIEW_POLL_SECONDS` | `5` (minimum 0.05) |
+| `TRACKER_PR_REVIEW_CONCURRENCY` | `1` |
+| `TRACKER_PR_REVIEW_LEASE_SECONDS` | `900` |
+| `TRACKER_PR_REVIEW_MAX_ATTEMPTS` | `3` |
+| `TRACKER_PR_REVIEW_BACKOFF_SECONDS` | `30` |
+| `TRACKER_PR_REVIEW_MAX_BACKOFF_SECONDS` | `3600` |
+| `TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` | `10` (in-flight jobs finish before cancellation) |
+| `TRACKER_PR_REVIEW_LLM_TIMEOUT_SECONDS` | `120` |
+| `TRACKER_PR_REVIEW_GITHUB_TIMEOUT_SECONDS` | `20` |
+| `TRACKER_PR_REVIEW_MAX_FILES` | `100` |
+| `TRACKER_PR_REVIEW_MAX_PATCH_CHARS` | `120000` |
+| `TRACKER_PR_REVIEW_MAX_REVIEW_CHARS` | `4000` (hard cap 65536) |
+| `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` | `5242880` (minimum 1024) |
+| `TRACKER_PR_REVIEW_ROUTER_URL` | fallback `ROUTER_URL`; in `all` mode defaults to `http://127.0.0.1:${PORT:-4141}`; must be set in `tracker` mode |
+| `TRACKER_PR_REVIEW_ROUTER_TOKEN` | fallbacks `ROUTER_API_KEY`, `ROUTER_TOKEN` |
+| `TRACKER_PR_REVIEW_GITHUB_API_URL` | fallback `GITHUB_API_URL`; default `https://api.github.com` |
+| `TRACKER_PR_REVIEW_GITHUB_TOKEN` | optional env override for the stored GitHub token |
+| `TRACKER_PR_REVIEW_WEBHOOK_SECRET` | optional env override for the stored webhook secret |
+| `TRACKER_PUBLIC_URL` | public base used to display/copy the webhook URL |
+| `ROUTER_MASTER_KEY_FILE` / `CREDENTIALS_DIRECTORY` | master-key location (also `/run/secrets/router_master_key`, `/etc/llm-auto-router/master.key`) |
+
+### Split deployment
+
+In `APP_MODE=all`, the webhook, API and worker run in the same process as the
+router; the worker defaults to `http://127.0.0.1:${PORT:-4141}` and falls back
+from `TRACKER_PR_REVIEW_ROUTER_TOKEN` to `ROUTER_API_KEY`/`ROUTER_TOKEN`. If no
+router URL/token is configured the worker stays idle and the tab shows **router
+not configured**.
+
+In `APP_MODE=tracker`, the tracker owns the UI, API, webhook and worker. Set
+`TRACKER_PR_REVIEW_ROUTER_URL` to the router's URL and
+`TRACKER_PR_REVIEW_ROUTER_TOKEN` to a token the router accepts for
+`/v1/chat/completions` (a router-scoped key or admin token; the
+`ROUTER_API_KEY`/`ROUTER_TOKEN` fallbacks also apply). There is no default
+router URL in tracker mode; without both values the worker does not claim jobs.
+
+In `APP_MODE=router`, the process never starts the PR review worker and does not
+mount the PR review API or webhook routes. Point `TRACKER_REMOTE_URL` at the
+same tracker so usage from the PR-review LLM calls (and other router traffic) is
+forwarded and recorded there. GitHub webhooks must be sent to the tracker's
+public URL (`TRACKER_PUBLIC_URL`), not the router-only app.
+
 ## Data model additions
 
 - `tracker_owner` — the single owner password hash.
@@ -328,6 +562,10 @@ instead of looking like zero activity.
 - `tracker_features` / `tracker_feature_links` — features and their links.
 - `tracker_share_links` — hashed public share tokens and view timestamps.
 - `tracker_alert_log` — delivered/failed alerts for dedupe and audit.
+- `tracker_pr_review_configs` / `tracker_pr_review_jobs` — per-project PR review
+  settings (case-insensitively unique repo, actions, base-branch globs,
+  model/job profile, encrypted secrets) and durable review jobs with lease,
+  attempt, usage and review-id state.
 
 `TrackerStore.clear()` truncates usage and tracker data, including the owner,
 sessions and passkeys; it deliberately leaves `tracker_settings`
@@ -678,6 +916,11 @@ Tracker management routes are under `/worktracker/api` (scopes: `admin` >
 - Rejected requests: `GET /worktracker/api/rejected`, `DELETE` to clear the
   operational missing-attribution list (admin only; usage history is untouched)
 - Jobs: list, put, delete, preview, export, import
+- PR review (project-scoped with `?key=…`): `GET/PUT /worktracker/api/pr-review`,
+  `POST /worktracker/api/pr-review/test`, `GET /worktracker/api/pr-review/jobs`,
+  `POST /worktracker/api/pr-review/jobs/{job_id}/retry` (`read` for GETs,
+  `admin` for mutations); unauthenticated HMAC-verified
+  `POST /worktracker/api/webhooks/github`
 - Refresh: status (`GET`) and run (`POST`)
 - API keys (admin only): `GET /worktracker/api/keys` (list),
   `POST /worktracker/api/keys` (create; full key returned once),
