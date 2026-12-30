@@ -3,7 +3,9 @@
 Types:
   none       - always ok
   budget     - no real API: local daily token cap from our own usage accounting
-  rate_only  - local daily request cap (providers with undisclosed free quotas)
+  rate_only  - local daily and/or hourly request cap (providers with undisclosed
+               free quotas or documented per-hour rate limits); the hourly cap is
+               a rolling 60-minute window of our own usage accounting
   openrouter - GET {base}/auth/key -> limit_remaining (credits); fail-open on error
   deepseek   - GET {base}/user/balance -> sum(total_balance) >= min_balance; fail-open on error
 """
@@ -64,7 +66,14 @@ async def balance_ok(prov: Provider, state: State, client: httpx.AsyncClient, ma
         u = state.usage_today(prov.id)
         cap = bal.get("daily_requests")
         ok = cap is None or u["reqs"] < cap
-        return ok, {"type": t, "used": u["reqs"], "cap": cap}
+        detail = {"type": t, "used": u["reqs"], "cap": cap}
+        hour = state.usage_hourly(prov.id)
+        hour_cap = bal.get("hourly_requests")
+        if hour_cap is not None:
+            ok = ok and hour["reqs"] < hour_cap
+            detail["used_1h"] = hour["reqs"]
+            detail["cap_1h"] = hour_cap
+        return ok, detail
     d = await refresh_balance(prov, state, client, max_age)
     return bool(d.get("ok", True)), d
 
@@ -95,6 +104,11 @@ def capacity_reason(prov: Provider, state: State) -> str | None:
         cap = bal.get("daily_requests")
         if cap is not None and u["reqs"] >= cap:
             return f"daily request cap reached ({u['reqs']}/{cap})"
+        hour_cap = bal.get("hourly_requests")
+        if hour_cap is not None:
+            hour = state.usage_hourly(prov.id)
+            if hour["reqs"] >= hour_cap:
+                return f"hourly request cap reached ({hour['reqs']}/{hour_cap})"
         return None
     cached = state.balance_any(prov.id)
     if cached is not None and cached.get("ok") is False:

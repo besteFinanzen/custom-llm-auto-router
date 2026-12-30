@@ -47,10 +47,16 @@ function modelRows(models) {
 function providerRows(providers) {
   return (providers || []).map((provider) => {
     const balance = provider.balance || {};
-    const balanceLabel = balance.type && balance.type !== "none"
-      ? `${balance.type}${balance.daily_cost_usd != null
-        ? ` · $${balance.daily_cost_usd}/day` : ""}`
-      : (balance.type || "—");
+    const b = balance.type || "none";
+    let balanceLabel = b;
+    if (b === "budget" && balance.daily_cost_usd != null) {
+      balanceLabel += ` · $${balance.daily_cost_usd}/day`;
+    } else if (b === "rate_only") {
+      const parts = [];
+      if (balance.daily_requests != null) parts.push(`${integer(balance.daily_requests)}/day`);
+      if (balance.hourly_requests != null) parts.push(`${integer(balance.hourly_requests)}/h`);
+      if (parts.length) balanceLabel += ` (${parts.join(" · ")})`;
+    }
     return [
       `<span class="mono">${esc(provider.id)}</span>`,
       statusPill(provider.status),

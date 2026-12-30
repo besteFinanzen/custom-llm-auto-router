@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 USAGE_KEEP_DAYS = 3
+USAGE_KEEP_MINUTES = 1440  # rolling per-minute buckets kept for capacity checks (24 h)
 
 
 class State:
@@ -32,7 +33,7 @@ class State:
                      "daily_history": {},
                      # consecutive failure tracking + exponential backoff (v2 schema)
                      "failures": {"models": {}, "providers": {}},
-                     "backoff": {}}
+                     "backoff": {}, "usage_min": {}}
         if self.file.exists():
             try:
                 loaded = json.loads(self.file.read_text())
@@ -48,6 +49,7 @@ class State:
         failures.setdefault("models", {})
         failures.setdefault("providers", {})
         self.data.setdefault("backoff", {})
+        self.data.setdefault("usage_min", {})
         self._backfill_history()
 
     def _backfill_history(self) -> None:
@@ -303,6 +305,34 @@ class State:
         day = self.data["usage"].get(self._today(), {}).get(provider)
         return day or {"in": 0, "out": 0, "reqs": 0, "cost": 0.0}
 
+    @staticmethod
+    def _minute_key(when: datetime.datetime | None = None) -> str:
+        return (when or datetime.datetime.now()).strftime("%Y-%m-%dT%H:%M")
+
+    def usage_window(self, provider: str, minutes: int) -> dict:
+        """Usage attributed to the provider over a rolling ``minutes``-long window.
+
+        Buckets are one minute wide and pruned to ``USAGE_KEEP_MINUTES``, so the
+        window is a true sliding sum rather than a wall-clock bucket. Keys are
+        zero-padded ISO minute stamps and compare correctly as strings.
+        """
+        if minutes <= 0:
+            return {"in": 0, "out": 0, "reqs": 0, "cost": 0.0}
+        cutoff = (datetime.datetime.now()
+                  - datetime.timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M")
+        agg = {"in": 0, "out": 0, "reqs": 0, "cost": 0.0}
+        for key, bucket in (self.data.get("usage_min") or {}).get(provider, {}).items():
+            if key >= cutoff:
+                agg["in"] += int(bucket.get("in") or 0)
+                agg["out"] += int(bucket.get("out") or 0)
+                agg["reqs"] += int(bucket.get("reqs") or 0)
+                agg["cost"] = round(agg["cost"] + float(bucket.get("cost") or 0.0), 6)
+        return agg
+
+    def usage_hourly(self, provider: str) -> dict:
+        """Usage over the last 60 minutes — backs hourly rate caps."""
+        return self.usage_window(provider, 60)
+
     async def add_usage(self, provider: str, tokens_in: int, tokens_out: int,
                         cost_usd: float = 0.0, preset: str | None = None,
                         model: str | None = None, session: str | None = None,
@@ -316,6 +346,18 @@ class State:
         day["out"] += tokens_out
         day["reqs"] += 1
         day["cost"] = round(day.get("cost", 0.0) + cost_usd, 6)
+        # rolling per-minute buckets — backs hourly rate caps
+        now = datetime.datetime.now()
+        bucket = self.data["usage_min"].setdefault(
+            provider, {}).setdefault(self._minute_key(now),
+                                    {"in": 0, "out": 0, "reqs": 0, "cost": 0.0})
+        bucket["in"] += tokens_in
+        bucket["out"] += tokens_out
+        bucket["reqs"] += 1
+        bucket["cost"] = round(bucket.get("cost", 0.0) + cost_usd, 6)
+        cutoff = (now - datetime.timedelta(minutes=USAGE_KEEP_MINUTES)).strftime("%Y-%m-%dT%H:%M")
+        kept = {key: b for key, b in self.data["usage_min"][provider].items() if key >= cutoff}
+        self.data["usage_min"][provider] = kept
         # lifetime aggregates (never pruned)
         tot = self.data["totals"].setdefault(provider, {"in": 0, "out": 0, "reqs": 0, "cost": 0.0})
         tot["in"] += tokens_in

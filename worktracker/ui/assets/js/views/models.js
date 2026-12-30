@@ -679,8 +679,10 @@ function balanceLabel(balance) {
     return parts.length ? parts.join(" · ") : "budget (no cap)";
   }
   if (type === "rate_only") {
-    return b.daily_requests !== undefined && b.daily_requests !== null
-      ? `${integer(b.daily_requests)} req/day` : "rate only (no cap)";
+    const parts = [];
+    if (b.daily_requests !== undefined && b.daily_requests !== null) parts.push(`${integer(b.daily_requests)} req/day`);
+    if (b.hourly_requests !== undefined && b.hourly_requests !== null) parts.push(`${integer(b.hourly_requests)} req/h`);
+    return parts.length ? parts.join(" · ") : "rate only (no cap)";
   }
   if (type === "deepseek") {
     return b.min_balance !== undefined && b.min_balance !== null
@@ -698,12 +700,15 @@ function openBudgetForm(ctx, provider) {
   const tokenInput = numberInput("daily_tokens", current.daily_tokens);
   const costInput = numberInput("daily_cost_usd", current.daily_cost_usd, "0.01");
   const requestInput = numberInput("daily_requests", current.daily_requests);
+  const hourlyRequestInput = numberInput("hourly_requests", current.hourly_requests);
   const minBalanceInput = numberInput("min_balance", current.min_balance, "0.01");
   const tokenField = fieldNode("Daily token cap", tokenInput,
     "input + output tokens per UTC day across this provider (e.g. 50000000)");
   const costField = fieldNode("Daily cost cap (USD)", costInput, "optional; leave blank for none");
   const requestField = fieldNode("Daily request cap", requestInput,
     "requests per UTC day (input + output tokens are not counted)");
+  const hourlyRequestField = fieldNode("Hourly request cap", hourlyRequestInput,
+    "optional; requests over a rolling 60-minute window (e.g. 400 for a 400/h limit)");
   const minBalanceField = fieldNode("Minimum balance (USD)", minBalanceInput,
     "route only while the provider's reported balance is at least this");
   const setVisible = (node, show) => { node.style.display = show ? "" : "none"; };
@@ -711,20 +716,21 @@ function openBudgetForm(ctx, provider) {
     setVisible(tokenField, type === "budget");
     setVisible(costField, type === "budget");
     setVisible(requestField, type === "rate_only");
+    setVisible(hourlyRequestField, type === "rate_only");
     setVisible(minBalanceField, type === "deepseek");
   };
   const typeSelect = el("select", { "data-budget-type": "" },
     [["budget", "Budget — count tokens/cost against a daily cap"],
-     ["rate_only", "Rate only — count requests against a daily cap"],
+     ["rate_only", "Rate only — count requests against daily and/or hourly caps"],
      ["deepseek", "DeepSeek balance — query the provider's credit balance"],
      ["openrouter", "OpenRouter credits — query the provider's credit balance"],
      ["none", "No cap"]]
       .map(([value, label]) => el("option", { value, text: label, selected: (current.type || "none") === value })));
   typeSelect.addEventListener("change", () => applyType(typeSelect.value));
   const body = el("div", {},
-    el("p", { class: "muted", text: `This is the gateway's own cap for ${provider.id}, enforced from its usage accounting where the provider exposes no balance API. It resets at 00:00 UTC.` }),
+    el("p", { class: "muted", text: `This is the gateway's own cap for ${provider.id}, enforced from its usage accounting where the provider exposes no balance API. Daily caps reset at 00:00 UTC; hourly caps use a rolling 60-minute window.` }),
     fieldNode("Balance source", typeSelect, "how availability is decided for this provider"),
-    tokenField, costField, requestField, minBalanceField,
+    tokenField, costField, requestField, hourlyRequestField, minBalanceField,
   );
   applyType(current.type || "none");
   const collect = () => {
@@ -740,6 +746,7 @@ function openBudgetForm(ctx, provider) {
       balance.daily_cost_usd = pick(costField, "daily_cost_usd", false);
     } else if (type === "rate_only") {
       balance.daily_requests = pick(requestField, "daily_requests", true);
+      balance.hourly_requests = pick(hourlyRequestField, "hourly_requests", true);
     } else if (type === "deepseek") {
       balance.min_balance = pick(minBalanceField, "min_balance", false);
     }

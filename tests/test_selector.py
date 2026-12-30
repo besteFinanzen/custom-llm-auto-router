@@ -243,6 +243,7 @@ def test_transient_rejection_matches_only_self_clearing_reasons():
     assert transient_rejection("model excluded after consecutive failures") is True
     assert transient_rejection("provider p1 excluded after consecutive failures") is True
     assert transient_rejection("daily token budget reached (60/60)") is True
+    assert transient_rejection("hourly request cap reached (60/400)") is True
     assert transient_rejection("over cost ceiling (3.00 > 0)") is False
     assert transient_rejection("no tool calling") is False
     assert transient_rejection("balance exhausted") is False
@@ -272,6 +273,28 @@ def test_rate_only_cap_excludes_provider(cat, st, rk):
     cands, rej = rank_candidates(cat, "low", rk, st)
     assert "p1/free" not in [m.id for m in cands]
     assert any(r["id"] == "p1/free" and "daily request cap" in r["reason"] for r in rej)
+
+
+def test_rate_only_hourly_cap_excludes_provider(cat, st, rk):
+    """A provider over its rolling hourly cap is ineligible and reported as such."""
+    cat.providers["p1"].balance = {
+        "type": "rate_only", "daily_requests": 1000, "hourly_requests": 2}
+    st.data["usage_min"]["p1"] = {
+        st._minute_key(): {"in": 0, "out": 0, "reqs": 2, "cost": 0.0},
+    }
+    cands, rej = rank_candidates(cat, "low", rk, st)
+    assert "p1/free" not in [m.id for m in cands]
+    assert any(r["id"] == "p1/free" and "hourly request cap" in r["reason"] for r in rej)
+
+
+def test_rate_only_hourly_cap_under_limit_is_eligible(cat, st, rk):
+    cat.providers["p1"].balance = {
+        "type": "rate_only", "daily_requests": 1000, "hourly_requests": 2}
+    st.data["usage_min"]["p1"] = {
+        st._minute_key(): {"in": 0, "out": 0, "reqs": 1, "cost": 0.0},
+    }
+    cands, _ = rank_candidates(cat, "low", rk, st)
+    assert "p1/free" in [m.id for m in cands]
 
 
 def test_rank_sorting_and_override(cat, st, rk):

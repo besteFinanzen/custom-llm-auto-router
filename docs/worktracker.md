@@ -756,14 +756,18 @@ provider row), which decides when the router treats it as unavailable:
 
 - `budget` — count input + output tokens per UTC day against `daily_tokens`,
   and optionally cost against `daily_cost_usd`;
-- `rate_only` — count requests per UTC day against `daily_requests`;
+- `rate_only` — count requests against `daily_requests` (per UTC day) and
+  optionally `hourly_requests` (a rolling 60-minute window), so a documented
+  per-hour rate limit can be enforced next to the daily one;
 - `deepseek` / `openrouter` — query the provider's own balance/credits (optionally
   with a `min_balance` floor for DeepSeek);
 - `none` — no cap.
 
 Local caps (`budget`, `rate_only`) are computed from the gateway's own usage
-accounting, for providers that expose no balance API; they reset at 00:00 UTC
-and are worked into the same availability check as cooldowns and failures, so a
+accounting, for providers that expose no balance API; daily caps reset at 00:00
+UTC and hourly caps use the last 60 minutes of activity (per-minute buckets,
+not a wall-clock hour, so a burst across an hour boundary still counts). Both
+are worked into the same availability check as cooldowns and failures, so a
 capped provider shows as unavailable in the model list. On a deployment the cap
 is stored in PostgreSQL (it is a provider field of `catalog.yaml`, which ships
 read-only) and cleared by setting the cap back to the shipped value. Providers

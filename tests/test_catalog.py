@@ -43,7 +43,8 @@ def test_saia_provider_uses_gwdg_key_and_free_tier(monkeypatch):
     assert disabled.api_key_env == "SAIA_API_KEY"
     assert disabled.base_url == "https://saia.gwdg.de/v1"
     assert disabled.trains_on_data == "unknown"
-    assert disabled.balance == {"type": "rate_only", "daily_requests": 800}
+    assert disabled.balance == {"type": "rate_only", "daily_requests": 800,
+                                 "hourly_requests": 400}
     assert disabled.auth_headers() == {}
 
     monkeypatch.setenv("SAIA_API_KEY", "test-saia-key")

@@ -297,6 +297,7 @@ _TRANSIENT_REASONS = (
     "daily token budget reached",
     "daily cost budget reached",
     "daily request cap reached",
+    "hourly request cap reached",
 )
 
 
