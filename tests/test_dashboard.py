@@ -17,7 +17,9 @@ def test_spend_snapshot_aggregates(spend_client):
     r = run(spend_client.post("/v1/chat/completions",
                               json={"model": "high", "messages": [{"role": "user", "content": "hi"}]}))
     assert r.status_code == 200
-    d = run(spend_client.get("/v1/spend")).json()
+    spend = run(spend_client.get("/v1/spend"))
+    assert spend.headers["cache-control"] == "no-store"
+    d = spend.json()
 
     assert d["today"]["reqs"] == 1
     assert d["today"]["cost"] > 0
@@ -127,6 +129,32 @@ def test_legacy_dashboards_redirect_to_new_pages(spend_client):
     assert worktracker.status_code == 308
     assert worktracker.headers["location"] == "/"
     assert run(spend_client.get("/v1/history")).status_code == 503
+
+
+def test_router_mode_dashboards_use_external_scripts(tmp_path, stub, monkeypatch):
+    monkeypatch.setenv("FAKE_KEY", "k1")
+    monkeypatch.setenv("FAKE2_KEY", "k2")
+    write_catalog(tmp_path, stub.base_url)
+    monkeypatch.setenv("APP_MODE", "router")
+    client = build_client(tmp_path)
+    try:
+        for page, script in (("/dashboard", "/dashboard.js"),
+                             ("/dashboard/history", "/history.js")):
+            html = run(client.get(page))
+            assert html.status_code == 200, page
+            assert f'<script src="{script}" defer></script>' in html.text
+            assert "<script>" not in html.text
+            assert "script-src 'self'" in html.headers["content-security-policy"]
+            js = run(client.get(script))
+            assert js.status_code == 200
+            assert js.headers["content-type"].startswith("application/javascript")
+            assert js.headers["cache-control"] == "no-store"
+            assert "const $" in js.text
+            # `headers` must be declared before it is used; the extraction from
+            # the inline block once dropped the declaration and broke both pages.
+            assert "const headers" in js.text
+    finally:
+        run(client.aclose())
 
 
 def test_assets_are_typed_and_path_traversal_is_blocked(spend_client):

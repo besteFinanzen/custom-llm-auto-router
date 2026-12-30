@@ -483,13 +483,14 @@ def normalize_scan(raw: dict[str, Any]) -> dict[str, Any]:
     completeness = completeness if isinstance(completeness, dict) else {}
     complete = raw.get("complete") if isinstance(raw, dict) else None
     if complete is None:
-        complete = completeness.get(
-            "is_complete", raw.get("execution_successful", True) if isinstance(raw, dict)
-            else False)
+        # Absence of a completeness signal is not evidence of a complete scan.
+        # Only an explicit report may mark a scan complete; a bare 200 response
+        # from a scanner must stay failed/partial until it says otherwise.
+        complete = completeness.get("is_complete", False)
     complete = bool(complete)
     execution_successful = raw.get("execution_successful") if isinstance(raw, dict) else None
     if execution_successful is None:
-        execution_successful = completeness.get("execution_successful", True)
+        execution_successful = completeness.get("execution_successful", False)
     completeness_status = str(
         (raw.get("completeness_status") if isinstance(raw, dict) else "")
         or completeness.get("status") or "").lower()

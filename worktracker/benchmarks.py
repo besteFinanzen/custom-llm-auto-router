@@ -14,10 +14,18 @@ import json
 import pathlib
 import re
 import tempfile
+import threading
 from collections.abc import Mapping
 from typing import Any
+from urllib.parse import urljoin
 
 import yaml
+
+from .netguard import OutboundURLError, validate_redirect, validate_url
+
+MAX_BENCHMARK_BYTES = 8 * 1024 * 1024
+MAX_REDIRECTS = 3
+_REFRESH_LOCK = threading.Lock()
 
 _NORMALIZED_INDEX_CACHE: dict[tuple[int, int, int], tuple[Mapping, dict[str, Mapping]]] = {}
 
@@ -166,6 +174,13 @@ def load(state_dir: str | pathlib.Path) -> dict:
 
 def refresh(config_dir: str | pathlib.Path, state_dir: str | pathlib.Path,
             client: Any = None, sources: Mapping[str, Mapping] | None = None) -> dict:
+    """Serialize refreshes so an admin retry cannot stampede every source."""
+    with _REFRESH_LOCK:
+        return _refresh(config_dir, state_dir, client=client, sources=sources)
+
+
+def _refresh(config_dir: str | pathlib.Path, state_dir: str | pathlib.Path,
+             client: Any = None, sources: Mapping[str, Mapping] | None = None) -> dict:
     """Fetch every source, merge into ``state/benchmarks.json`` atomically."""
     import httpx
 
@@ -175,15 +190,36 @@ def refresh(config_dir: str | pathlib.Path, state_dir: str | pathlib.Path,
         name: dict(values) for name, values in previous.get("models", {}).items()}
     report: dict[str, dict] = {}
     own_client = client is None
-    client = client or httpx.Client(timeout=30, follow_redirects=True,
+    client = client or httpx.Client(timeout=30, follow_redirects=False,
                                     headers={"user-agent": "worktracker/1.0"})
+
+    def _fetch(url: str) -> str:
+        current = url
+        for _ in range(MAX_REDIRECTS + 1):
+            if own_client:
+                validate_url(current)
+            with client.stream("GET", current) as response:
+                if response.is_redirect:
+                    location = response.headers.get("location", "")
+                    if not location:
+                        raise OutboundURLError("benchmark source redirected without a location")
+                    current = (validate_redirect(location, current=current)
+                               if own_client else urljoin(current, location))
+                    continue
+                response.raise_for_status()
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > MAX_BENCHMARK_BYTES:
+                        raise ValueError("benchmark response is larger than 8 MiB")
+                return raw.decode("utf-8", errors="replace")
+        raise ValueError(f"benchmark source redirected more than {MAX_REDIRECTS} times")
+
     try:
         for source, cfg in (sources or SOURCES).items():
             fmt = str(cfg.get("format") or source)
             try:
-                response = client.get(cfg["url"])
-                response.raise_for_status()
-                scores = parse(fmt, response.text)
+                scores = parse(fmt, _fetch(cfg["url"]))
                 for model, score in scores.items():
                     merged.setdefault(model, {})[source] = score
                 report[source] = {"status": "ok", "models": len(scores)}

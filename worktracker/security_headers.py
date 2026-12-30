@@ -38,6 +38,8 @@ def install_security_headers(app: FastAPI) -> None:
         response = await call_next(request)
         for name, value in STATIC_HEADERS.items():
             response.headers.setdefault(name, value)
+        if request.url.path in ("/v1/spend", "/v1/history"):
+            response.headers.setdefault("Cache-Control", "no-store")
         if _is_https(request):
             response.headers.setdefault(
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains")

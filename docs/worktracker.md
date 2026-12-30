@@ -77,7 +77,12 @@ token can ingest hook events but cannot read analytics. Tokens are accepted from
 `Authorization: Bearer`/`Basic` or `X-API-Key`. Query-string `?api_key`/`?token`
 is accepted only on the legacy WakaTime `/api/v1` prefix. Access logs redact
 query credentials. When behind a reverse proxy, list it in
-`TRACKER_TRUSTED_PROXIES`; forwarding headers from other peers are ignored.
+`TRACKER_TRUSTED_PROXIES`; forwarding headers from other peers are ignored. The
+login throttle and audit trail use the resolved client address, so without a
+trusted-proxy entry every request looks like the proxy; the server logs a
+startup warning when the public URL is https but no proxy is configured. If TLS
+terminates at a proxy that cannot send a trustworthy `X-Forwarded-Proto`, set
+`TRACKER_REQUIRE_HTTPS=true` to keep `Secure`/`__Host-` session cookies.
 `GET /worktracker/api/auth/status` reports `setup_required`, `open`, `method`,
 `passkey_count` and `app_mode` for client bootstrapping.
 

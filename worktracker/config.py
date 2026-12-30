@@ -40,6 +40,9 @@ class Settings:
     setup_token: str = ""
     allowed_hosts: str = ""
     trusted_proxies: str = ""
+    # Force Secure/__Host- session cookies and HTTPS-only share links. Useful
+    # when TLS terminates at a proxy whose X-Forwarded-Proto cannot be trusted.
+    require_https: bool = False
     router_allow_open: bool = False
     # Skills registry.  The scanner runs in its own container; when no URL is
     # configured the app uses its deterministic built-in rules.  Bootstrap
@@ -83,6 +86,7 @@ class Settings:
             setup_token=os.environ.get("TRACKER_SETUP_TOKEN", ""),
             allowed_hosts=os.environ.get("TRACKER_ALLOWED_HOSTS", ""),
             trusted_proxies=os.environ.get("TRACKER_TRUSTED_PROXIES", ""),
+            require_https=_bool("TRACKER_REQUIRE_HTTPS", False),
             router_allow_open=_bool("ROUTER_ALLOW_OPEN", False),
             skills_scanner_url=(os.environ.get("SKILLS_SCANNER_URL") or "").strip(),
             skills_scanner_token=os.environ.get("SKILLS_SCANNER_TOKEN", ""),
