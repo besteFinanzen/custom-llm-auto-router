@@ -97,8 +97,14 @@ JSON routing state and background refresh jobs. Automatic PR review jobs are
 lease-based (`FOR UPDATE SKIP LOCKED` plus lease renewal and stale-lease recovery
 with backoff, controlled by `TRACKER_PR_REVIEW_LEASE_SECONDS`, default 900), so
 the PR review worker itself can safely share its queue across multiple instances;
-`TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` (default 10) lets in-flight jobs
-finish on shutdown, and the rest of the app still assumes a single replica.
+`TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` (default 10) is how long shutdown
+waits for tracked store-executor threads (stale recovery, lease renewal, claimed
+jobs and claim releases); on grace expiry or caller cancellation the worker stops
+waiting, cancels pending job tasks and reports not drained while detached threads
+and renewals continue. Lifespans still close the independent usage tracker and
+HTTP client on cancellation, close the tracker store only when drained and
+re-raise cancellation; stale-lease recovery is the safety net, and the rest of
+the app still assumes a single replica.
 
 Set the health-check path to **`/healthz`** on port `4141`. The container also
 declares a Docker `HEALTHCHECK`. TCP `PORT` can be changed if needed;

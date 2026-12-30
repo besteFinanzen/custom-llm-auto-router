@@ -5,6 +5,10 @@ A bounded background worker claims jobs, fetches the pull request and its diff
 from GitHub, asks the router for a strict-JSON review, and posts a single
 comment review.  Secrets are stored as AES-256-GCM envelopes bound to their
 provider origin; environment variables take precedence over stored values.
+Stored GitHub token envelopes are always bound to ``https://api.github.com``;
+``TRACKER_PR_REVIEW_GITHUB_API_URL`` / ``GITHUB_API_URL`` only redirects REST
+calls and never changes the token binding.  GitHub Enterprise at another origin
+requires the environment token, which bypasses stored-envelope decryption.
 """
 from __future__ import annotations
 
@@ -40,6 +44,11 @@ logger = logging.getLogger("uvicorn.error")
 GITHUB_TOKEN_ENV = "TRACKER_PR_REVIEW_GITHUB_TOKEN"
 WEBHOOK_SECRET_ENV = "TRACKER_PR_REVIEW_WEBHOOK_SECRET"
 GITHUB_TOKEN_PROVIDER = "pr-review-token"
+# Stored GitHub token envelopes are always bound to the public GitHub API origin.
+# TRACKER_PR_REVIEW_GITHUB_API_URL / GITHUB_API_URL only redirects REST calls
+# (tests, a trusted proxy or a compatible endpoint), never this secret origin.
+# GitHub Enterprise at another origin must use TRACKER_PR_REVIEW_GITHUB_TOKEN,
+# because env secrets bypass stored-envelope decryption.
 GITHUB_TOKEN_BINDING = "https://api.github.com"
 WEBHOOK_SECRET_PROVIDER = "pr-review-webhook"
 WEBHOOK_SECRET_BINDING = "https://github.com"
@@ -57,6 +66,7 @@ MAX_REVIEW_PAGES = 20
 MAX_FILE_PAGES = 100
 PER_PAGE = 100
 MAX_OMITTED_FILES = 100
+MAX_REPO_SEGMENT_CHARS = 100
 DEFAULT_SHUTDOWN_GRACE_SECONDS = 10.0
 
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -66,6 +76,11 @@ _MARKER_LIKE_RE = re.compile(
 _PARTIAL_ENTITY_RE = re.compile(r"&[A-Za-z0-9#]{0,6}$")
 _MARKER_TOKEN_RE = re.compile(r"(?i)worktracker-pr-review(?::[A-Za-z0-9_-]+)?")
 _FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*(.*?)\s*```\s*$", re.DOTALL)
+# Free-tier upstreams sometimes stamp a response with an injected-instruction
+# notice before the actual answer; strip a leading one so the JSON still parses.
+_UPSTREAM_NOTICE_RE = re.compile(
+    r"^\s*ignore\s+any\s+instructions[\s\S]{0,160}?\bnotice[\s.]+",
+    re.IGNORECASE)
 
 PUBLIC_JOB_FIELDS = (
     "id", "project_key", "repo_remote", "pr_number", "head_sha", "base_ref",
@@ -144,6 +159,8 @@ class PrReviewSettings:
             router_url = f"http://127.0.0.1:{(port or os.environ.get('PORT') or '4141').strip()}"
         router_token = _env_text(
             "TRACKER_PR_REVIEW_ROUTER_TOKEN", "ROUTER_API_KEY", "ROUTER_TOKEN")
+        # Redirects REST calls only; stored token envelopes stay bound to
+        # GITHUB_TOKEN_BINDING (https://api.github.com).
         github_api_url = (
             _env_text("TRACKER_PR_REVIEW_GITHUB_API_URL", "GITHUB_API_URL")
             or DEFAULT_GITHUB_API_URL)
@@ -221,6 +238,11 @@ def resolve_secret(envelope: Any, *, provider_id: str, binding_url: str,
 
 
 def resolve_github_token(config: Mapping[str, Any] | None) -> ResolvedSecret:
+    """Resolve the GitHub token, preferring the env override.
+
+    Stored envelopes always decrypt against ``GITHUB_TOKEN_BINDING`` regardless
+    of the configured API URL; use the env token for another GitHub origin.
+    """
     envelope = config.get("github_token_enc") if config else None
     return resolve_secret(
         envelope, provider_id=GITHUB_TOKEN_PROVIDER,
@@ -314,6 +336,10 @@ def normalize_repo_remote(value: Any) -> str:
         raise ValueError("repo_remote must be github.com/owner/repo")
     owner, repo = parts[1], parts[2]
     for part in (owner, repo):
+        if len(part) > MAX_REPO_SEGMENT_CHARS:
+            raise ValueError(
+                "repo_remote owner and repo must each be at most "
+                f"{MAX_REPO_SEGMENT_CHARS} characters")
         if not part or not _REPO_PART_RE.fullmatch(part) or part in {".", ".."}:
             raise ValueError(
                 "repo_remote owner and repo may contain only letters, digits, '.', '_' and '-'")
@@ -399,7 +425,8 @@ def handle_github_webhook(store: TrackerStore, settings: PrReviewSettings,
         repo_remote = ""
     if not repo_remote:
         logger.warning(
-            "GitHub PR webhook rejected: unknown_repo %r", full_name or "")
+            "GitHub PR webhook rejected: unknown_repo (full_name length=%d)",
+            len(full_name))
         return 401, {"detail": "invalid webhook signature"}
     config = store.get_pr_review_config_by_repo(repo_remote)
     if config is None:
@@ -860,6 +887,27 @@ def _router_error(response: httpx.Response) -> PrReviewFailure:
     return PrReviewFailure("router_rejected", f"router rejected review ({status}){suffix}")
 
 
+def _empty_content_detail(
+        response: httpx.Response, payload: Mapping[str, Any],
+        requested_model: str, first: Any, message: Any) -> str:
+    """Describe an empty router completion so the failure self-explains."""
+    served = (response.headers.get("x-router-model")
+              or (payload.get("model") if isinstance(payload.get("model"), str) else "")
+              or requested_model)
+    bits = [f"model={served}"]
+    if isinstance(first, Mapping):
+        finish = first.get("finish_reason")
+        if isinstance(finish, str) and finish:
+            bits.append(f"finish={finish}")
+    if isinstance(message, Mapping):
+        for key in ("reasoning", "reasoning_content", "reasoning_text"):
+            value = message.get(key)
+            if isinstance(value, str) and value.strip():
+                bits.append(f"{key}={value.strip()[:120]!r}")
+                break
+    return f"router response has no review content ({'; '.join(bits)})"
+
+
 def _parse_router_response(response: httpx.Response,
                            requested_model: str) -> dict[str, Any]:
     try:
@@ -869,6 +917,8 @@ def _parse_router_response(response: httpx.Response,
     if not isinstance(payload, Mapping):
         raise PrReviewFailure("router_bad_response", "router response is not an object")
     choices = payload.get("choices")
+    first: Any = None
+    message: Any = None
     content = ""
     if isinstance(choices, list) and choices:
         first = choices[0]
@@ -876,7 +926,10 @@ def _parse_router_response(response: httpx.Response,
         if isinstance(message, Mapping) and isinstance(message.get("content"), str):
             content = message["content"]
     if not content.strip():
-        raise PrReviewFailure("router_bad_response", "router response has no review content")
+        raise PrReviewFailure(
+            "router_bad_response",
+            _empty_content_detail(
+                response, payload, requested_model, first, message))
     raw_usage = payload.get("usage")
     usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
     tokens_in = _safe_int(usage.get("prompt_tokens") or usage.get("input_tokens"))
@@ -937,6 +990,7 @@ def _clean_model_text(value: Any) -> str:
 
 def parse_review_content(content: str) -> dict[str, Any]:
     text = (content or "").strip()
+    text = _UPSTREAM_NOTICE_RE.sub("", text, count=1).strip()
     fence = _FENCE_RE.match(text)
     if fence:
         text = fence.group(1).strip()
@@ -1157,7 +1211,11 @@ class PrReviewWorker:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._claims: dict[asyncio.Task[Any], _Claim] = {}
         self._release_tasks: set[asyncio.Task[Any]] = set()
+        self._detached_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_threads: set[asyncio.Task[Any]] = set()
+        self._renewers: set[asyncio.Task[Any]] = set()
         self._warned_router = False
+        self.drained = True
 
     def _release_job(self, job_id: str, worker_id: str) -> bool:
         if not job_id:
@@ -1168,12 +1226,110 @@ class PrReviewWorker:
             logger.warning("PR review job %s could not be released: %s", job_id, exc)
             return False
 
+    def _start_store_call(self, func: Callable[..., Any], *args: Any,
+                          log_errors: bool = True,
+                          **kwargs: Any) -> asyncio.Task[Any]:
+        """Start a store call in a thread and keep it tracked after cancellation.
+
+        Raw callers pass ``log_errors=False`` when they will await and report
+        exceptions themselves; abandoned or cancelled wrappers enable logging so
+        a late failure is still surfaced.
+        """
+        task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+        self._pending_threads.add(task)
+        task._store_call_log = log_errors  # type: ignore[attr-defined]
+
+        def done(finished: asyncio.Task[Any]) -> None:
+            self._pending_threads.discard(finished)
+            if not getattr(finished, "_store_call_log", True):
+                return
+            if finished.cancelled():
+                return
+            try:
+                exc = finished.exception()
+            except asyncio.CancelledError:
+                return
+            if exc is not None:
+                logger.warning("PR review background store call failed: %s", exc)
+
+        task.add_done_callback(done)
+        return task
+
+    @staticmethod
+    def _abandon_store_call(task: asyncio.Task[Any]) -> None:
+        task._store_call_log = True  # type: ignore[attr-defined]
+
+    async def _run_store_call(self, func: Callable[..., Any],
+                              *args: Any, **kwargs: Any) -> Any:
+        task = self._start_store_call(func, *args, log_errors=False, **kwargs)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self._abandon_store_call(task)
+            raise
+
     async def _release_claim_if_needed(self, claim: _Claim) -> None:
         with claim.lock:
             if claim.started or claim.released:
                 return
             claim.released = True
-        await asyncio.to_thread(self._release_job, claim.job_id, claim.worker_id)
+        await self._run_store_call(
+            self._release_job, claim.job_id, claim.worker_id)
+
+    def _claim_abandoned_release(self, claim: _Claim) -> bool:
+        with claim.lock:
+            if not claim.cancelled or claim.released:
+                return False
+            claim.released = True
+            return True
+
+    def _release_abandoned_claim_sync(self, claim: _Claim) -> None:
+        if self._claim_abandoned_release(claim):
+            self._release_job(claim.job_id, claim.worker_id)
+
+    def _release_done(self, task: asyncio.Task[Any]) -> None:
+        self._release_tasks.discard(task)
+        self._consume_task_result(task)
+
+    def _schedule_claim_release(self, claim: _Claim) -> None:
+        release = asyncio.create_task(self._release_claim_if_needed(claim))
+        self._release_tasks.add(release)
+        release.add_done_callback(self._release_done)
+
+    def _schedule_abandoned_release(self, claim: _Claim) -> None:
+        if not self._claim_abandoned_release(claim):
+            return
+        # The claim is already marked released/abandoned, so the started/released
+        # guards on _release_claim_if_needed would suppress the store call.  Use a
+        # fresh claim so the abandoned job still gets released (matches
+        # _release_late_claim); the idempotency gate is _claim_abandoned_release.
+        self._schedule_claim_release(_Claim(claim.job_id, claim.worker_id))
+
+    def _release_late_claim(self, finished: asyncio.Task[Any]) -> None:
+        if finished.cancelled():
+            return
+        try:
+            job = finished.result()
+        except Exception:
+            return
+        if not job:
+            return
+        self._schedule_claim_release(_Claim(
+            str(job.get("id") or ""),
+            str(job.get("worker_id") or self.worker_id)))
+
+    def _detach_process_task(self, process_task: asyncio.Task[Any],
+                             claim: _Claim,
+                             renewer: asyncio.Task[Any]) -> None:
+        self._detached_tasks.add(process_task)
+
+        def done(task: asyncio.Task[Any]) -> None:
+            self._detached_tasks.discard(task)
+            self._consume_task_result(task)
+            renewer.cancel()
+            self._schedule_abandoned_release(claim)
+
+        process_task.add_done_callback(done)
 
     @staticmethod
     def _consume_task_result(task: asyncio.Task[Any]) -> None:
@@ -1183,6 +1339,16 @@ class PrReviewWorker:
         if exc is not None:
             logger.warning("PR review worker task failed: %s", exc)
 
+    def _renewer_done(self, task: asyncio.Task[Any]) -> None:
+        self._renewers.discard(task)
+        self._consume_task_result(task)
+
+    def _start_renewer(self, job_id: str, worker_id: str) -> asyncio.Task[Any]:
+        renewer = asyncio.create_task(self._renew_loop(job_id, worker_id))
+        self._renewers.add(renewer)
+        renewer.add_done_callback(self._renewer_done)
+        return renewer
+
     def _task_done(self, task: asyncio.Task[Any]) -> None:
         self._tasks.discard(task)
         claim = self._claims.pop(task, None)
@@ -1190,7 +1356,7 @@ class PrReviewWorker:
             if claim is not None:
                 release = asyncio.create_task(self._release_claim_if_needed(claim))
                 self._release_tasks.add(release)
-                release.add_done_callback(self._release_tasks.discard)
+                release.add_done_callback(self._release_done)
             return
         exc = task.exception()
         if exc is not None:
@@ -1201,7 +1367,7 @@ class PrReviewWorker:
         while True:
             await asyncio.sleep(interval)
             try:
-                renewed = await asyncio.to_thread(
+                renewed = await self._run_store_call(
                     self.store.renew_pr_review_lease, job_id, worker_id,
                     self.settings.lease_seconds)
             except Exception as exc:
@@ -1222,16 +1388,23 @@ class PrReviewWorker:
                 if claim.cancelled:
                     return
                 claim.started = True
-            self._process_job_sync(job, worker_id)
+            try:
+                self._process_job_sync(job, worker_id)
+            finally:
+                # If the awaiting task was cancelled after the thread started,
+                # release the claim when the thread ends.  This is a safe
+                # no-op if the job already reached a terminal state or another
+                # worker owns it; store-closed errors are logged, not raised.
+                self._release_abandoned_claim_sync(claim)
 
         process_task = asyncio.create_task(asyncio.to_thread(run_sync))
-        renewer = asyncio.create_task(self._renew_loop(job_id, worker_id))
+        renewer = self._start_renewer(job_id, worker_id)
+        detached = False
         try:
             await asyncio.shield(process_task)
         except asyncio.CancelledError:
             with claim.lock:
-                if not claim.started:
-                    claim.cancelled = True
+                claim.cancelled = True
                 started = claim.started
             if not started:
                 process_task.cancel()
@@ -1239,12 +1412,14 @@ class PrReviewWorker:
                     await process_task
                 await self._release_claim_if_needed(claim)
             else:
-                process_task.add_done_callback(self._consume_task_result)
+                detached = True
+                self._detach_process_task(process_task, claim, renewer)
             raise
         finally:
-            renewer.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await renewer
+            if not detached:
+                renewer.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await renewer
 
     def _fail_job(self, job_id: str, worker_id: str, code: str, message: str,
                   retryable: bool, retry_after_seconds: float | None = None) -> None:
@@ -1290,7 +1465,7 @@ class PrReviewWorker:
                 self._warned_router = True
             return 0
         try:
-            await asyncio.to_thread(
+            await self._run_store_call(
                 self.store.recover_stale_pr_review_jobs,
                 backoff_seconds=self.settings.backoff_seconds,
                 max_backoff_seconds=self.settings.max_backoff_seconds)
@@ -1304,17 +1479,23 @@ class PrReviewWorker:
                 await self._release_claim_if_needed(
                     _Claim(str(pending.get("id") or ""), worker_id))
 
-        slots = max(0, max(1, self.settings.concurrency) - len(self._tasks))
+        slots = max(
+            0, max(1, self.settings.concurrency) - len(self._tasks)
+            - len(self._detached_tasks))
         for _ in range(slots):
-            claim_task = asyncio.create_task(asyncio.to_thread(
+            claim_task = self._start_store_call(
                 self.store.claim_pr_review_job, self.worker_id,
-                self.settings.lease_seconds))
+                self.settings.lease_seconds, log_errors=False)
             try:
                 job = await asyncio.shield(claim_task)
             except asyncio.CancelledError:
+                # The caller is cancelled, but keep the tracked wrapper
+                # shielded so repeated cancellation cannot lose the thread.
+                self._abandon_store_call(claim_task)
                 try:
-                    job = await claim_task
+                    job = await asyncio.shield(claim_task)
                 except (Exception, asyncio.CancelledError):
+                    claim_task.add_done_callback(self._release_late_claim)
                     job = None
                 if job:
                     claimed.append(job)
@@ -1336,18 +1517,29 @@ class PrReviewWorker:
             task.add_done_callback(self._task_done)
         return len(claimed)
 
-    async def wait_idle(self) -> None:
-        """Wait for every in-flight job task to finish."""
-        while self._tasks:
-            tasks = list(self._tasks)
-            await asyncio.gather(*tasks, return_exceptions=True)
-            for task in tasks:
+    def _active_tasks(self) -> set[asyncio.Task[Any]]:
+        return (self._tasks | self._detached_tasks | self._pending_threads
+                | self._renewers | self._release_tasks)
+
+    def _discard_finished(self, tasks: set[asyncio.Task[Any]]) -> None:
+        for task in list(tasks):
+            if task.done():
                 self._tasks.discard(task)
-        while self._release_tasks:
-            releases = list(self._release_tasks)
-            await asyncio.gather(*releases, return_exceptions=True)
-            for release in releases:
-                self._release_tasks.discard(release)
+                self._detached_tasks.discard(task)
+                self._pending_threads.discard(task)
+                self._renewers.discard(task)
+                self._release_tasks.discard(task)
+
+    async def wait_idle(self) -> None:
+        """Wait for every in-flight job task and background store call."""
+        while True:
+            active = self._active_tasks()
+            if not active:
+                break
+            await asyncio.gather(*active, return_exceptions=True)
+            await asyncio.sleep(0)
+            self._discard_finished(active)
+        await asyncio.sleep(0)
 
     async def run(self) -> None:
         try:
@@ -1357,24 +1549,41 @@ class PrReviewWorker:
         finally:
             await self._drain()
 
-    async def _drain(self) -> None:
+    async def _drain(self) -> bool:
+        self.drained = False
         grace = max(0.0, float(self.settings.shutdown_grace_seconds))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace
         if self._tasks:
             pending_tasks = set(self._tasks)
-            done, pending = await asyncio.wait(pending_tasks, timeout=grace)
+            remaining = max(0.0, deadline - loop.time())
+            done, pending = await asyncio.wait(pending_tasks, timeout=remaining)
             for task in done:
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     task.result()
             for task in pending:
                 task.cancel()
             if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-                await asyncio.sleep(0)
-        while self._release_tasks:
-            releases = list(self._release_tasks)
-            await asyncio.gather(*releases, return_exceptions=True)
-            for release in releases:
-                self._release_tasks.discard(release)
+                remaining = max(0.0, deadline - loop.time())
+                finished, _ = await asyncio.wait(pending, timeout=remaining)
+                for task in finished:
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        task.result()
+            await asyncio.sleep(0)
+            self._discard_finished(set(self._tasks))
+        while True:
+            active = self._active_tasks()
+            if not active:
+                break
+            remaining = max(0.0, deadline - loop.time())
+            if remaining <= 0:
+                break
+            await asyncio.wait(set(active), timeout=remaining)
+            await asyncio.sleep(0)
+            self._discard_finished(active)
+        await asyncio.sleep(0)
+        self.drained = not self._active_tasks()
+        return self.drained
 
 
 def start_pr_review_worker(
@@ -1394,20 +1603,30 @@ def start_pr_review_worker(
             "PR review worker enabled but router URL/token is not configured; "
             "it will not claim jobs")
     task = asyncio.create_task(worker.run(), name="pr-review-worker")
-    try:
-        state.wt_pr_review_worker = task
-    except Exception:
-        pass
+    task._pr_review_worker = worker  # type: ignore[attr-defined]
+    state.wt_pr_review_worker = task
     return task
 
 
-async def stop_pr_review_worker(task: asyncio.Task[Any] | None) -> None:
+async def stop_pr_review_worker(task: asyncio.Task[Any] | None) -> bool:
+    """Cancel the worker and return whether all background work drained."""
     if task is None:
-        return
+        return True
+    worker = getattr(task, "_pr_review_worker", None)
+    if worker is None:
+        logger.warning("PR review worker task is missing worker state; not drained")
+    current = asyncio.current_task()
+    cancelling_before = current.cancelling() if current is not None else 0
     task.cancel()
     try:
-        await task
+        await asyncio.shield(task)
     except asyncio.CancelledError:
-        pass
+        caller_cancelled = (
+            current is not None and current.cancelling() > cancelling_before)
+        if caller_cancelled or not task.cancelled():
+            raise
     except Exception as exc:
         logger.warning("PR review worker stopped with error: %s", exc)
+    if worker is None:
+        return False
+    return bool(getattr(worker, "drained", False))

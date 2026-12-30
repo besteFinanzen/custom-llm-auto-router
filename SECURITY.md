@@ -42,7 +42,11 @@ backup.
 - Automatic PR review GitHub tokens and webhook secrets are also write-only and
   encrypted with the same master key (env overrides
   `TRACKER_PR_REVIEW_GITHUB_TOKEN` and `TRACKER_PR_REVIEW_WEBHOOK_SECRET` take
-  precedence and need no master key). The API exposes only presence, source,
+  precedence and need no master key). Stored envelopes are origin-bound; the
+  GitHub token envelope is always bound to `https://api.github.com` even if
+  `TRACKER_PR_REVIEW_GITHUB_API_URL`/`GITHUB_API_URL` redirects API calls, so
+  GitHub Enterprise at another origin must use the env token override (which
+  bypasses stored-envelope decryption). The API exposes only presence, source,
   locked and stored-copy flags; clearing removes only the stored database copy,
   so an active environment override still applies. Without the master key,
   stored secrets are reported locked and must be re-entered; the API never
@@ -85,15 +89,18 @@ backup.
   delivery must carry a valid `X-Hub-Signature-256` for the project's webhook
   secret and a delivery ID, and the raw body is capped by
   `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` (default 5 MiB). Missing/locked secrets,
-  unknown/unparseable repositories, and missing/malformed/non-ASCII/invalid
-  signatures all return the same `401` response, so unknown repositories are no
-  longer an enumeration oracle; the specific reason is logged server-side. Keep
-  the reverse-proxy body limit at least that high, terminate TLS at the proxy,
-  and restrict the route to GitHub where practical. Archived projects, forks,
-  drafts and non-configured actions are ignored; the worker only posts
-  HTML-escaped `COMMENT` reviews (never approvals), preserves a hidden job marker
-  for idempotency, truncates without splitting HTML entities, and never stores
-  prompts, diffs or review bodies.
+  unknown/unparseable/oversized repositories (owner or repo segment over 100
+  characters), and missing/malformed/non-ASCII/invalid signatures all return the
+  same `401` response, so unknown repositories are no longer an enumeration
+  oracle; the specific reason is logged server-side, with malformed/oversized
+  names logged by length only and unknown valid repositories logged as
+  normalized names bounded by the 100-character segment caps. Keep the
+  reverse-proxy body limit at least that high,
+  terminate TLS at the proxy, and restrict the route to GitHub where practical.
+  Archived projects, forks, drafts and non-configured actions are ignored; the
+  worker only posts HTML-escaped `COMMENT` reviews (never approvals), preserves a
+  hidden job marker for idempotency, truncates without splitting HTML entities,
+  and never stores prompts, diffs or review bodies.
 - Set `TRACKER_ALLOWED_HOSTS` and `TRACKER_TRUSTED_PROXIES` when running behind a
   reverse proxy. Forwarded headers from untrusted peers are ignored. The login
   throttle keys on the resolved client address, so a misconfigured deployment
