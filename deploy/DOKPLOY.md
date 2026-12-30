@@ -35,9 +35,10 @@ Also configure the provider keys used by `catalog.yaml`, such as
 `AA_API_KEY` is optional for scheduled rank refreshes; rank/discovery snapshots
 are persisted separately.
 
-Provider keys can also be added in **Models → Providers** in the tracker. They
-are encrypted at rest and never returned by the API. To enable that flow, mount a
-master key outside `/data`:
+Provider keys can also be added in **Models → Providers** in the tracker, and
+per-project PR review GitHub tokens and webhook secrets in the project's **PR
+review** tab. They are encrypted at rest and never returned by the API. To enable
+those flows, mount a master key outside `/data`:
 
 1. Generate it once (do not commit it):
    `python -m worktracker.secrets_cli generate --path ./router_master_key`
@@ -48,16 +49,30 @@ master key outside `/data`:
    file. The image runs as uid `10001`; for a bind mount, `chown 10001:10001`
    the file (or use a Docker secret, which is world-readable by default).
 4. Do **not** put the master key in `/data` or PostgreSQL. Losing it makes stored
-   provider and SMTP passwords unrecoverable; re-enter them after mounting a new
-   one.
+   provider, SMTP and PR review secrets unrecoverable; re-enter them after
+   mounting a new one. Environment overrides
+   `TRACKER_PR_REVIEW_GITHUB_TOKEN` and `TRACKER_PR_REVIEW_WEBHOOK_SECRET` take
+   precedence over stored PR review secrets for every project and need no master
+   key.
 
-Set a public origin and proxy trust so CSRF checks and share links are stable:
+Set a public origin and proxy trust so CSRF checks, share links and the PR review
+webhook URL are stable:
 
 ```dotenv
 TRACKER_PUBLIC_URL=https://tracker.example.com
 TRACKER_ALLOWED_HOSTS=tracker.example.com
 TRACKER_TRUSTED_PROXIES=10.0.0.0/8
 ```
+
+For automatic GitHub PR review, GitHub must be able to reach the public webhook
+endpoint `https://<domain>/worktracker/api/webhooks/github` over HTTPS; the URL
+shown in the **PR review** tab is derived from `TRACKER_PUBLIC_URL`. The tracker
+caps the raw body at `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` (default `5242880`,
+5 MiB; minimum `1024`) and returns `413` above it, so raise the reverse-proxy
+request body limit (for example nginx `client_max_body_size` or the Traefik
+buffering middleware's `maxRequestBodyBytes`) to at least that value. Do not
+expose PR review webhook routes on a router-only app; GitHub sends signed
+deliveries only to the tracker.
 
 For a remote first boot, set `TRACKER_SETUP_TOKEN` or create
 `/data/setup_token` with mode `0600`; otherwise owner setup is loopback-only.
@@ -78,7 +93,12 @@ Mount a persistent volume at **`/data`** for cooldown/budget state, discovery an
 rank caches, titles, and the bounded recent-decision log. The image defaults
 `ROUTER_STATE_DIR=/data`. Usage history itself is in PostgreSQL, not the volume.
 Use a single application replica unless external coordination is added for the
-JSON routing state and background refresh jobs.
+JSON routing state and background refresh jobs. Automatic PR review jobs are
+lease-based (`FOR UPDATE SKIP LOCKED` plus lease renewal and stale-lease recovery
+with backoff, controlled by `TRACKER_PR_REVIEW_LEASE_SECONDS`, default 900), so
+the PR review worker itself can safely share its queue across multiple instances;
+`TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` (default 10) lets in-flight jobs
+finish on shutdown, and the rest of the app still assumes a single replica.
 
 Set the health-check path to **`/healthz`** on port `4141`. The container also
 declares a Docker `HEALTHCHECK`. TCP `PORT` can be changed if needed;
@@ -166,6 +186,14 @@ at creation. Use a `router`-scoped key as the OpenCode plugin's
 - Public project summaries: `https://<domain>/share/<token>` (revocable)
 - Health (includes tracker status): `https://<domain>/healthz`
 - WakaTime-compatible API for the official VS Code extension: `https://<domain>/api/v1`
+- Automatic PR review webhook: `https://<domain>/worktracker/api/webhooks/github`
+  (configure repositories per project in the **PR review** tab). In `APP_MODE=all`
+  the worker calls the local router at `http://127.0.0.1:${PORT:-4141}` by default
+  and authenticates with `TRACKER_PR_REVIEW_ROUTER_TOKEN` (falling back to
+  `ROUTER_API_KEY`/`ROUTER_TOKEN`). Set `TRACKER_PR_REVIEW_ROUTER_URL` and
+  `TRACKER_PR_REVIEW_ROUTER_TOKEN` only to point elsewhere; the worker runs by
+  default (`TRACKER_PR_REVIEW_WORKER_ENABLED=true`) and stored PR review secrets
+  need the master key described in section 2.
 
 If the domain sits behind Cloudflare, set **Caching → Browser Cache TTL** to
 *Respect Existing Headers*. Cloudflare otherwise rewrites the UI asset
@@ -181,7 +209,20 @@ scale or be secured independently.
 **Tracker application** (`APP_MODE=tracker`): mount `/data`, set
 `TRACKER_DATABASE_URL` and the four tokens, expose port `4141`. It serves
 `/worktracker`, `/api/v1` (WakaTime) and `/healthz`; it does **not** route model
-requests.
+requests. It also owns the PR review API, GitHub webhook and background worker,
+so it needs a router URL and token and a public origin for webhook deliveries:
+
+```dotenv
+TRACKER_PUBLIC_URL=https://tracker.example.com
+TRACKER_PR_REVIEW_ROUTER_URL=http://router.internal:4141
+TRACKER_PR_REVIEW_ROUTER_TOKEN=<router-scoped or admin token>
+```
+
+There is no default router URL in tracker mode, and the worker leaves jobs queued
+until both URL and token are configured (`TRACKER_PR_REVIEW_ROUTER_TOKEN` falls
+back to `ROUTER_API_KEY`/`ROUTER_TOKEN`). Point per-project GitHub webhooks at
+`https://<tracker-domain>/worktracker/api/webhooks/github`; the tracker's master
+key encrypts stored PR review secrets.
 
 **Router application** (`APP_MODE=router`): set `TRACKER_REMOTE_URL` to the
 tracker's private URL and reuse one of the tracker tokens as the bearer:
@@ -197,6 +238,16 @@ usage event to `<TRACKER_REMOTE_URL>/worktracker/api/usage` and evaluates budget
 via `<TRACKER_REMOTE_URL>/worktracker/api/budget/check`. If the tracker is
 unreachable the budget check **fails open** by default; set
 `TRACKER_BUDGET_FAIL_CLOSED=true` to block requests instead.
+
+In router mode the PR review worker never starts and the PR review API and
+webhook routes are not mounted. Keep `TRACKER_REMOTE_URL` pointed at the same
+tracker that owns PR review so the worker's `/v1/chat/completions` calls record
+usage and cost there like any other routed request. The tracker should call the
+router over a private address (for example `http://router.internal:4141`), and
+its webhook endpoint must be publicly reachable at
+`https://<tracker-domain>/worktracker/api/webhooks/github`. Multiple tracker
+replicas can share the PR review queue thanks to job leases, but keep one tracker
+replica unless other JSON/background state is coordinated.
 
 Catalog editing under **Settings → Models** (presets and routers, policy,
 blocklist, model overrides, providers and their budget caps) is stored in

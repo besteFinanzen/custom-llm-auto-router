@@ -15,6 +15,8 @@ from . import builtin_skills
 from .api import page, router, waka
 from .budgets import BudgetGate
 from .config import Settings
+from .pr_review import start_pr_review_worker, stop_pr_review_worker
+from .pr_review_api import router as pr_review_router
 from .refresh_scheduler import start_alerts
 from .security_headers import install_security_headers
 from .skills_api import router as skills_router
@@ -36,10 +38,11 @@ def create_tracker_app(settings: Settings | None = None,
                       if settings.database_url else None)
 
     alert_task: asyncio.Task | None = None
+    pr_review_task: asyncio.Task | None = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal alert_task
+        nonlocal alert_task, pr_review_task
         if not settings.trusted_proxies.strip() and settings.public_url.startswith("https://"):
             logging.getLogger("uvicorn.error").warning(
                 "TRACKER_PUBLIC_URL is https but TRACKER_TRUSTED_PROXIES is empty; "
@@ -58,9 +61,11 @@ def create_tracker_app(settings: Settings | None = None,
                 logging.getLogger("uvicorn.error").warning(
                     "builtin skills could not be seeded: %s", exc)
         alert_task = start_alerts(app)
+        pr_review_task = start_pr_review_worker(app)
         yield
         if alert_task:
             alert_task.cancel()
+        await stop_pr_review_worker(pr_review_task)
         if owns_store and app.state.wt_store is not None:
             app.state.wt_store.close()
 
@@ -81,6 +86,7 @@ def create_tracker_app(settings: Settings | None = None,
 
     app.include_router(page)
     app.include_router(router, prefix="/worktracker/api")
+    app.include_router(pr_review_router, prefix="/worktracker/api")
     app.include_router(skills_router, prefix="/worktracker/api")
     app.include_router(waka, prefix="/api/v1")
     app.include_router(skills_catalog)

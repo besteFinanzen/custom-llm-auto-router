@@ -132,3 +132,257 @@ test("feature slugs and budget labels mirror the server", async () => {
   assert.equal(lib.budgetTone(85, 80), "warn");
   assert.equal(lib.budgetTone(5, 80), "good");
 });
+
+test("PR review view helpers parse repositories and branches", async () => {
+  const view = await import(pathToFileURL(path.join(JS_DIR, "views/project.js")).href);
+  assert.deepEqual(view.githubRepoParts("https://github.com/Owner/Repo.git"),
+    {owner: "Owner", repo: "Repo"});
+  assert.deepEqual(view.githubRepoParts("git@github.com:owner/repo.git"),
+    {owner: "owner", repo: "repo"});
+  assert.deepEqual(view.githubRepoParts("github.com/owner/repo/"),
+    {owner: "owner", repo: "repo"});
+  assert.equal(view.githubRepoParts("https://gitlab.com/owner/repo"), null);
+  assert.equal(view.githubRepoParts("https://github.com/owner"), null);
+  assert.equal(view.githubRepoParts(""), null);
+  assert.deepEqual(view.parseBranchList(" main, release/*  main\nhotfix "),
+    ["main", "release/*", "hotfix"]);
+  assert.deepEqual(view.parseBranchList(""), []);
+  const lib = await import(pathToFileURL(path.join(JS_DIR, "lib.js")).href);
+  assert.equal(lib.projectPath("team/alpha", {tab: "review", range: "30d"}),
+    "/p?key=team%2Falpha&tab=review&range=30d");
+});
+
+test("PR review secret fields stay write-only and expose source state", async () => {
+  const view = await import(pathToFileURL(path.join(JS_DIR, "views/project.js")).href);
+  const env = view.reviewSecretState({
+    source: "env", has: true, locked: false,
+  }, {envName: "TRACKER_PR_REVIEW_GITHUB_TOKEN", fallback: "ghp_..."});
+  assert.equal(env.label, "Environment");
+  assert.equal(env.placeholder, "Using environment token (TRACKER_PR_REVIEW_GITHUB_TOKEN)");
+  assert.equal(env.canClear, false);
+  assert.equal(env.stored, false);
+
+  const envStored = view.reviewSecretState({
+    source: "env", has: true, locked: false, stored: true,
+  }, {envName: "TRACKER_PR_REVIEW_GITHUB_TOKEN", fallback: "ghp_..."});
+  assert.equal(envStored.label, "Environment");
+  assert.equal(envStored.placeholder,
+    "Using environment token (TRACKER_PR_REVIEW_GITHUB_TOKEN)");
+  assert.equal(envStored.stored, true);
+  assert.equal(envStored.canClear, true);
+
+  const saved = view.reviewSecretState({
+    source: "db", has: true, locked: false,
+  }, {fallback: "ghp_..."});
+  assert.equal(saved.label, "Database");
+  assert.equal(saved.placeholder, "Saved — leave blank to keep");
+  assert.equal(saved.stored, true);
+  assert.equal(saved.canClear, true);
+
+  const storedCleared = view.reviewSecretState({
+    source: "none", has: false, locked: false, stored: false,
+  }, {fallback: "ghp_..."});
+  assert.equal(storedCleared.stored, false);
+  assert.equal(storedCleared.canClear, false);
+
+  const locked = view.reviewSecretState({
+    source: "db", has: true, locked: true,
+  }, {fallback: "ghp_..."});
+  assert.equal(locked.placeholder, "Stored secret locked — re-enter to replace");
+
+  const unset = view.reviewSecretState({
+    source: "", has: false, locked: false,
+  }, {fallback: "ghp_..."});
+  assert.equal(unset.label, "Not set");
+  assert.equal(unset.placeholder, "ghp_...");
+  assert.equal(unset.canClear, false);
+});
+
+test("PR review payload sends only the selected mode and explicit secrets", async () => {
+  const view = await import(pathToFileURL(path.join(JS_DIR, "views/project.js")).href);
+  const base = {
+    enabled: true,
+    repo_remote: " github.com/owner/repo ",
+    trigger_actions: ["opened", "synchronize"],
+    base_branches: ["main"],
+    github_token: " ",
+    webhook_secret: "",
+    clear_github_token: false,
+    clear_webhook_secret: false,
+  };
+  assert.deepEqual(view.buildPrReviewPayload({
+    ...base, selection_kind: "model", model: " openai/gpt-5 ", job_profile: "review",
+  }), {
+    enabled: true,
+    repo_remote: "github.com/owner/repo",
+    trigger_actions: ["opened", "synchronize"],
+    base_branches: ["main"],
+    selection_kind: "model",
+    model: "openai/gpt-5",
+    job_profile: null,
+  });
+  assert.deepEqual(view.buildPrReviewPayload({
+    ...base, selection_kind: "job", model: "openai/gpt-5", job_profile: " review ",
+    github_token: "ghp_secret", clear_github_token: true, clear_webhook_secret: true,
+  }), {
+    enabled: true,
+    repo_remote: "github.com/owner/repo",
+    trigger_actions: ["opened", "synchronize"],
+    base_branches: ["main"],
+    selection_kind: "job",
+    model: null,
+    job_profile: "review",
+    github_token: "ghp_secret",
+    clear_webhook_secret: true,
+  });
+});
+
+function reviewConfig(overrides = {}) {
+  return {
+    enabled: true,
+    repo_remote: "github.com/owner/repo",
+    trigger_actions: ["opened", "synchronize"],
+    base_branches: ["main", "release/*"],
+    selection_kind: "model",
+    model: "openai/gpt-5",
+    job_profile: null,
+    presets: ["openai/gpt-5", "fast"],
+    jobs: ["review", "background"],
+    github_token_source: "db",
+    has_github_token: true,
+    github_token_locked: false,
+    github_token_stored: true,
+    webhook_secret_source: "none",
+    has_webhook_secret: false,
+    webhook_secret_locked: false,
+    webhook_secret_stored: false,
+    webhook_url: "https://router.example/worktracker/api/webhooks/github",
+    router_configured: true,
+    worker_enabled: true,
+    recent_jobs: [],
+    ...overrides,
+  };
+}
+
+const reviewProject = {
+  project: {repo_remote: "github.com/owner/repo", archived: false},
+};
+
+test("PR review clear control follows stored ciphertext, not env source", async () => {
+  const view = await import(pathToFileURL(path.join(JS_DIR, "views/project.js")).href);
+  const envStored = view.renderReviewConfig(reviewProject, reviewConfig({
+    github_token_source: "env",
+    has_github_token: true,
+    github_token_stored: true,
+    webhook_secret_source: "env",
+    has_webhook_secret: true,
+    webhook_secret_stored: true,
+  }));
+  assert.match(envStored, /Environment/);
+  assert.match(envStored, /stored in database/);
+  const tokenPlaceholder = 'placeholder="Using environment token ' +
+    '(TRACKER_PR_REVIEW_GITHUB_TOKEN)"';
+  assert.ok(envStored.includes(tokenPlaceholder));
+  assert.match(envStored, /id="review-clear-token"/);
+  assert.match(envStored, /id="review-clear-secret"/);
+  assert.match(envStored, /Clearing removes only the stored database copy/);
+
+  const envOnly = view.renderReviewConfig(reviewProject, reviewConfig({
+    github_token_source: "env",
+    has_github_token: true,
+    github_token_stored: false,
+    webhook_secret_source: "env",
+    has_webhook_secret: true,
+    webhook_secret_stored: false,
+  }));
+  assert.match(envOnly, /Environment/);
+  assert.doesNotMatch(envOnly, /stored in database/);
+  assert.doesNotMatch(envOnly, /id="review-clear-token"/);
+  assert.doesNotMatch(envOnly, /id="review-clear-secret"/);
+
+  const legacy = reviewConfig({github_token_source: "db", has_github_token: true});
+  delete legacy.github_token_stored;
+  const legacyMarkup = view.renderReviewConfig(reviewProject, legacy);
+  assert.match(legacyMarkup, /id="review-clear-token"/);
+});
+
+test("PR review fields are labelled and status regions are accessible", async () => {
+  const view = await import(pathToFileURL(path.join(JS_DIR, "views/project.js")).href);
+  const markup = view.renderReviewConfig(reviewProject, reviewConfig());
+  const ids = [
+    "review-webhook-url", "review-repo", "review-base-branches",
+    "review-job-profile", "review-model", "review-github-token", "review-webhook-secret",
+  ];
+  for (const id of ids) {
+    assert.match(markup, new RegExp(`for="${id}"`));
+  }
+  assert.match(markup, /id="review-actions-label">Trigger actions<\/label>/);
+  assert.match(markup, /aria-labelledby="review-actions-label"/);
+  assert.match(markup, /id="review-mode-label">Selection mode<\/label>/);
+  assert.match(markup, /aria-labelledby="review-mode-label"/);
+  assert.match(markup, /aria-pressed="true"/);
+  assert.match(markup, /aria-pressed="false"/);
+  assert.match(markup,
+    /id="review-test-status" role="status" aria-live="polite"/);
+
+  const ui = await import(pathToFileURL(path.join(JS_DIR, "ui.js")).href);
+  const field = ui.field("Name", '<input id="field-name">', "Hint", {forId: "field-name"});
+  assert.match(field, /<label for="field-name">Name<\/label>/);
+  assert.match(field, /<span class="hint">Hint<\/span>/);
+  assert.match(ui.field("Name", "<input>"), /<label>Name<\/label>/);
+});
+
+test("PR review render helpers escape dynamic values and secrets", async () => {
+  const view = await import(pathToFileURL(path.join(JS_DIR, "views/project.js")).href);
+  const payload = '"><img src=x onerror="alert(1)">';
+  const config = reviewConfig({
+    repo_remote: payload,
+    webhook_url: payload,
+    model: payload,
+    job_profile: payload,
+    presets: [payload],
+    jobs: [payload],
+    base_branches: [payload],
+    github_token_enc: "CIPHERTEXT_SHOULD_NOT_RENDER",
+  });
+  const markup = view.renderReviewConfig(reviewProject, config);
+  assert.ok(markup.includes("&lt;img src=x"));
+  assert.ok(!markup.includes("<img src=x"));
+  assert.ok(!markup.includes("CIPHERTEXT_SHOULD_NOT_RENDER"));
+
+  const status = view.reviewStatusHtml(false, payload);
+  assert.match(status, /pill bad/);
+  assert.ok(status.includes("&lt;img src=x"));
+  assert.ok(!status.includes("<img src=x"));
+  const ok = view.reviewStatusHtml(true, "Connected <ok>");
+  assert.match(ok, /pill good/);
+  assert.ok(ok.includes("Connected &lt;ok&gt;"));
+
+  const job = {
+    id: 'job"><img src=x onerror="alert(2)">',
+    repo_remote: "github.com/owner/repo",
+    pr_number: 12,
+    base_ref: payload,
+    head_ref: payload,
+    head_sha: payload,
+    trigger_action: payload,
+    status: payload,
+    attempts: 1,
+    max_attempts: 3,
+    model: payload,
+    job_profile: payload,
+    served_model: payload,
+    tokens_in: 10,
+    tokens_out: 5,
+    cost_usd: 0.01,
+    created_at: "2026-01-01T00:00:00Z",
+    error_code: payload,
+    error: payload,
+  };
+  const cells = view.renderReviewJobCells(job).join("");
+  assert.match(cells, /href="https:\/\/github\.com\/owner\/repo\/pull\/12"/);
+  assert.match(cells, /target="_blank"/);
+  assert.match(cells, /rel="noopener noreferrer"/);
+  assert.ok(cells.includes("&lt;img src=x"));
+  assert.ok(!cells.includes("<img src=x"));
+});

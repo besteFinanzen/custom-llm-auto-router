@@ -30,12 +30,22 @@ function fakeDom() {
       this.innerHTML = "";
       this.hidden = false;
       this.style = {};
+      this.listeners = {};
     }
 
     append(...nodes) { this.children.push(...nodes); }
     replaceChildren(...nodes) { this.children = nodes; }
+    contains(node) {
+      return node === this || this.children.some((child) => child === node
+        || (child instanceof FakeElement && child.contains(node)));
+    }
     setAttribute(name, value) { this.attributes[name] = String(value); }
-    addEventListener() {}
+    addEventListener(type, listener) {
+      (this.listeners[type] ||= []).push(listener);
+    }
+    removeEventListener(type, listener) {
+      this.listeners[type] = (this.listeners[type] || []).filter((item) => item !== listener);
+    }
     querySelector() { return new FakeElement(); }
     querySelectorAll() { return []; }
     focus() {}
@@ -45,6 +55,7 @@ function fakeDom() {
     ["inspector", new FakeElement("aside")],
     ["scrim", new FakeElement("div")],
   ]);
+  const listeners = {};
   const document = {
     body: new FakeElement("body"),
     activeElement: null,
@@ -55,9 +66,14 @@ function fakeDom() {
       return node;
     },
     getElementById: (id) => roots.get(id) || null,
-    addEventListener() {},
+    addEventListener(type, listener) {
+      (listeners[type] ||= []).push(listener);
+    },
+    removeEventListener(type, listener) {
+      listeners[type] = (listeners[type] || []).filter((item) => item !== listener);
+    },
   };
-  return { FakeNode, document, roots };
+  return { FakeNode, document, roots, listeners };
 }
 
 function findAll(root, predicate) {
@@ -250,6 +266,55 @@ test("modal renders untrusted strings as text and SafeHtml as escaped markup", (
     assert.equal(safeBody.innerHTML,
       '<p class="note">&lt;img src=x onerror=&quot;alert(1)&quot;&gt;</p>');
     assert.equal(safeBody.textContent, "");
+  } finally {
+    if (previous.Node === undefined) delete globalThis.Node;
+    else globalThis.Node = previous.Node;
+    if (previous.document === undefined) delete globalThis.document;
+    else globalThis.document = previous.document;
+  }
+});
+
+test("an action that opens a replacement modal keeps it mounted until it closes", async () => {
+  const { FakeNode, document, roots, listeners } = fakeDom();
+  const previous = { Node: globalThis.Node, document: globalThis.document };
+  globalThis.Node = FakeNode;
+  globalThis.document = document;
+  try {
+    let reloads = 0;
+    ui.modal({
+      title: "Create API key",
+      actions: [{
+        label: "Create",
+        class: "primary",
+        onClick: async () => {
+          ui.modal({
+            title: "Copy your key now",
+            body: lib.html`<input readonly value="wt_secret">`,
+            actions: [{ label: "Done" }],
+            onClose: () => { reloads += 1; },
+          });
+        },
+      }],
+    });
+    const outer = roots.get("modals").children[0].children[0];
+    const create = findAll(outer, (node) =>
+      node.tagName === "button" && node.className === "btn primary")[0];
+    await create.listeners.click[0]();
+
+    const current = roots.get("modals").children[0].children[0];
+    assert.notEqual(current, outer);
+    assert.equal(findAll(current, (node) => node.tagName === "h2")[0].textContent,
+      "Copy your key now");
+    const body = findAll(current, (node) => node.className === "modal-body")[0];
+    assert.match(body.innerHTML, /wt_secret/);
+    assert.equal((listeners.keydown || []).length, 1);
+
+    const done = findAll(current, (node) =>
+      node.tagName === "button" && node.className === "btn")[0];
+    await done.listeners.click[0]();
+    assert.equal(roots.get("modals").children.length, 0);
+    assert.equal(reloads, 1);
+    assert.equal((listeners.keydown || []).length, 0);
   } finally {
     if (previous.Node === undefined) delete globalThis.Node;
     else globalThis.Node = previous.Node;

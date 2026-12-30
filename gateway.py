@@ -65,6 +65,8 @@ from worktracker.budgets import BudgetGate, RemoteBudgetClient, free_only_payloa
 from worktracker.budgets import payload as budget_payload
 from worktracker.catalog_admin import catalog_digest, load_yaml
 from worktracker.config import Settings as WorktrackerSettings
+from worktracker.pr_review import start_pr_review_worker, stop_pr_review_worker
+from worktracker.pr_review_api import router as pr_review_router
 from worktracker.refresh_scheduler import start_alerts, start_scheduler
 from worktracker.router_admin import apply_sections
 from worktracker.secrets import SecretStore
@@ -400,6 +402,8 @@ class Runtime:
         self.models: dict[str, Model] = {}
         self.model_index = ModelIndex(self.models, self.catalog.presets, self.ranks)
         self.rate_events: dict[str, tuple[int, float]] = {}
+        self.discussion_pending: dict[str, dict[str, Any]] = {}
+        self.discussion_judge_turns: dict[str, dict[str, Any]] = {}
         self.bootstrap_cache: tuple[float, str, str, str] | None = None
         self.bootstrap_sent: dict[str, float] = {}
         self.tracker_error: str | None = None
@@ -633,7 +637,7 @@ class Runtime:
             preset=rec.get("preset") or "direct", model=model.id,
             session=rec.get("session"), kind=rec.get("kind"))
         event = {
-            "id": rec.get("request_id") or str(uuid.uuid4()),
+            "id": rec.get("event_id") or rec.get("request_id") or str(uuid.uuid4()),
             "ts": rec.get("ts"),
             "session": rec.get("session"),
             "project_id": rec.get("project_id"),
@@ -672,6 +676,16 @@ class Runtime:
                 "route_kind": rec.get("route_kind"),
                 "canonical_model": rec.get("canonical_model"),
                 "cost_source": rec.get("cost_source"),
+                # Discussion preset calls share the parent request id while each
+                # upstream call gets a unique event id; role/round metadata lets
+                # the tracker attribute cost without rewriting usage history.
+                "parent_request_id": rec.get("request_id"),
+                "discussion_role": rec.get("discussion_role"),
+                "discussion_round": rec.get("discussion_round"),
+                "discussion_participant": rec.get("discussion_participant"),
+                "discussion_preset": rec.get("discussion_preset"),
+                "discussion_tool_continuation": bool(
+                    rec.get("discussion_tool_continuation")),
             },
         }
         if self.worktracker:
@@ -1120,6 +1134,28 @@ def _apply_effort(rt: Runtime, model: Model, body: dict, rec: dict) -> None:
         body.pop("reasoning_effort", None)
 
 
+def _clamp_output(body: dict, rec: dict) -> None:
+    """Cap the upstream ``max_tokens`` to the fitted output reserve.
+
+    When routing fitted an oversized request by shrinking the output reserve
+    (``context.clamped``), the client's original ``max_tokens`` could still let
+    the model overflow the context window if the real prompt is bigger than the
+    estimate.  Rewriting it to the fitted reserve keeps the generation inside
+    the model's context; the change is recorded for the decision log.
+    """
+    ctx = rec.get("context") or {}
+    if not ctx.get("clamped"):
+        return
+    cap = int(ctx.get("output_reserve") or 0)
+    if cap <= 0:
+        return
+    for key in ("max_tokens", "max_completion_tokens"):
+        value = body.get(key)
+        if value is not None and int(value) > cap:
+            body[key] = cap
+            rec.setdefault("to_upstream", {})[key] = cap
+
+
 async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: dict, *,
                      explicit: bool = False) -> Response:
     """Send one upstream attempt.
@@ -1141,6 +1177,7 @@ async def proxy_call(rt: Runtime, model: Model, body: dict, stream: bool, rec: d
 
     upstream_body = dict(body)
     _apply_effort(rt, model, upstream_body, rec)
+    _clamp_output(upstream_body, rec)
     if stream and prov.stream_usage:
         options = dict(upstream_body.get("stream_options") or {})
         options["include_usage"] = True
@@ -1447,10 +1484,11 @@ def create_app(config_dir: pathlib.Path | None = None,
     rt = Runtime(config_dir, state_dir, mode)
     scheduler_task: asyncio.Task | None = None
     alert_task: asyncio.Task | None = None
+    pr_review_task: asyncio.Task | None = None
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        nonlocal scheduler_task, alert_task
+        nonlocal scheduler_task, alert_task, pr_review_task
         logging.getLogger("uvicorn.error").info("llm-auto-router: dashboard at %s", DASHBOARD_URL)
         # A catalog without curated models boots empty; discovery fills it here
         # so the first request can route instead of waiting for the daily run.
@@ -1466,10 +1504,12 @@ def create_app(config_dir: pathlib.Path | None = None,
         if mode == "all":
             scheduler_task = start_scheduler(app)
             alert_task = start_alerts(app)
+            pr_review_task = start_pr_review_worker(app)
         yield
         for task in (scheduler_task, alert_task):
             if task:
                 task.cancel()
+        await stop_pr_review_worker(pr_review_task)
         if rt.worktracker:
             rt.worktracker.close()
         if rt.tracker:
@@ -1493,6 +1533,7 @@ def create_app(config_dir: pathlib.Path | None = None,
     if mode == "all":
         app.include_router(worktracker_page)
         app.include_router(worktracker_router, prefix="/worktracker/api")
+        app.include_router(pr_review_router, prefix="/worktracker/api")
         app.include_router(worktracker_waka, prefix="/api/v1")
     if rt.worktracker is not None:
         app.include_router(skills_router, prefix="/worktracker/api")
@@ -1782,6 +1823,36 @@ def create_app(config_dir: pathlib.Path | None = None,
                     "provider is 'yes' or 'unknown' for trains_on_data; declare "
                     "trains_on_data: no on a provider or turn the policy off",
                     "no_training_data_policy")
+
+        if route_kind == "preset" and candidates:
+            active_name = str(rec.get("preset") or "")
+            active_preset = rt.catalog.presets.get(active_name) or {}
+            if str(active_preset.get("mode") or "").strip().lower() == "discussion":
+                import discussion as discussion_mod
+                try:
+                    response = await discussion_mod.handle_discussion(
+                        rt, body=body, rec=rec, stream=stream, preset_name=active_name,
+                        candidates=candidates,
+                        raw_config=active_preset.get("discussion"))
+                except discussion_mod.DiscussionError as exc:
+                    rec["error"] = exc.message
+                    rt.log_decision(rec)
+                    return discussion_mod._error(exc.status, exc.message, exc.typ)
+                except Exception as exc:
+                    rec["error"] = f"{type(exc).__name__}: {exc}"
+                    logging.getLogger("uvicorn.error").exception(
+                        "discussion request failed for preset %s", active_name)
+                    rt.log_decision(rec)
+                    return JSONResponse(
+                        status_code=503,
+                        content={"error": {
+                            "message": f"discussion failed: {rec['error']}",
+                            "type": "discussion_error",
+                            "code": "503",
+                        }})
+                if setup_headers:
+                    response.headers.update(setup_headers)
+                return response
 
         if not candidates:
             rec["error"] = "free-only budget" if free_only else "no candidates"

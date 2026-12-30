@@ -126,6 +126,13 @@ minimum (and escalate to a bigger preset when nothing fits). Set `context_tiers:
 to make every preset enforce its static `min_context`. Every preset uses the same
 tier table; only the fallback `min_context` differs.
 
+Finally, a request rejected only because the output reserve or safety headroom
+pushes prompt + reserve just past every eligible window is fitted automatically:
+the reserve is reduced to the room the largest window leaves (dropping the
+headroom only when necessary), and the upstream `max_tokens` is capped to the
+fitted reserve. Only a prompt that genuinely exceeds every eligible window
+returns `400 context_too_large`.
+
 ### Custom routers and model overrides
 
 In **Models → Presets & policy**, **Add router** creates a named preset. Each
@@ -146,6 +153,23 @@ nearest supported level, so a router set to `xhigh` still works on a model that
 only offers `low`/`medium`/`high`. Models that cannot reason never receive the
 parameter. A client-sent level — for example an OpenCode variant such as
 `router/coder#high` — overrides the router default and is mapped the same way.
+
+A router can also run as a **discussion** (`mode: discussion`,
+`discussion: {participants, rounds, judge: auto, show_thinking}`). Distinct
+canonical models answer in parallel in round 1, then critique and revise each
+other's answers for the remaining rounds, and the top-ranked eligible model is
+reserved as the judge to synthesize the final answer with the caller's original
+tools. Other providers of a participant's canonical model stay available as
+failover; the judge's canonical group is excluded from the debaters. The debate
+transcript streams as `reasoning_content` (or `message.reasoning_content` when
+not streaming) and is never stored server-side. When fewer distinct participant
+models remain than requested, a request with a `question` tool gets an in-chat
+`question` tool call poll and resumes on its tool result (short-lived,
+session+turn keyed); requests without that tool shrink to the available models
+with a minimum of two, and fewer than two returns a clear `discussion_short_pool`
+error. Each participant and judge call is recorded as its own usage event with a
+unique event id, shared parent request id and role/round metadata; the response
+metadata reports the participants, rounds, judge and total cost.
 
 Weights are irrelevant to an ordered router: when `candidates` is set, the list
 defines the order and weights never reorder it. They only seed **Load benchmark
@@ -301,7 +325,7 @@ number drills down:
 | `/` | Am I spending too much right now? Today vs daily budget, month-to-date vs target, projection, top spenders, attention list, live strip, heatmap and year calendar. |
 | `/live` | What is happening this minute? Request feed, active sessions, last-hour chart, per-session inspector and missing-project assignment. |
 | `/spend` | Where did the money go? Range and group-by controls (project, model, provider, kind, device, tool, branch, job, day), cumulative chart, project × model matrix, time split. |
-| `/projects`, `/p?key=…` | Per-project overview, individual Requests tab, commits, features and budgets, with daily/weekly/monthly chart buckets; read-only share links. |
+| `/projects`, `/p?key=…` | Per-project overview, individual Requests tab, commits, features, budgets and PR review, with daily/weekly/monthly chart buckets; read-only share links. |
 | `/models` | Usage, editable model inventory/overrides, one-click free models, provider onboarding, renameable custom ordered routers, presets/policy/blocklist, catalog editing and benchmarks. |
 | `/health` | Router health: model availability and first rejection reason, cooldown countdowns, provider balance/cap state, router status and the latest failed decisions. |
 | `/settings` | General, security, alerts, sharing, WakaTime backup import/export, API keys, jobs, attribution setup/unassigned-request correction and runtime/refresh. |
@@ -331,6 +355,16 @@ are encrypted with AES-256-GCM using a master key mounted outside `/data`
 `ROUTER_MASTER_KEY_FILE`); the API never returns the key. Changing a provider's
 base-URL origin clears the stored key. Native-only providers are marked
 unsupported — the gateway deliberately keeps one OpenAI-compatible proxy path.
+
+**Automatic PR review** — each project has a **PR review** tab (backed by the
+`/worktracker/api/pr-review` API) where you configure a GitHub repository, trigger
+actions, optional case-sensitive base-branch globs, a router model/preset or job
+profile, and write-only secrets. Signed GitHub `pull_request` webhooks at
+`/worktracker/api/webhooks/github` enqueue durable jobs; the worker calls the
+router with normal attribution and posts one `COMMENT` review, using a hidden
+marker for idempotency. Prompts, diffs and review bodies are never stored, and the
+router records token/cost usage. See
+[Automatic PR review](docs/worktracker.md#automatic-pr-review).
 
 Spend health is evaluated in one place and drives both the Home screen and email
 alerts: budgets past their warning line, budgets projected to exceed by period

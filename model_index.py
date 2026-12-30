@@ -391,6 +391,10 @@ class ModelIndex:
             pinned = [str(x).strip() for x in (preset_cfg.get("candidates") or [])
                       if str(x).strip()]
             router["on_no_match"] = str(preset_cfg.get("on_no_match") or "fallback")
+            discussion_mode = str(preset_cfg.get("mode") or "").strip().lower()
+            router["mode"] = discussion_mode or "standard"
+            if discussion_mode == "discussion":
+                router["discussion"] = dict(preset_cfg.get("discussion") or {})
             router["effort"] = str(preset_cfg.get("effort") or "") or None
             # A preset accepts every level: the gateway maps the requested one to
             # the nearest level the model it routes to supports. Clients build

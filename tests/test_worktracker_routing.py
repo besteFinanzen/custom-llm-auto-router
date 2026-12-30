@@ -177,6 +177,67 @@ def test_context_error_ignores_cooling_large_model(routing):
     assert largest_context(cat, ranks, cat.models)["context"] == 4_194_304
 
 
+def test_context_fit_shrinks_output_reserve_and_routes(routing):
+    """A request rejected only at the margin is served by reducing the reserve."""
+    cat, ranks, state = routing
+    cat.models["p1/free"].context = 60_000
+    cat.models["p2/small"].context = 8_000
+    cat.models["p1/paid"].context = 60_000  # still over low's cost ceiling
+    body = {"messages": [{"content": "a" * 200_000}], "max_tokens": 32_000}
+    requirement = context_requirement(cat.presets["low"], cat.policy, body)
+    assert requirement["prompt_tokens"] == 50032
+    # ceil(50032 * 1.1) + 32000 overflows every 60000 window.
+    assert requirement["required_context"] == 87_036
+
+    result = rank_for_request(cat, "low", ranks, state, cat.models, body)
+    assert [m.id for m in result["candidates"]] == ["p1/free"]
+    assert result["escalated"] is False
+    assert result["context"]["clamped"] is True
+    # headroom 1.1 kept; the reserve shrinks to fill the 60000 window.
+    assert result["context"]["headroom"] == 1.1
+    assert result["context"]["output_reserve"] == 4964
+    assert result["context"]["required_context"] == 60_000
+    assert result["context"]["requested_output_reserve"] == 32_000
+    assert result["context"]["requested_required_context"] == 87_036
+
+
+def test_context_fit_does_not_mask_prompt_larger_than_any_model(routing):
+    """The rescue only applies when the prompt itself fits a window."""
+    cat, ranks, state = routing
+    cat.models["p1/free"].context = 60_000
+    cat.models["p2/small"].context = 8_000
+    cat.models["p1/paid"].context = 60_000
+    body = {"messages": [{"content": "a" * 250_000}], "max_tokens": 32_000}
+    result = rank_for_request(cat, "low", ranks, state, cat.models, body)
+    assert not result["candidates"]
+    assert result["context"].get("clamped") is None
+    error = context_error(cat, ranks, "low", result["context"], cat.models)["error"]
+    assert error["code"] == "context_too_large"
+    assert error["largest_context"]["context"] == 60_000
+
+
+def test_context_fit_works_for_pinned_router_that_fails_closed(routing):
+    """Even a pinned on_no_match:error preset is rescued instead of a hard error."""
+    cat, ranks, state = routing
+    for model in cat.models.values():
+        model.context = 131_072
+    cat.presets["low"]["candidates"] = ["p1/free", "p2/small"]
+    cat.presets["low"]["on_no_match"] = "error"
+    body = {"messages": [{"content": "a" * 395_000}], "max_tokens": 32000}
+    requirement = context_requirement(cat.presets["low"], cat.policy, body)
+    # prompt ~98782; ceil(98782 * 1.1) + 32000 = 140661 > 131072
+    assert requirement["required_context"] == 140_661
+    assert requirement["prompt_tokens"] == 98_782
+
+    result = rank_for_request(cat, "low", ranks, state, cat.models, body)
+    assert result["candidates"]
+    assert result["candidates"][0].id == "p1/free"
+    assert result["escalated"] is False
+    assert result["context"]["clamped"] is True
+    assert result["context"]["required_context"] == 131_072
+    assert result["context"]["output_reserve"] == 22_411
+
+
 def test_job_validation_latency_success_and_fallback(routing):
     cat, ranks, state = routing
     profile = jobs.validate({

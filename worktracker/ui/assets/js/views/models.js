@@ -1278,6 +1278,18 @@ async function renderRouterPresets(host, ctx) {
         ${field("Require tools", `<input data-preset-field="require_tools" type="checkbox" ${preset.require_tools ? "checked" : ""}>`)}
         ${field("Reasoning effort", effortSelect(preset), "Nearest supported level is used per model.")}
       </div>
+      <div class="card pad" style="margin:8px 0;background:transparent">
+        <label class="row" style="gap:8px;margin-bottom:8px">
+          <input data-discussion-mode type="checkbox" ${preset.mode === "discussion" ? "checked" : ""}>
+          <span><strong>Discussion mode</strong> — distinct models debate in rounds, then the top-ranked model judges and answers.</span>
+        </label>
+        <div class="field-row" data-discussion-fields style="${preset.mode === "discussion" ? "" : "display:none"}">
+          ${field("Participants", `<input data-discussion-field="participants" type="number" min="2" value="${attr((preset.discussion || {}).participants ?? 3)}">`, "Distinct canonical models; min 2.")}
+          ${field("Rounds", `<input data-discussion-field="rounds" type="number" min="1" value="${attr((preset.discussion || {}).rounds ?? 2)}">`)}
+          ${field("Judge", `<input value="auto" disabled title="The top-ranked eligible model is reserved as judge">`)}
+          ${field("Show thinking", `<input data-discussion-field="show_thinking" type="checkbox" ${(preset.discussion || {}).show_thinking !== false ? "checked" : ""}>`, "Stream the debate transcript as reasoning content.")}
+        </div>
+      </div>
       <div class="row" style="gap:8px;flex-wrap:wrap;margin:4px 0 8px">
         <strong>Models</strong>
         <span class="muted" data-candidate-summary></span>
@@ -1329,6 +1341,24 @@ async function renderRouterPresets(host, ctx) {
           else delete preset.effort;
         } else if (input.value !== "") preset[input.dataset.presetField] = Number(input.value);
       });
+      const discussionMode = node.querySelector("[data-discussion-mode]");
+      if (discussionMode?.checked) {
+        const discussion = { ...(preset.discussion || {}), judge: "auto" };
+        node.querySelectorAll("[data-discussion-field]").forEach((input) => {
+          if (input.dataset.discussionField === "show_thinking") {
+            discussion.show_thinking = input.checked;
+          } else if (input.value !== "") {
+            discussion[input.dataset.discussionField] = Number(input.value);
+          }
+        });
+        if (!discussion.participants) discussion.participants = 3;
+        if (!discussion.rounds) discussion.rounds = 2;
+        preset.mode = "discussion";
+        preset.discussion = discussion;
+      } else {
+        delete preset.mode;
+        delete preset.discussion;
+      }
       presets[name] = preset;
     });
   };
@@ -1382,6 +1412,11 @@ async function renderRouterPresets(host, ctx) {
 
   const bindCard = (node) => {
     const name = node.dataset.preset;
+    const modeToggle = node.querySelector("[data-discussion-mode]");
+    modeToggle?.addEventListener("change", () => {
+      const fields = node.querySelector("[data-discussion-fields]");
+      if (fields) fields.style.display = modeToggle.checked ? "" : "none";
+    });
     node.querySelector("[data-add-candidates]")?.addEventListener("click", () => openAddModels(name));
     node.querySelector("[data-benchmark-select]")?.addEventListener("change", (event) => {
       benchmarkSelection[name] = event.target.value;
