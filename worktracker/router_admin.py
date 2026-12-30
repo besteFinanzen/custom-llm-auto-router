@@ -50,11 +50,11 @@ _BALANCE_TYPES = ("none", "budget", "rate_only", "openrouter", "deepseek")
 _BALANCE_FIELDS: dict[str, tuple[str, ...]] = {
     "none": (),
     "budget": ("daily_tokens", "daily_cost_usd"),
-    "rate_only": ("daily_requests",),
+    "rate_only": ("daily_requests", "hourly_requests"),
     "openrouter": (),
     "deepseek": ("min_balance",),
 }
-_BALANCE_INT = {"daily_tokens", "daily_requests"}
+_BALANCE_INT = {"daily_tokens", "daily_requests", "hourly_requests"}
 
 
 def _number(value: Any, field: str, *, minimum: float | None = None) -> float:

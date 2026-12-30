@@ -104,6 +104,7 @@ providers:
     balance:
       type: rate_only
       daily_requests: 800        # documented free tier: 1/s, 400/h, 800/day
+      hourly_requests: 400       # rolling 60-minute window; both caps are enforced
 
   opencode:
     enabled: true

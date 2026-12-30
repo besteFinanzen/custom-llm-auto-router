@@ -59,7 +59,7 @@ def test_balance_none_clears_cap():
 def test_budget_keeps_only_its_own_fields():
     result = validate_provider_balance({
         "type": "Budget", "daily_tokens": "120000000", "daily_cost_usd": "2.5",
-        "daily_requests": 9, "junk": 1,
+        "daily_requests": 9, "hourly_requests": 7, "junk": 1,
     })
     assert result == {"type": "budget", "daily_tokens": 120000000, "daily_cost_usd": 2.5}
 
@@ -68,6 +68,20 @@ def test_rate_only_uses_integer_requests():
     assert validate_provider_balance(
         {"type": "rate_only", "daily_requests": "50.7"}) == {
         "type": "rate_only", "daily_requests": 50}
+
+
+def test_rate_only_keeps_hourly_request_cap():
+    result = validate_provider_balance({
+        "type": "rate_only", "daily_requests": "800", "hourly_requests": "400",
+        "daily_tokens": 1,
+    })
+    assert result == {"type": "rate_only", "daily_requests": 800, "hourly_requests": 400}
+
+
+def test_rate_only_rejects_negative_hourly_cap():
+    with pytest.raises(CatalogAdminError):
+        validate_provider_balance(
+            {"type": "rate_only", "hourly_requests": -1})
 
 
 @pytest.mark.parametrize("value", [

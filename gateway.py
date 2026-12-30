@@ -1961,6 +1961,7 @@ def create_app(config_dir: pathlib.Path | None = None,
             providers[pid] = {
                 "enabled": p.enabled,
                 "today": u,
+                "last_60m": rt.state.usage_hourly(pid),
                 "total": (rt.state.data.get("totals") or {}).get(pid, {}),
                 "balance": rt.state.balance_any(pid),
             }
