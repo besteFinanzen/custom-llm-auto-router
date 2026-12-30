@@ -56,8 +56,12 @@ def create_tracker_app(settings: Settings | None = None,
         yield
         if alert_task:
             alert_task.cancel()
-        await stop_pr_review_worker(pr_review_task)
-        if owns_store and app.state.wt_store is not None:
+        drained = await stop_pr_review_worker(pr_review_task)
+        if not drained:
+            logging.getLogger("uvicorn.error").warning(
+                "PR review worker did not drain within the shutdown grace period; "
+                "leaving the tracker store open for its background thread")
+        if owns_store and app.state.wt_store is not None and drained:
             app.state.wt_store.close()
 
     app = FastAPI(title="NikTrack", version="2.0.0", lifespan=lifespan,

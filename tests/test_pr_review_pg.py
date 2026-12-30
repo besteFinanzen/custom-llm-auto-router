@@ -691,6 +691,15 @@ def test_pg_secret_locked_failure_and_api_retry(store, master_key, tmp_path, mon
 
     # Another project's failed job is not retryable through this project's key.
     store.resolve_project(OTHER, root="/repo/other")
+    store.upsert_pr_review_config(OTHER, {
+        "enabled": True,
+        "repo_remote": "github.com/acme/other",
+        "trigger_actions": list(DEFAULT_ACTIONS),
+        "base_branches": [],
+        "selection_kind": "model",
+        "model": "fake/model",
+        "job_profile": None,
+    })
     other_job, outcome = store.enqueue_pr_review_job(job={
         "project_key": OTHER, "repo_remote": "github.com/acme/other",
         "pr_number": 7, "head_sha": "9" * 40, "trigger_action": "opened",

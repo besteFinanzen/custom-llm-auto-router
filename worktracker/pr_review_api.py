@@ -284,6 +284,9 @@ async def retry_pr_review_job(request: Request, job_id: str,
     if project.get("archived"):
         raise HTTPException(
             409, "archived project: restore it before retrying PR review jobs")
+    config = await _run(store.get_pr_review_config, project["key"])
+    if not config or not config.get("enabled"):
+        raise HTTPException(409, "PR review is disabled for this project")
     job = await _run(_find_job, store, job_id)
     if job is None or job.get("project_key") != project["key"]:
         raise HTTPException(404, "PR review job not found for this project")

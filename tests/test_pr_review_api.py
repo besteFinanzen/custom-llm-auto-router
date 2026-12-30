@@ -5,9 +5,11 @@ instead of PostgreSQL.  Stored behaviour lives in ``test_pr_review_pg.py``.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import pathlib
 import uuid
 
@@ -468,6 +470,7 @@ def test_put_pr_review_validates_inputs(tmp_path, master_key):
         ({"enabled": "yes"}, "enabled"),
         ({"repo_remote": ""}, "repo_remote"),
         ({"repo_remote": "https://gitlab.com/acme/demo"}, "github.com"),
+        ({"repo_remote": f"{'a' * 101}/demo"}, "at most 100"),
         ({"repo_remote": 42}, "repo_remote"),
         ({"trigger_actions": "opened"}, "trigger_actions"),
         ({"trigger_actions": ["opened", "edited"]}, "edited"),
@@ -747,6 +750,12 @@ def test_list_pr_review_jobs_returns_safe_fields_and_clamps_limit(tmp_path):
 
 def test_retry_pr_review_job_checks_ownership_status_and_auth(tmp_path):
     store = FakeApiStore()
+    store.configs[PROJECT] = {
+        "project_key": PROJECT, "enabled": True, "repo_remote": REPO,
+        "trigger_actions": list(DEFAULT_ACTIONS), "base_branches": [],
+        "selection_kind": "job", "job_profile": "review", "model": None,
+        "github_token_enc": None, "webhook_secret_enc": None,
+    }
     failed = _job_row("11111111-1111-1111-1111-111111111111", status="failed",
                       attempts=3, error_code="github_unavailable", error="down")
     other = _job_row("22222222-2222-2222-2222-222222222222", project_key=OTHER,
@@ -783,6 +792,28 @@ def test_retry_pr_review_job_checks_ownership_status_and_auth(tmp_path):
     assert job["attempts"] == 0
     assert job["error_code"] is None and job["error"] is None
     assert "worker_id" not in job
+
+    # Disabled or missing configuration cannot retry into a skipped job.
+    failed["status"] = "failed"
+    store.configs[PROJECT]["enabled"] = False
+    disabled = _request(app, "POST", url, params={"key": PROJECT}, headers=_auth())
+    assert disabled.status_code == 409
+    assert "disabled" in disabled.json()["detail"]
+    assert failed["status"] == "failed"
+
+    del store.configs[PROJECT]
+    missing_config = _request(
+        app, "POST", url, params={"key": PROJECT}, headers=_auth())
+    assert missing_config.status_code == 409
+    assert "disabled" in missing_config.json()["detail"]
+    assert failed["status"] == "failed"
+
+    store.configs[PROJECT] = {
+        "project_key": PROJECT, "enabled": True, "repo_remote": REPO,
+        "trigger_actions": list(DEFAULT_ACTIONS), "base_branches": [],
+        "selection_kind": "job", "job_profile": "review", "model": None,
+        "github_token_enc": None, "webhook_secret_enc": None,
+    }
 
     # Lost race between lookup and update is a conflict.
     store.retry_override = None
@@ -994,6 +1025,7 @@ def test_tracker_app_worker_starts_and_stops_once(tmp_path, monkeypatch):
 
     async def fake_stop(task):
         stopped.append(task)
+        return True
 
     monkeypatch.setattr(tracker_app, "start_pr_review_worker", fake_start)
     monkeypatch.setattr(tracker_app, "stop_pr_review_worker", fake_stop)
@@ -1012,6 +1044,175 @@ def test_tracker_app_worker_starts_and_stops_once(tmp_path, monkeypatch):
     assert stopped == [sentinel]
 
 
+def test_tracker_app_lifespan_store_close_fails_safe(tmp_path, monkeypatch, caplog):
+    _write_jobs(tmp_path)
+    monkeypatch.setenv("TRACKER_ALERTS_ENABLED", "0")
+    sentinel = _FakeTask("pr-review")
+
+    def fake_start(app):
+        return sentinel
+
+    monkeypatch.setattr(tracker_app, "start_pr_review_worker", fake_start)
+
+    async def enter_lifespan(app):
+        async with app.router.lifespan_context(app):
+            pass
+
+    for drained in (False, True):
+        class OwnedStore:
+            def __init__(self):
+                self.closed = False
+                self.seeded = []
+
+            def skill_seed_builtin(self, skill_id, files, **kwargs):
+                self.seeded.append(skill_id)
+                return {"id": skill_id}
+
+            def close(self):
+                self.closed = True
+
+        owned = OwnedStore()
+
+        async def fake_stop(task, drained=drained):
+            return drained
+
+        monkeypatch.setattr(
+            tracker_app, "TrackerStore",
+            lambda url, settings, owned=owned: owned)
+        monkeypatch.setattr(tracker_app, "stop_pr_review_worker", fake_stop)
+        app = tracker_app.create_tracker_app(
+            _settings(database_url="postgresql://user:pass@localhost/db"),
+            store=None, config_dir=tmp_path, state_dir=tmp_path)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            run(enter_lifespan(app))
+        assert owned.closed is drained
+        if drained:
+            assert "did not drain" not in caplog.text
+        else:
+            assert "did not drain" in caplog.text
+
+
+def test_gateway_lifespan_closes_usage_but_fails_safe_on_worktracker(
+        tmp_path, monkeypatch, caplog):
+    import gateway
+
+    monkeypatch.setenv("TRACKER_ALERTS_ENABLED", "0")
+    monkeypatch.setenv("TRACKER_REFRESH_ENABLED", "0")
+    monkeypatch.setenv("APP_MODE", "all")
+    for name in ("DATABASE_URL", "TRACKER_DATABASE_URL", "ROUTER_DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+    class FakeWorktracker:
+        def __init__(self):
+            self.closed = False
+
+        def skill_seed_builtin(self, skill_id, files, **kwargs):
+            return {"id": skill_id}
+
+        def close(self):
+            self.closed = True
+
+    class FakeUsage:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def fake_start(app):
+        return _FakeTask("pr-review")
+
+    monkeypatch.setattr(gateway, "start_pr_review_worker", fake_start)
+
+    async def enter_lifespan(app):
+        async with app.router.lifespan_context(app):
+            pass
+
+    for drained in (False, True):
+        all_dir = tmp_path / f"all-{drained}"
+        all_dir.mkdir()
+        write_catalog(all_dir, "http://127.0.0.1:9")
+
+        async def fake_stop(task, drained=drained):
+            return drained
+
+        monkeypatch.setattr(gateway, "stop_pr_review_worker", fake_stop)
+        app = gateway.create_app(all_dir, all_dir / "state")
+        runtime = app.state.wt_runtime
+        worktracker = FakeWorktracker()
+        usage = FakeUsage()
+        runtime.worktracker = worktracker
+        runtime.tracker = usage
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="uvicorn.error"):
+            run(enter_lifespan(app))
+        assert worktracker.closed is drained
+        assert usage.closed is True
+        if drained:
+            assert "did not drain" not in caplog.text
+        else:
+            assert "did not drain" in caplog.text
+
+
+def test_gateway_lifespan_closes_independent_stores_on_cancel(
+        tmp_path, monkeypatch, caplog):
+    import gateway
+
+    monkeypatch.setenv("TRACKER_ALERTS_ENABLED", "0")
+    monkeypatch.setenv("TRACKER_REFRESH_ENABLED", "0")
+    monkeypatch.setenv("APP_MODE", "all")
+    for name in ("DATABASE_URL", "TRACKER_DATABASE_URL", "ROUTER_DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+
+    class FakeWorktracker:
+        def __init__(self):
+            self.closed = False
+
+        def skill_seed_builtin(self, skill_id, files, **kwargs):
+            return {"id": skill_id}
+
+        def close(self):
+            self.closed = True
+
+    class FakeUsage:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setattr(
+        gateway, "start_pr_review_worker", lambda app: _FakeTask("pr-review"))
+
+    async def cancelled_stop(task):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(gateway, "stop_pr_review_worker", cancelled_stop)
+    all_dir = tmp_path / "all-cancel"
+    all_dir.mkdir()
+    write_catalog(all_dir, "http://127.0.0.1:9")
+    app = gateway.create_app(all_dir, all_dir / "state")
+    runtime = app.state.wt_runtime
+    worktracker = FakeWorktracker()
+    usage = FakeUsage()
+    runtime.worktracker = worktracker
+    runtime.tracker = usage
+
+    async def enter_lifespan(app):
+        async with app.router.lifespan_context(app):
+            pass
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="uvicorn.error"), \
+            pytest.raises(asyncio.CancelledError):
+        run(enter_lifespan(app))
+    assert worktracker.closed is False
+    assert usage.closed is True
+    assert runtime.client.is_closed is True
+    assert "did not drain" in caplog.text
+
+
 def test_gateway_mounts_pr_review_only_in_all_mode(tmp_path, monkeypatch):
     import gateway
 
@@ -1025,6 +1226,7 @@ def test_gateway_mounts_pr_review_only_in_all_mode(tmp_path, monkeypatch):
 
     async def fake_stop(task):
         events.append(("stop", task))
+        return True
 
     monkeypatch.setattr(gateway, "start_pr_review_worker", fake_start)
     monkeypatch.setattr(gateway, "stop_pr_review_worker", fake_stop)

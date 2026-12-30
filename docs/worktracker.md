@@ -339,7 +339,7 @@ database copy exists. Fields:
 | Field | Meaning |
 | --- | --- |
 | Enable automatic PR review | When off, webhook deliveries are ignored (`disabled`) and queued jobs for the project are superseded. |
-| Repository | GitHub remote; accepts `github.com/owner/repo`, full URLs or `git@github.com:owner/repo.git`. Stored normalized with lowercased owner/repo as `github.com/owner/repo`; matching/lookup is case-insensitive and a repository can be configured for only one project. |
+| Repository | GitHub remote; accepts `github.com/owner/repo`, full URLs or `git@github.com:owner/repo.git`. Stored normalized with lowercased owner/repo as `github.com/owner/repo`, each segment capped at 100 characters; matching/lookup is case-insensitive and a repository can be configured for only one project. |
 | Trigger actions | Subset of `opened`, `reopened`, `synchronize`, `ready_for_review` (default: all four; at least one is required when enabled). |
 | Base branches | Comma/space/newline separated glob patterns matched case-sensitively against the PR base branch with Python `fnmatchcase` (`*` and `?`, e.g. `release/*`); empty means any base branch. |
 | Selection mode | `model` (a router preset or any model id the router accepts) or `job` (an enabled job profile). |
@@ -349,8 +349,10 @@ database copy exists. Fields:
 `PUT` rejects unknown fields and `*_enc` envelopes, validates `repo_remote`
 case-insensitive uniqueness, and refuses archived projects (409). GitHub token
 and webhook secret are encrypted at rest with AES-256-GCM using the router
-master key and bound to their GitHub origin. The API never returns ciphertext or
-plaintext: responses expose only `has_github_token`, `github_token_stored`,
+master key and bound to their GitHub origin; the stored GitHub token envelope is
+always bound to `https://api.github.com` regardless of project moves or API URL
+overrides. The API never returns ciphertext or plaintext: responses expose only
+`has_github_token`, `github_token_stored`,
 `github_token_source` (`env`/`db`/`none`), `github_token_locked` (and the same
 for `webhook_secret`), plus `webhook_url`, `presets`, `jobs`, `recent_jobs`,
 `router_configured` and `worker_enabled`. `github_token_stored` /
@@ -365,9 +367,17 @@ Environment overrides are global and take precedence over stored values for
 every project:
 
 - `TRACKER_PR_REVIEW_GITHUB_TOKEN` — GitHub API token (stored envelopes are
-  bound to `https://api.github.com`).
+  bound to `https://api.github.com`). The environment value bypasses stored
+  envelope decryption and is used for every project.
 - `TRACKER_PR_REVIEW_WEBHOOK_SECRET` — webhook HMAC secret (stored envelopes
   are bound to `https://github.com`).
+
+`TRACKER_PR_REVIEW_GITHUB_API_URL` (falling back to `GITHUB_API_URL`, default
+`https://api.github.com`) redirects GitHub REST API calls — for example to a
+test stub, trusted proxy or compatible endpoint — but does not change the stored
+token envelope's `https://api.github.com` binding. GitHub Enterprise on another
+origin is therefore unsupported for UI-stored tokens: use the environment
+override `TRACKER_PR_REVIEW_GITHUB_TOKEN` instead.
 
 **Test connection** uses the saved configuration and token to validate the
 config and call GitHub `GET /repos/{owner}/{repo}`; save changes first. It
@@ -396,14 +406,18 @@ Point a GitHub repository webhook at the URL shown in the tab:
 The route has no API-token dependency; it verifies the HMAC signature and caps
 the body at `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` (default 5 MiB = 5,242,880
 bytes; returns 413 above it). `X-GitHub-Delivery` is required (400). Unknown,
-unparseable or missing repository, missing or locked secret, and
+unparseable, oversized (owner or repo segment over 100 characters) or missing
+repository, missing or locked secret, and
 missing/malformed/non-ASCII/invalid signature all return the same `401`
 `{"detail":"invalid webhook signature"}`; the specific reason (`unknown_repo`,
-`locked`, `missing`, etc.) is logged server-side. Status codes and behaviour:
+`locked`, `missing`, etc.) is logged server-side: malformed or oversized names
+are logged by length only (the name is omitted), while unknown valid
+repositories are logged as normalized names bounded by the 100-character
+owner/repo segment caps. Status codes and behaviour:
 
 | Delivery | Result |
 | --- | --- |
-| Unknown/unparseable/missing repository, missing/locked secret or missing/malformed/non-ASCII/invalid `X-Hub-Signature-256` | `401` `{"detail":"invalid webhook signature"}` (reason logged server-side; unknown repositories are not distinguishable, avoiding enumeration) |
+| Unknown/unparseable/oversized/missing repository, missing/locked secret or missing/malformed/non-ASCII/invalid `X-Hub-Signature-256` | `401` `{"detail":"invalid webhook signature"}` (reason logged server-side: malformed/oversized names by length only, unknown valid repositories as bounded normalized names; unknown repositories are not distinguishable, avoiding enumeration) |
 | Missing/archived project, unsupported event/action, draft, fork or base-branch mismatch | `202` `ignored` with a reason (`unknown_project`, `archived_project`, `unsupported_event`, `unsupported_action`, `draft`, `fork`, `base_branch`, `disabled`, …) |
 | `X-GitHub-Event: ping` (after signature check) | `200` `{"status":"pong"}` |
 | `pull_request` action in the configured trigger actions, open non-draft non-fork PR | `202` `{"status":"queued","job_id":…}` |
@@ -434,10 +448,21 @@ and retryable failures back off up to `TRACKER_PR_REVIEW_MAX_ATTEMPTS` using
 HTTP 429 (`router_rate_limited`) and GitHub 429 or rate-limit 403
 (`github_rate_limited`) are retryable and honor `Retry-After` /
 `x-ratelimit-reset`. Claiming uses `FOR UPDATE SKIP LOCKED` and leases, so
-multiple instances can share the queue; if a claimed task is cancelled before
-work starts, its orphaned claim is released back to `queued`. On shutdown
-in-flight jobs get `TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` (default 10) to
-finish before cancellation. Failed jobs can be retried from the UI or API with
+multiple instances can share the queue. If a claimed task is cancelled before
+work starts, its orphaned claim is released back to `queued`. If cancellation
+happens during a running job, the detached thread keeps lease renewal alive
+until it finishes and then attempts claim release best-effort (a safe no-op if
+the job already reached a terminal state). On shutdown, the worker tracks all
+store-executor threads (stale recovery, lease renewal, claimed jobs and claim
+releases) and waits for them up to
+`TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` (default 10); on grace expiry or
+caller cancellation it stops waiting, cancels pending job tasks, and
+`stop_pr_review_worker` reports not drained, while detached threads and lease
+renewals continue and stale-lease recovery remains the safety net. Lifespans
+still close the independent usage tracker and HTTP client on cancellation, skip
+closing the tracker store unless drained, and re-raise shutdown cancellation
+instead of reporting drained.
+Failed jobs can be retried from the UI or API with
 a fresh attempt budget; succeeded/skipped/superseded jobs cannot be retried.
 Requeued and retried job rows reset per-attempt metrics (`served_model`,
 `tokens_in`, `tokens_out`, `cost_usd`, `github_review_id`) because the row
@@ -502,7 +527,7 @@ for changes and retries.
 | `PUT /worktracker/api/pr-review?key=…` | `admin` | Save config and/or secrets (write-only; `409` archived project) |
 | `POST /worktracker/api/pr-review/test?key=…` | `admin` | Test GitHub connection with saved config |
 | `GET /worktracker/api/pr-review/jobs?key=…&limit=` | `read` | Recent jobs, newest first (`limit` 1–200, default 25) |
-| `POST /worktracker/api/pr-review/jobs/{job_id}/retry?key=…` | `admin` | Requeue a `failed` job with fresh attempts (`404` unknown/foreign job, `409` not failed or archived project) |
+| `POST /worktracker/api/pr-review/jobs/{job_id}/retry?key=…` | `admin` | Requeue a `failed` job with fresh attempts (`404` unknown/foreign job, `409` archived project, missing/disabled PR review config, or job not failed) |
 | `POST /worktracker/api/webhooks/github` | HMAC | GitHub webhook ingestion (no API token; `X-Hub-Signature-256` verified) |
 
 ### Environment variables
@@ -516,7 +541,7 @@ for changes and retries.
 | `TRACKER_PR_REVIEW_MAX_ATTEMPTS` | `3` |
 | `TRACKER_PR_REVIEW_BACKOFF_SECONDS` | `30` |
 | `TRACKER_PR_REVIEW_MAX_BACKOFF_SECONDS` | `3600` |
-| `TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` | `10` (in-flight jobs finish before cancellation) |
+| `TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` | `10` (worker waits this long for tracked store-executor threads; on grace expiry/caller cancellation it stops waiting, cancels pending job tasks and reports not drained; detached work continues) |
 | `TRACKER_PR_REVIEW_LLM_TIMEOUT_SECONDS` | `120` |
 | `TRACKER_PR_REVIEW_GITHUB_TIMEOUT_SECONDS` | `20` |
 | `TRACKER_PR_REVIEW_MAX_FILES` | `100` |
@@ -525,8 +550,8 @@ for changes and retries.
 | `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` | `5242880` (minimum 1024) |
 | `TRACKER_PR_REVIEW_ROUTER_URL` | fallback `ROUTER_URL`; in `all` mode defaults to `http://127.0.0.1:${PORT:-4141}`; must be set in `tracker` mode |
 | `TRACKER_PR_REVIEW_ROUTER_TOKEN` | fallbacks `ROUTER_API_KEY`, `ROUTER_TOKEN` |
-| `TRACKER_PR_REVIEW_GITHUB_API_URL` | fallback `GITHUB_API_URL`; default `https://api.github.com` |
-| `TRACKER_PR_REVIEW_GITHUB_TOKEN` | optional env override for the stored GitHub token |
+| `TRACKER_PR_REVIEW_GITHUB_API_URL` | fallback `GITHUB_API_URL`; default `https://api.github.com`; redirects API calls only, not stored-secret binding |
+| `TRACKER_PR_REVIEW_GITHUB_TOKEN` | optional global env override; bypasses stored envelope decryption (required for GitHub Enterprise at another origin) |
 | `TRACKER_PR_REVIEW_WEBHOOK_SECRET` | optional env override for the stored webhook secret |
 | `TRACKER_PUBLIC_URL` | public base used to display/copy the webhook URL |
 | `ROUTER_MASTER_KEY_FILE` / `CREDENTIALS_DIRECTORY` | master-key location (also `/run/secrets/router_master_key`, `/etc/llm-auto-router/master.key`) |
