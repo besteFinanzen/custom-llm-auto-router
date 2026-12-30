@@ -1065,6 +1065,31 @@ def test_jobs_and_refresh_endpoints_still_work(api):
     assert run(client.get("/worktracker/api/rejected", headers=headers)).status_code == 200
 
 
+def test_tracker_mode_lists_and_validates_free_coding_router_jobs(api):
+    """Split APP_MODE=tracker must not drop free-coding-router from the preset
+    set: jobs referencing it validate, list, and reach preview (which then needs
+    the router runtime and answers 503, not a 4xx validation error)."""
+    _store, client, _app = api
+    headers = {"authorization": "Bearer admin"}
+    listed = run(client.get("/worktracker/api/jobs", headers=headers)).json()
+    assert "free-coding-router" in listed["presets"]
+    saved = run(client.put("/worktracker/api/jobs/free-review", headers=headers,
+                           json={"base_preset": "free-coding-router",
+                                 "max_cost": 0.0}))
+    assert saved.status_code == 200
+    again = run(client.get("/worktracker/api/jobs", headers=headers)).json()
+    assert any(job["name"] == "free-review"
+               and job["base_preset"] == "free-coding-router"
+               for job in again["jobs"])
+    preview = run(client.post("/worktracker/api/jobs/preview", headers=headers,
+                              json={"name": "free-review",
+                                    "base_preset": "free-coding-router",
+                                    "max_cost": 0.0}))
+    assert preview.status_code == 503  # payload accepted; runtime missing
+    assert run(client.delete("/worktracker/api/jobs/free-review",
+                             headers=headers)).status_code == 200
+
+
 def test_merge_multiple_projects_moves_all_references(store):
     source_a = "path:/repo/merge-a"
     source_b = "path:/repo/merge-b"

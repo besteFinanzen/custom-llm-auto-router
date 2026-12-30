@@ -67,3 +67,13 @@ def test_broken_master_key_keeps_encrypted_providers_locked(tmp_path: pathlib.Pa
     assert catalog.providers["beta"].enabled is False
     assert status["beta"]["locked"] is True
     assert "master key" in status["beta"]["error"]
+
+
+def test_free_coding_router_is_dynamic_free_and_benchmark_ordered():
+    catalog = Catalog.load(ROOT / "catalog.yaml")
+    preset = catalog.presets["free-coding-router"]
+    assert "candidates" not in preset
+    assert preset["max_cost"] == 0.0
+    assert preset["escalate"] is False
+    assert preset["prefer_coverage"] is True
+    assert preset["weights"] == {"aa_intelligence": 0.5, "aa_coding": 0.5}

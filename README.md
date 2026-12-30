@@ -6,7 +6,7 @@ chosen by **requested intelligence tier** → **blended cost ceiling** →
 handling.
 
 ```
-OpenCode ──► router/low|medium|high|orchestrator|coder
+OpenCode ──► router/low|medium|high|orchestrator|coder|free-coding-router
               │  (+ plugin header x-oc-kind: forced to `low` for title/compaction/generate)
               ▼
         llm-auto-router :4141
@@ -43,8 +43,8 @@ throwaway instance, `ROUTER_ALLOW_OPEN=1 python gateway.py` keeps `/v1` open.
 In OpenCode, run the onboarding helper from this checkout (or merge
 [`integrations/opencode/opencode.jsonc.example`](integrations/opencode/opencode.jsonc.example)
 manually). The plugin registers the `router` provider and mirrors the gateway's
-`/v1/models` inventory; the presets `low`, `medium`, `high`, `orchestrator` and
-`coder` stay available as a fallback. Pick one with `/models`,
+`/v1/models` inventory; the presets `low`, `medium`, `high`, `orchestrator`,
+`coder` and `free-coding-router` stay available as a fallback. Pick one with `/models`,
 `--model router/high`, or pin it in an agent definition:
 
 ```bash
@@ -103,6 +103,7 @@ required alongside the application when `DATABASE_URL` points elsewhere.
 | `high` | 5.00 | 131k ctx, tools | hard problems |
 | `orchestrator` | 5.00 | 200k ctx, tools, agentic-weighted | primary agent that spawns subagents |
 | `coder` | 2.00 | 131k ctx, tools, coding-weighted | execution subagents |
+| `free-coding-router` | 0 (free only) | none; all free models | planning + coding over every free model (no paid escalation) |
 
 Tune everything in `catalog.yaml` (`presets.*.max_cost`, `weights`, `min_context`).
 
@@ -139,7 +140,11 @@ toggle, plus drag-and-drop and up/down controls. **Load benchmark order**
 snapshots the currently eligible models in score order; **Automatic** removes
 the list and resumes live scoring. Routing still applies the preset's context,
 cost, tool, provider-balance and health gates, then tries the first available
-candidate.
+candidate. The shipped `free-coding-router` is an automatic router over every
+eligible free model, ranked equally by Artificial Analysis planning/intelligence
+and coding scores; unmeasured models remain eligible but follow measured models
+instead of receiving a placeholder score. It does not escalate to a paid router,
+and it supports the same Discussion mode toggle as every other preset.
 The optional fail-closed checkbox sets `on_no_match: error` instead of falling
 back to benchmark order. **Reasoning effort** picks one of five levels
 (`minimal`, `low`, `medium`, `high`, `xhigh`) or leaves the provider default.
@@ -201,7 +206,7 @@ picker from it (see `integrations/opencode/README.md`).
 ## Selection algorithm
 
 1. Resolve `model` in this order: `direct/<provider>/<upstream>` debug bypass;
-   a preset (`low`, `medium`, `high`, `orchestrator`, `coder`) or
+   a preset (`low`, `medium`, `high`, `orchestrator`, `coder`, `free-coding-router`) or
    `router/<preset>`; a canonical model ID; a `provider/upstream` alias. Unknown
    IDs return `404` with the available presets/canonical IDs.
 2. Canonical IDs gather every provider serving that model and sort by live
@@ -624,7 +629,7 @@ This keeps strict OpenAI-compatible clients from rejecting the post-finish data.
 
 The gateway speaks the OpenAI **chat completions** API, so anything that can be
 pointed at a custom OpenAI-compatible base URL can use it. The `model` field can
-be a preset (`low`, `medium`, `high`, `orchestrator`, `coder`), a canonical model
+be a preset (`low`, `medium`, `high`, `orchestrator`, `coder`, `free-coding-router`), a canonical model
 ID (e.g. `deepseek-v4.1-flash`) or a provider alias (e.g.
 `openrouter/deepseek-v4.1-flash`). Requests need `Authorization: Bearer <key>`
 (see `.env.example` `ROUTER_API_KEY` or the UI API Keys page).

@@ -11,7 +11,7 @@
 //   2. Export the router-scoped API key (never commit it):
 //        export OPENCODE_ROUTER_TOKEN='wt_<8hex-prefix>_<32-byte-secret>'
 //   3. Start OpenCode. Models appear as router/low, router/medium, router/high,
-//      router/orchestrator and router/coder, plus any canonical models the
+//      router/orchestrator, router/coder and router/free-coding-router, plus any canonical models the
 //      gateway advertises. Set `includeAliases` to true for provider aliases.
 //
 // If you cannot install the plugin, see the static provider fallback in

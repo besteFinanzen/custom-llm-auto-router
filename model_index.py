@@ -495,7 +495,9 @@ class ModelIndex:
                 self.providers.get(model.provider), "trains_on_data", "unknown")),
             "source": str(getattr(model, "source", "curated") or "curated"),
             "available": bool(available),
-            "score": round(score(model, {"weights": _INVENTORY_WEIGHTS}, self.ranks), 4),
+            "score": (None if (raw_score := score(
+                model, {"weights": _INVENTORY_WEIGHTS}, self.ranks)) is None
+                else round(raw_score, 4)),
             "scores": self.ranks.scores(model.id),
         })
         return {

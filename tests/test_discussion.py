@@ -459,3 +459,67 @@ def test_poll_rejects_unrecognised_answer(discussion_client, stub):
     assert second.status_code == 400
     assert second.json()["error"]["type"] == "discussion_bad_answer"
     assert stub.httpd.state["received"] == []
+
+
+def test_free_coding_router_discussion_orders_free_pool_and_reserves_judge(
+        tmp_path, stub, monkeypatch):
+    from gateway import create_app
+
+    catalog = """policy:
+  aux_preset: low
+  cooldown_seconds: 5
+  balance_cache_seconds: 60
+  request_timeout_seconds: 5
+providers:
+  fake: {base_url: PLACEHOLDER, api_key_env: FAKE_KEY}
+  fake2: {base_url: PLACEHOLDER, api_key_env: FAKE2_KEY}
+presets:
+  low: {max_cost: 0, weights: {aa_intelligence: 1}}
+  free-coding-router:
+    max_cost: 0.0
+    min_context: 0
+    require_tools: false
+    escalate: false
+    prefer_coverage: true
+    weights: {aa_intelligence: 0.5, aa_coding: 0.5}
+    mode: discussion
+    discussion: {participants: 2, rounds: 1, judge: auto}
+models:
+  - {id: fake/paid-champion, provider: fake, upstream: paid, canonical: paid, cost_in: 5, cost_out: 5, seed_rank: 100, context: 200000, tools: true}
+  - {id: fake/free-top, provider: fake, upstream: top, canonical: top, cost_in: 0, cost_out: 0, seed_rank: 10, context: 200000, tools: true}
+  - {id: fake/free-mid, provider: fake, upstream: mid, canonical: mid, cost_in: 0, cost_out: 0, seed_rank: 20, context: 200000, tools: true}
+  - {id: fake2/free-low, provider: fake2, upstream: low, canonical: low, cost_in: 0, cost_out: 0, seed_rank: 30, context: 200000, tools: true}
+  - {id: fake2/free-unmeasured, provider: fake2, upstream: unmeasured, canonical: unmeasured, cost_in: 0, cost_out: 0, seed_rank: 99, context: 200000, tools: true}
+"""
+    monkeypatch.setenv("FAKE_KEY", "k1")
+    monkeypatch.setenv("FAKE2_KEY", "k2")
+    (tmp_path / "catalog.yaml").write_text(catalog.replace("PLACEHOLDER", stub.base_url))
+    (tmp_path / ".env").write_text("")
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "ranks.json").write_text(json.dumps({"models": {
+        "fake/paid-champion": {"aa_intelligence": 99, "aa_coding": 99},
+        "fake/free-top": {"aa_intelligence": 80, "aa_coding": 80},
+        "fake/free-mid": {"aa_intelligence": 40, "aa_coding": 40},
+        "fake2/free-low": {"aa_intelligence": 95},
+    }}))
+    app = create_app(tmp_path, state)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://router")
+    try:
+        r = run(client.post("/v1/chat/completions", json={
+            "model": "free-coding-router",
+            "messages": [{"role": "user", "content": "plan and code"}],
+        }))
+    finally:
+        run(client.aclose())
+
+    assert r.status_code == 200
+    meta = r.json()["discussion"]
+    # Complete benchmark coverage outranks a higher partial score; unmeasured
+    # models follow measured ones; the paid model is never considered.
+    assert meta["judge"] == "fake/free-top"
+    assert meta["participants"] == ["fake/free-mid", "fake2/free-low"]
+    received = [item["model"] for item in stub.httpd.state["received"]]
+    assert "paid" not in received
+    assert received.count("top") == 1

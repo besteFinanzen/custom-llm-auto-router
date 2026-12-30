@@ -991,11 +991,12 @@ async function renderRouterPresets(host, ctx) {
         context: meta.context,
         available: meta.available !== false,
         blocked: Boolean(item.blocked),
-        score: meta.score || 0,
+        score: meta.score == null ? null : meta.score,
         scores: meta.scores || {},
       };
     })
-    .sort((left, right) => right.score - left.score || left.id.localeCompare(right.id));
+    .sort((left, right) => (right.score ?? -Infinity) - (left.score ?? -Infinity)
+      || left.id.localeCompare(right.id));
   const choiceLabel = (id) => {
     const found = choices.find((item) => item.id === id);
     return found ? found.label : "not in the current catalog";
@@ -1012,6 +1013,7 @@ async function renderRouterPresets(host, ctx) {
       const value = (item.scores || {})[component];
       return value != null && Number.isFinite(Number(value)) ? Number(value) : null;
     }
+    if (item.score == null) return null;
     return Number.isFinite(Number(item.score)) ? Number(item.score) : null;
   };
   const scoreText = (id, component = "") => {
@@ -1313,6 +1315,10 @@ async function renderRouterPresets(host, ctx) {
         <input data-on-no-match type="checkbox" ${preset.on_no_match === "error" ? "checked" : ""}>
         <span>Fail when none of the listed candidates is available (instead of using benchmark order)</span>
       </label>
+      <label class="row" style="gap:8px">
+        <input data-escalate type="checkbox" ${preset.escalate === false ? "" : "checked"}>
+        <span>Allow escalation to a more expensive router when no model here fits the request</span>
+      </label>
     </div>`;
 
   const cards = () => Object.entries(presets).map(([name, preset]) => presetCard(name, preset)).join("");
@@ -1375,6 +1381,8 @@ async function renderRouterPresets(host, ctx) {
       else delete preset.candidates;
       if (node.querySelector("[data-on-no-match]")?.checked) preset.on_no_match = "error";
       else delete preset.on_no_match;
+      if (node.querySelector("[data-escalate]")?.checked) delete preset.escalate;
+      else preset.escalate = false;
       output[name] = preset;
     });
     host.querySelectorAll("[data-policy-field]").forEach((input) => {

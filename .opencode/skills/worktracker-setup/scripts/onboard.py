@@ -70,6 +70,11 @@ DEFAULT_MODEL_CONFIG: dict[str, Any] = {
             "limit": {"context": 131072, "output": 32768},
             "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
         },
+        "free-coding-router": {
+            "name": "Router Free Coding (free, planning + coding)",
+            "limit": {"context": 8192, "output": 4096},
+            "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
+        },
     },
 }
 
@@ -1744,7 +1749,7 @@ def setup(args: argparse.Namespace) -> int:
             )
         elif include_provider and include_fallback_models:
             next_steps.append(
-                "the config carries the five preset models; add the plugin later for live /v1/models discovery"
+                "the config carries the six preset models (incl. free-coding-router); add the plugin later for live /v1/models discovery"
             )
         if not args.no_config:
             next_steps.append("select a router model interactively with /models or run `opencode --model router/high`")
@@ -1937,6 +1942,7 @@ def self_test() -> int:
         assert fallback_changed
         fallback_parsed = to_python(parse_jsonc(fallback))
         assert "low" in fallback_parsed["providers"]["router"]["models"]
+        assert "free-coding-router" in fallback_parsed["providers"]["router"]["models"]
         assert fallback_parsed["plugins"] == ["existing-plugin"]
         checks += 1
 

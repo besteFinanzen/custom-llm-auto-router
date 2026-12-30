@@ -363,7 +363,7 @@ def test_get_pr_review_requires_auth_and_returns_public_defaults(tmp_path, monke
         "webhook_secret_source": "none",
         "webhook_secret_locked": False,
         "webhook_url": "http://tracker/worktracker/api/webhooks/github",
-        "presets": ["coder", "high", "low", "medium", "orchestrator"],
+        "presets": ["coder", "free-coding-router", "high", "low", "medium", "orchestrator"],
         "jobs": ["custom", "review"],
         "recent_jobs": [],
         "router_configured": False,

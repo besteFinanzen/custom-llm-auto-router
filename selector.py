@@ -121,8 +121,6 @@ def _components(model: Model, ranks: Ranks) -> dict:
 
 def _component(model: Model, ranks: Ranks, key: str) -> float | None:
     value = _components(model, ranks).get(key)
-    if value is None and key.startswith("aa_"):
-        value = model.seed_rank
     if value is None:
         return None
     try:
@@ -131,22 +129,47 @@ def _component(model: Model, ranks: Ranks, key: str) -> float | None:
         return None
 
 
-def score(model: Model, preset: dict, ranks: Ranks, job: Mapping | None = None) -> float:
-    if model.rank_override is not None and not job:
-        return float(model.rank_override)
+def score_details(model: Model, preset: dict, ranks: Ranks,
+                  job: Mapping | None = None) -> tuple[float | None, int]:
+    """Return ``(benchmark score, measured component count)``.
+
+    A missing benchmark is not a score: ``seed_rank`` is only an ordering prior
+    for unmeasured models and must never masquerade as a measured 30.0.  Manual
+    ``rank_override`` remains authoritative and counts as full coverage
+    (``len(weights)`` components), so it is never demoted by `prefer_coverage`
+    ranking just because one number was entered by hand.
+    """
     weights = dict(preset.get("weights") or {})
+    if model.rank_override is not None and not job:
+        return float(model.rank_override), max(1, len(weights))
     if job and job.get("weights"):
         weights.update({str(k): float(v) for k, v in job["weights"].items()})
     total = weight_sum = 0.0
+    measured = 0
     for key, w in weights.items():
         val = _component(model, ranks, key)
         if val is None:
             continue
         total += float(w) * val
         weight_sum += float(w)
+        measured += 1
     if weight_sum == 0:
-        return float(model.rank_override) if model.rank_override is not None else model.seed_rank
-    return total / weight_sum
+        return None, 0
+    return total / weight_sum, measured
+
+
+def score(model: Model, preset: dict, ranks: Ranks, job: Mapping | None = None) -> float | None:
+    return score_details(model, preset, ranks, job)[0]
+
+
+def _ranking_key(model: Model, rank: float | None, measured: int,
+                 cost: float, *, prefer_coverage: bool = False) -> tuple:
+    """Measured models first by score/coverage, then unmeasured models by prior."""
+    if rank is not None:
+        if prefer_coverage:
+            return (0, -measured, -rank, cost, model.id)
+        return (0, -rank, -measured, cost, model.id)
+    return (1, -float(getattr(model, "seed_rank", 0) or 0), 0, cost, model.id)
 
 
 def effective(model: Model, ranks: Ranks) -> tuple[float, float, int, bool]:
@@ -464,7 +487,7 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                      else int(preset.get("min_context") or 0))
     if job and job.get("min_context") is not None:
         context_floor = max(context_floor, int(job["min_context"]))
-    chosen: list[tuple[float, float, Model]] = []
+    chosen: list[tuple[tuple, Model]] = []
     rejected: list[dict] = []
     for m in source.values():
         reason = eligibility_reason(
@@ -480,10 +503,13 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
             rejected.append({"id": m.id, "reason": reason})
         else:
             cost_in, cost_out, _, _ = effective(m, ranks)
-            chosen.append((score(m, preset, ranks, job),
-                           blended_cost(cost_in, cost_out), m))
-    # highest rank first; ties -> cheaper first
-    chosen.sort(key=lambda t: (-t[0], t[1]))
+            rank, measured = score_details(m, preset, ranks, job)
+            chosen.append((_ranking_key(
+                m, rank, measured, blended_cost(cost_in, cost_out),
+                prefer_coverage=bool(preset.get("prefer_coverage"))), m))
+    # Measured benchmark scores come first, highest first; unmeasured models
+    # follow in seed-prior order. Ties within either group go to the cheaper model.
+    chosen.sort(key=lambda t: t[0])
     # A preset may pin an explicit ordered allow-list (`candidates`); when it is
     # set, only those models are routed and in exactly that order, so availability
     # walks the list in sequence. `on_no_match: error` yields nothing instead of
@@ -492,14 +518,14 @@ def rank_candidates(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                if not ignore_order else [])
     if ordered:
         index = {mid: i for i, mid in enumerate(ordered)}
-        eligible = [t for t in chosen if t[2].id in index]
-        eligible.sort(key=lambda t: index[t[2].id])
+        eligible = [t for t in chosen if t[1].id in index]
+        eligible.sort(key=lambda t: index[t[1].id])
         if eligible or str(preset.get("on_no_match") or "fallback") == "error":
             rejected.extend(
-                {"id": t[2].id, "reason": "not_in_preset"}
-                for t in chosen if t[2].id not in index)
-            return [m for _, _, m in eligible], rejected
-    return [m for _, _, m in chosen], rejected
+                {"id": t[1].id, "reason": "not_in_preset"}
+                for t in chosen if t[1].id not in index)
+            return [m for _, m in eligible], rejected
+    return [m for _, m in chosen], rejected
 
 
 def largest_context(catalog: Catalog, ranks: Ranks,
@@ -646,6 +672,8 @@ def rank_for_request(catalog: Catalog, preset_name: str, ranks: Ranks, state: St
     # A user-defined ordered router with `on_no_match: error` must fail closed
     # instead of escalating into an unrelated preset.
     requested = catalog.presets[preset_name]
+    if requested.get("escalate") is False:
+        return result
     if (requested.get("candidates")
             and str(requested.get("on_no_match") or "fallback") == "error"):
         return result
@@ -715,9 +743,10 @@ def preview_job(catalog: Catalog, ranks: Ranks, state: State,
     for model in candidates[:25]:
         cost_in, cost_out, context, tools = effective(model, ranks)
         observed = (metrics or {}).get(model.id) or {}
+        model_score = score(model, catalog.presets[preset_name], ranks, job)
         eligible.append({
             "id": model.id, "provider": model.provider,
-            "score": round(score(model, catalog.presets[preset_name], ranks, job), 2),
+            "score": round(model_score, 2) if model_score is not None else None,
             "cost_blended": round(blended_cost(cost_in, cost_out), 4),
             "cost_in": cost_in, "cost_out": cost_out, "context": context,
             "tools": tools, "metrics": observed,
@@ -743,12 +772,22 @@ def preset_estimate(catalog: Catalog, preset_name: str, ranks: Ranks, state: Sta
                                            job=job, metrics=metrics)
     recovering = sum(1 for item in rejected
                      if transient_rejection(str(item.get("reason") or "")))
+    # Advertise a window the client can compact against: a positive configured
+    # floor is the guaranteed minimum (and stays advertised even while the pool
+    # is momentarily empty, e.g. during a cooldown), otherwise the smallest
+    # context actually present in the candidate pool.  With no floor and an
+    # empty pool there is nothing to advertise.
+    min_context = int(preset.get("min_context") or 0)
+    if min_context > 0:
+        advertised = min_context
+    elif candidates:
+        advertised = min(effective(m, ranks)[2] for m in candidates)
+    else:
+        advertised = None
     est = {
         "preset": preset_name,
         "max_cost": preset["max_cost"],           # ceiling ($/1M blended)
-        # Advertise the preset's configured context floor. Clients use this to
-        # decide when to compact; a null here leaves them with no window size.
-        "context": int(preset.get("min_context") or 0) or None,
+        "context": advertised,
         "candidates": len(candidates),
         # A router whose every candidate is merely cooling down is still worth
         # offering: the cooldown expires and the next request can use it, so the

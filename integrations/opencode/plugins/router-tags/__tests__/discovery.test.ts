@@ -6,6 +6,8 @@ import {
   DEFAULT_TIMEOUT_MS,
   PRESET_ORDER,
   RouterDiscovery,
+  UNKNOWN_CONTEXT,
+  UNKNOWN_OUTPUT,
   buildModels,
   buildRouterCatalog,
   fetchRouterInventory,
@@ -39,8 +41,6 @@ function preset(name: string, extra: Record<string, unknown> = {}): RouterModelE
       preset: name,
       available: true,
       tools: true,
-      context: 131_072,
-      output: 32_000,
       ...extra,
     },
   }
@@ -230,6 +230,37 @@ describe("toModelInfo", () => {
 
     expect(toModelInfo(canonical("plain", { efforts: [] }), PROVIDER).variants).toEqual([])
     expect(toModelInfo(canonical("unknown"), PROVIDER).variants).toEqual([])
+  })
+
+  it("keeps the free coding router on a conservative window until the gateway advertises one", () => {
+    const model = toModelInfo(preset("free-coding-router"), PROVIDER)
+    expect(model.limit).toEqual({ context: UNKNOWN_CONTEXT, output: UNKNOWN_OUTPUT })
+    expect(model.name).toContain("8k")
+  })
+
+  it("does not let a gateway null context fall back to the preset default", () => {
+    // An explicit null means "do not fabricate a window": falling through to
+    // 131k would make OpenCode skip compaction and get rejected by the router.
+    const model = toModelInfo(
+      preset("free-coding-router", { context: null, output: null }),
+      PROVIDER,
+    )
+    expect(model.limit).toEqual({ context: UNKNOWN_CONTEXT, output: UNKNOWN_OUTPUT })
+    const canon = toModelInfo(canonical("deepseek-v4", { context: "unknown" }), PROVIDER)
+    expect(canon.limit.context).toBe(UNKNOWN_CONTEXT)
+  })
+
+  it("advertises the gateway-provided window when present", () => {
+    const model = toModelInfo(
+      preset("free-coding-router", { context: 32_000, output: 8_192 }),
+      PROVIDER,
+    )
+    expect(model.limit).toEqual({ context: 32_000, output: 8_192 })
+  })
+
+  it("advertises the configured floor when the gateway reports one", () => {
+    const model = toModelInfo(preset("coder"), PROVIDER)
+    expect(model.limit).toEqual({ context: 131_072, output: 32_768 })
   })
 
   it("prefers the gateway effort list for a preset and ignores unknown levels", () => {
