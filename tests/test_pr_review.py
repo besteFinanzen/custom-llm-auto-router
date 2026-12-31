@@ -734,6 +734,132 @@ def test_webhook_enqueues_and_dedupes(monkeypatch):
     assert code == 202 and body == {"status": "queued", "job_id": "job-requeued"}
 
 
+def test_webhook_issue_comment_trigger(monkeypatch):
+    monkeypatch.setenv("TRACKER_PR_REVIEW_GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("TRACKER_PR_REVIEW_WEBHOOK_SECRET", "secret")
+    settings = _settings(github_api_url="https://api.github.com")
+    store = FakeStore(config=_config())
+
+    def comment_payload(*, body="/review", login="alice", association="OWNER",
+                        has_pull=True):
+        payload = {
+            "action": "created",
+            "repository": {"full_name": "acme/demo"},
+            "comment": {"body": body, "user": {"login": login},
+                        "author_association": association},
+            "issue": {"number": 42},
+        }
+        if has_pull:
+            payload["issue"]["pull_request"] = {
+                "url": "https://api.github.com/repos/acme/demo/pulls/42"}
+        return payload
+
+    def pull_handler(request):
+        assert request.headers["authorization"] == "Bearer tok"
+        pull = _pull_response()
+        pull["head"]["repo"] = {"full_name": "acme/demo"}
+        return httpx.Response(200, json=pull)
+
+    def factory(timeout):
+        return httpx.Client(transport=httpx.MockTransport(pull_handler))
+
+    def call(payload, *, delivery):
+        raw = _webhook_body(payload)
+        headers = _signed_headers(
+            "secret", raw, event="issue_comment", delivery=delivery)
+        return handle_github_webhook(store, settings, headers, raw,
+                                     client_factory=factory)
+
+    # A matching comment by an authorized user enqueues a comment job at the
+    # PR's current head (fetched from the GitHub API, since issue_comment
+    # payloads carry no sha).
+    code, body = call(comment_payload(), delivery="c-1")
+    assert code == 202 and body["status"] == "queued"
+    job = store.jobs[-1]
+    assert job["trigger_action"] == "comment"
+    assert job["head_sha"] == "a" * 40 and job["pr_number"] == 42
+    assert job["delivery_id"] == "c-1"
+
+    # Non-matching comments are ignored without hitting the GitHub API.
+    code, body = call(comment_payload(body="looks good"), delivery="c-2")
+    assert code == 202 and body["reason"] == "no_trigger"
+
+    # Commenters without push access cannot trigger by default.
+    code, body = call(comment_payload(login="mallory", association="NONE"),
+                      delivery="c-3")
+    assert code == 202 and body["reason"] == "trigger_forbidden"
+
+    # Comments on plain issues (no pull_request key) are ignored.
+    code, body = call(comment_payload(has_pull=False), delivery="c-4")
+    assert code == 202 and body["reason"] == "not_a_pull_request"
+
+    # Only "created" comments trigger.
+    edited = comment_payload()
+    edited["action"] = "edited"
+    code, body = call(edited, delivery="c-5")
+    assert code == 202 and body["reason"] == "unsupported_action"
+
+    # A second trigger for the same head is deduped by the store.
+    code, body = call(comment_payload(), delivery="c-6")
+    assert code == 200 and body["reason"] == "duplicate_sha"
+
+    # Fork PRs are ignored, matching the pull_request trigger behaviour.
+    def fork_handler(request):
+        pull = _pull_response()
+        pull["head"]["repo"] = {"full_name": "other/fork"}
+        return httpx.Response(200, json=pull)
+
+    fork_store = FakeStore(config=_config())
+    fork_raw = _webhook_body(comment_payload())
+    code, body = handle_github_webhook(
+        fork_store, settings,
+        _signed_headers("secret", fork_raw, event="issue_comment", delivery="c-7"),
+        fork_raw,
+        client_factory=lambda timeout: httpx.Client(
+            transport=httpx.MockTransport(fork_handler)))
+    assert code == 202 and body["reason"] == "fork"
+
+    # Without a GitHub token there is nothing to resolve the head sha with.
+    no_token_store = FakeStore(config=_config())
+    monkeypatch.delenv("TRACKER_PR_REVIEW_GITHUB_TOKEN")
+    code, body = handle_github_webhook(
+        no_token_store, settings,
+        _signed_headers("secret", _webhook_body(comment_payload()),
+                        event="issue_comment", delivery="c-8"),
+        _webhook_body(comment_payload()),
+        client_factory=lambda timeout: httpx.Client(
+            transport=httpx.MockTransport(pull_handler)))
+    assert code == 202 and body["reason"] == "github_unavailable"
+
+
+def test_webhook_issue_comment_trigger_allowlist(monkeypatch):
+    monkeypatch.setenv("TRACKER_PR_REVIEW_GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("TRACKER_PR_REVIEW_WEBHOOK_SECRET", "secret")
+    settings = _settings(github_api_url="https://api.github.com",
+                         review_trigger_users=("bob",))
+    store = FakeStore(config=_config())
+    raw = _webhook_body({
+        "action": "created",
+        "repository": {"full_name": "acme/demo"},
+        "comment": {"body": "/review", "user": {"login": "alice"},
+                    "author_association": "OWNER"},
+        "issue": {"number": 42, "pull_request": {"url": "pulls/42"}},
+    })
+    code, body = handle_github_webhook(
+        store, settings,
+        _signed_headers("secret", raw, event="issue_comment", delivery="a-1"),
+        raw, client_factory=lambda timeout: httpx.Client(
+            transport=httpx.MockTransport(lambda request: httpx.Response(
+                200, json={
+                    "state": "open", "merged": False, "draft": False,
+                    "head": {"sha": "a" * 40, "ref": "feature",
+                             "repo": {"full_name": "acme/demo"}},
+                    "base": {"ref": "main"}}))))
+    # Owner is not on the allowlist, so the trigger is refused even though the
+    # default policy would allow OWNER association.
+    assert code == 202 and body["reason"] == "trigger_forbidden"
+
+
 # --------------------------------------------------------------- GitHub client
 def _github_client(handler, *, token: str = "tok"):
     return pr_review.GitHubClient(
@@ -1161,6 +1287,69 @@ def test_parse_review_content_and_render_body():
             {"path": f"f{i}.py", "line": i + 1, "severity": "issue", "body": "b"}
             for i in range(30)]}, job_id, 65000)
     assert capped.count("- [issue]") == 20
+
+
+def test_render_review_body_appends_model_footer():
+    job_id = "job-model"
+    marker = f"<!-- worktracker-pr-review:{job_id} -->"
+    parsed = {
+        "summary": "Looks fine",
+        "comments": [{
+            "path": "a.py", "line": 3, "severity": "issue", "body": "fix it"}]}
+    with_model = render_review_body(parsed, job_id, 4000, "saia/deepseek-v4-flash-0731")
+    assert with_model.endswith(marker)
+    assert "Reviewed by saia/deepseek-v4-flash-0731" in with_model
+    # Footer sits between the content and the idempotency marker.
+    assert with_model.index("Reviewed by") < with_model.index(marker)
+    assert "---" in with_model
+
+    # Hostile model names are HTML-escaped and never inject markup.
+    hostile = render_review_body(parsed, job_id, 4000, '<img src=x onerror="alert(1)">')
+    assert "&lt;img" in hostile and "Reviewed by &lt;img" in hostile
+    assert "<img" not in hostile and 'onerror="' not in hostile
+
+    # No model -> no footer, exactly the previous output shape.
+    plain = render_review_body(parsed, job_id, 4000)
+    assert plain.endswith(marker) and "Reviewed by" not in plain
+    assert plain.endswith(f"fix it\n\n{marker}")
+
+    # Empty content still carries the footer + marker.
+    bare = render_review_body({"summary": "", "comments": []},
+                              job_id, 4000, "served/model")
+    assert bare.endswith(marker) and "Reviewed by served/model" in bare
+
+    # The footer respects the character budget: a budget that only fits the
+    # footer + marker (no room for content) still shows the footer.
+    footer = "---\n<sub>Reviewed by served/model</sub>"
+    tight = render_review_body(parsed, job_id, len(footer) + len(marker) + 20,
+                               "served/model")
+    assert len(tight) <= len(footer) + len(marker) + 20
+    assert tight.endswith(marker) and "Reviewed by served/model" in tight
+
+
+def test_comment_trigger_matching_and_authorization():
+    from worktracker import pr_review as pr
+    settings = _settings()
+    assert pr._comment_matches_trigger("/review", settings.review_trigger) is True
+    assert pr._comment_matches_trigger(" /Review  ", settings.review_trigger) is True
+    assert pr._comment_matches_trigger("/review please take a look",
+                                       settings.review_trigger) is True
+    assert pr._comment_matches_trigger("review this", settings.review_trigger) is False
+    assert pr._comment_matches_trigger("", settings.review_trigger) is False
+    assert pr._comment_matches_trigger("reviews", settings.review_trigger) is False
+
+    owner = {"user": {"login": "alice"}, "author_association": "OWNER"}
+    assert pr._commenter_allowed(settings, owner) is True
+    collaborator = {"user": {"login": "bob"}, "author_association": "COLLABORATOR"}
+    assert pr._commenter_allowed(settings, collaborator) is True
+    stranger = {"user": {"login": "mallory"}, "author_association": "NONE"}
+    assert pr._commenter_allowed(settings, stranger) is False
+
+    restricted = pr.PrReviewSettings(review_trigger_users=("bob",))
+    assert pr._commenter_allowed(restricted, collaborator) is True
+    assert pr._commenter_allowed(restricted, owner) is False
+    everyone = pr.PrReviewSettings(review_trigger_users=("*",))
+    assert pr._commenter_allowed(everyone, stranger) is True
 
 
 def test_render_review_body_truncation_avoids_partial_entities():

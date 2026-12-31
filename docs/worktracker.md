@@ -408,6 +408,9 @@ Point a GitHub repository webhook at the URL shown in the tab:
   (`sha256=` plus 64 hex characters; HMAC of the raw body with the project's
   webhook secret).
 
+Subscribe the webhook to the `pull_request` event for automatic reviews, and to
+`issue_comment` if you want a comment to trigger one manually.
+
 The route has no API-token dependency; it verifies the HMAC signature and caps
 the body at `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` (default 5 MiB = 5,242,880
 bytes; returns 413 above it). `X-GitHub-Delivery` is required (400). Unknown,
@@ -429,6 +432,9 @@ owner/repo segment caps. Status codes and behaviour:
 | Duplicate `X-GitHub-Delivery`, or same `(repo, PR, head SHA)` with status `queued`/`running`/`succeeded`/`failed` | `200` `{"status":"duplicate",…}` |
 | Same `(repo, PR, head SHA)` with status `superseded` or `skipped` | Requeues that job and returns `202` `{"status":"queued","job_id":…}` |
 | `pull_request` action `closed` | Supersedes queued jobs for that repo/PR and returns `202` `ignored` (`closed`) |
+| `issue_comment` action `created` on a pull request issue, body matching `TRACKER_PR_REVIEW_TRIGGER` (default `/review`), author allowed | `202` `{"status":"queued","job_id":…}` with `trigger_action=comment` |
+| `issue_comment` action `created` whose body does not match the trigger, or on a plain (non-PR) issue | `202` `ignored` (`no_trigger`, `not_a_pull_request`) |
+| `issue_comment` action `created` matching the trigger but by a commenter who may not trigger | `202` `ignored` (`trigger_forbidden`) |
 
 Only same-repository PRs are reviewed: forks are ignored because the head
 repository must equal the configured base repository. Drafts are ignored at
@@ -437,6 +443,16 @@ runs. Base-branch filters are case-sensitive glob patterns (`fnmatchcase`; `*`,
 `?`, e.g. `release/*`). A new head SHA supersedes older queued jobs for the same
 repo/PR; a later delivery for the same SHA with a `superseded` or `skipped` job
 reopens it as a fresh queued job instead of being treated as a duplicate.
+
+**Manual review by comment.** A pull-request comment whose body is the trigger
+phrase (case-insensitive, optionally followed by more text — e.g. `/review
+please`) enqueues a review for the PR's current head. The `issue_comment`
+payload carries no head SHA, so the worker fetches it from the GitHub API when
+the event arrives; that fetch needs the configured GitHub token. By default only
+commenters with `OWNER`, `COLLABORATOR` or `MEMBER` author association may
+trigger; set `TRACKER_PR_REVIEW_TRIGGER_USERS` to a comma-separated allowlist of
+logins (or `*` for anyone, e.g. trusted bots) to override this on public
+repositories where arbitrary commenters must not spend budget.
 
 ### Worker and pipeline
 
@@ -507,7 +523,10 @@ For each claimed job the worker:
    severity-tagged comments; summary, file paths and comment text are
    HTML-escaped and truncated to `TRACKER_PR_REVIEW_MAX_REVIEW_CHARS` (capped at
    65,536 chars) without splitting HTML entities, while always preserving the
-   full hidden job marker even if that leaves less room for content.
+   full hidden job marker even if that leaves less room for content. Every
+   posted review ends with the model that served it — the router's
+   `x-router-model` response header, rendered as
+   `---\n<sub>Reviewed by {model}</sub>` — followed by the hidden marker;
    Model-supplied marker-like text is stripped to avoid spoofing.
 
 The job row stores only operational metadata (status, attempts, timestamps,
@@ -555,6 +574,8 @@ for changes and retries.
 | `TRACKER_PR_REVIEW_MAX_REVIEW_CHARS` | `4000` (hard cap 65536) |
 | `TRACKER_PR_REVIEW_MAX_TOKENS` | `4096` (minimum 256) — output budget for the review request; needs room for chain-of-thought on reasoning models |
 | `TRACKER_PR_REVIEW_REASONING_EFFORT` | `low` — sent as `reasoning_effort` so free reasoning models keep thinking short; `low` is the smallest level deepseek-style gateways accept, non-reasoning models drop it, unknown models pass it through |
+| `TRACKER_PR_REVIEW_TRIGGER` | `/review` — comment body (trimmed, case-insensitive, optionally followed by more text) that enqueues a review for the PR's current head via the `issue_comment` webhook |
+| `TRACKER_PR_REVIEW_TRIGGER_USERS` | empty — comma-separated GitHub logins allowed to trigger reviews by comment; `*` allows anyone; empty restricts to `OWNER`/`COLLABORATOR`/`MEMBER` commenters |
 | `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` | `5242880` (minimum 1024) |
 | `TRACKER_PR_REVIEW_ROUTER_URL` | fallback `ROUTER_URL`; in `all` mode defaults to `http://127.0.0.1:${PORT:-4141}`; must be set in `tracker` mode |
 | `TRACKER_PR_REVIEW_ROUTER_TOKEN` | fallbacks `ROUTER_API_KEY`, `ROUTER_TOKEN` |
