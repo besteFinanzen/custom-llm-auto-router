@@ -71,8 +71,10 @@ DEFAULT_SHUTDOWN_GRACE_SECONDS = 10.0
 # Free-tier reasoning models (e.g. deepseek-v4-flash) burn output tokens on
 # chain-of-thought, so reviews need a roomier budget and a minimal effort level;
 # otherwise the completion hits the cap (finish=length) with empty content.
+# "low" is the smallest level deepseek-style gateways accept, so it is safe to
+# pass through even when the catalog has no effort metadata for the model.
 DEFAULT_REVIEW_MAX_TOKENS = 4096
-DEFAULT_REVIEW_REASONING_EFFORT = "minimal"
+DEFAULT_REVIEW_REASONING_EFFORT = "low"
 
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SIGNATURE_RE = re.compile(r"^sha256=([0-9A-Fa-f]{64})$")

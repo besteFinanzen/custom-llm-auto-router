@@ -490,7 +490,7 @@ For each claimed job the worker:
    `TRACKER_PR_REVIEW_MAX_PATCH_CHARS` (remaining files are listed as omitted);
 4. calls `POST {router_url}/v1/chat/completions` with the selected model/preset
    (or the job profile's `base_preset`) and a strict-JSON review prompt
-   (`temperature: 0.1`, `max_tokens: 4096`, `reasoning_effort: minimal`).
+   (`temperature: 0.1`, `max_tokens: 4096`, `reasoning_effort: low`).
    Attribution is sent both as
    `x-oc-*` headers and an `x_oc` body object: kind `primary`, session
    `pr-review-{job_id}`, device `worktracker`, tool `worktracker-pr-review`,
@@ -554,7 +554,7 @@ for changes and retries.
 | `TRACKER_PR_REVIEW_MAX_PATCH_CHARS` | `120000` |
 | `TRACKER_PR_REVIEW_MAX_REVIEW_CHARS` | `4000` (hard cap 65536) |
 | `TRACKER_PR_REVIEW_MAX_TOKENS` | `4096` (minimum 256) — output budget for the review request; needs room for chain-of-thought on reasoning models |
-| `TRACKER_PR_REVIEW_REASONING_EFFORT` | `minimal` — sent as `reasoning_effort` so free reasoning models keep thinking short; empty disables nothing (the router maps to the nearest supported level, unknown models pass it through) |
+| `TRACKER_PR_REVIEW_REASONING_EFFORT` | `low` — sent as `reasoning_effort` so free reasoning models keep thinking short; `low` is the smallest level deepseek-style gateways accept, non-reasoning models drop it, unknown models pass it through |
 | `TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES` | `5242880` (minimum 1024) |
 | `TRACKER_PR_REVIEW_ROUTER_URL` | fallback `ROUTER_URL`; in `all` mode defaults to `http://127.0.0.1:${PORT:-4141}`; must be set in `tracker` mode |
 | `TRACKER_PR_REVIEW_ROUTER_TOKEN` | fallbacks `ROUTER_API_KEY`, `ROUTER_TOKEN` |

@@ -993,7 +993,7 @@ def test_router_call_success_metrics_headers_and_errors(tmp_path):
     assert body["model"] == "high"
     assert body["stream"] is False and body["temperature"] == 0.1
     assert body["max_tokens"] == 4096
-    assert body["reasoning_effort"] == "minimal"
+    assert body["reasoning_effort"] == "low"
     assert body["x_oc"]["job"] == "review" and body["x_oc"]["no_git"] is False
     assert "PR body must never reach the model" not in json.dumps(body)
     assert "Omitted files: large.bin" in body["messages"][1]["content"]
