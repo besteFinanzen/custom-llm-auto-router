@@ -68,6 +68,11 @@ PER_PAGE = 100
 MAX_OMITTED_FILES = 100
 MAX_REPO_SEGMENT_CHARS = 100
 DEFAULT_SHUTDOWN_GRACE_SECONDS = 10.0
+# Free-tier reasoning models (e.g. deepseek-v4-flash) burn output tokens on
+# chain-of-thought, so reviews need a roomier budget and a minimal effort level;
+# otherwise the completion hits the cap (finish=length) with empty content.
+DEFAULT_REVIEW_MAX_TOKENS = 4096
+DEFAULT_REVIEW_REASONING_EFFORT = "minimal"
 
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SIGNATURE_RE = re.compile(r"^sha256=([0-9A-Fa-f]{64})$")
@@ -140,6 +145,8 @@ class PrReviewSettings:
     max_files: int = 100
     max_patch_chars: int = 120000
     max_review_chars: int = 4000
+    max_tokens: int = DEFAULT_REVIEW_MAX_TOKENS
+    reasoning_effort: str = DEFAULT_REVIEW_REASONING_EFFORT
     webhook_max_bytes: int = 5242880
     shutdown_grace_seconds: float = DEFAULT_SHUTDOWN_GRACE_SECONDS
     router_url: str = ""
@@ -186,6 +193,10 @@ class PrReviewSettings:
             max_review_chars=max(MIN_REVIEW_CHARS, min(
                 MAX_REVIEW_BODY_CHARS,
                 _env_int("TRACKER_PR_REVIEW_MAX_REVIEW_CHARS", 4000))),
+            max_tokens=max(256, _env_int(
+                "TRACKER_PR_REVIEW_MAX_TOKENS", DEFAULT_REVIEW_MAX_TOKENS)),
+            reasoning_effort=(_env_text("TRACKER_PR_REVIEW_REASONING_EFFORT")
+                              .strip().lower() or DEFAULT_REVIEW_REASONING_EFFORT),
             webhook_max_bytes=max(1024, _env_int(
                 "TRACKER_PR_REVIEW_WEBHOOK_MAX_BYTES", 5242880)),
             shutdown_grace_seconds=max(0.0, _env_float(
@@ -963,10 +974,12 @@ def call_router(client: httpx.Client, settings: PrReviewSettings, model: str,
         "messages": messages,
         "stream": False,
         "temperature": 0.1,
-        "max_tokens": 1200,
+        "max_tokens": settings.max_tokens,
         "x_oc": {key: value for key, value in meta.items()
                  if value not in (None, "")},
     }
+    if settings.reasoning_effort:
+        body["reasoning_effort"] = settings.reasoning_effort
     body["x_oc"]["no_git"] = not bool(meta.get("branch"))
     try:
         response = client.post(
