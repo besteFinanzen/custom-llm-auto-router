@@ -370,6 +370,8 @@ def test_pg_full_webhook_worker_flow_attribution_and_no_prompt_storage(
     assert marker in payload["body"]
     assert "Looks fine" in payload["body"] and "fix it" in payload["body"]
     assert "PR body must never reach the model" not in payload["body"]
+    assert payload["body"].endswith(marker)
+    assert payload["body"].index("Reviewed by served/model") < payload["body"].index(marker)
 
     router_req = next(
         request for request in handler.calls if request.url.host == "router")

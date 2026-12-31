@@ -75,6 +75,12 @@ DEFAULT_SHUTDOWN_GRACE_SECONDS = 10.0
 # pass through even when the catalog has no effort metadata for the model.
 DEFAULT_REVIEW_MAX_TOKENS = 4096
 DEFAULT_REVIEW_REASONING_EFFORT = "low"
+# Comment trigger: a PR comment whose body matches this (trimmed, case-folded,
+# optionally followed by more text) enqueues a review for the PR's current head.
+# Only OWNER/COLLABORATOR/MEMBER commenters may trigger by default.
+DEFAULT_REVIEW_TRIGGER = "/review"
+DEFAULT_REVIEW_TRIGGER_ASSOCIATIONS = ("OWNER", "COLLABORATOR", "MEMBER")
+_COMMENT_TRIGGER_ACTIONS = {"created"}
 
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _SIGNATURE_RE = re.compile(r"^sha256=([0-9A-Fa-f]{64})$")
@@ -155,6 +161,8 @@ class PrReviewSettings:
     router_token: str = ""
     github_api_url: str = DEFAULT_GITHUB_API_URL
     config_dir: str = ""
+    review_trigger: str = DEFAULT_REVIEW_TRIGGER
+    review_trigger_users: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def router_configured(self) -> bool:
@@ -208,6 +216,11 @@ class PrReviewSettings:
             router_token=router_token,
             github_api_url=github_api_url.rstrip("/"),
             config_dir=resolved_config_dir,
+            review_trigger=(_env_text("TRACKER_PR_REVIEW_TRIGGER").strip()
+                            or DEFAULT_REVIEW_TRIGGER),
+            review_trigger_users=tuple(sorted({
+                u.strip().lower() for u in _env_text(
+                    "TRACKER_PR_REVIEW_TRIGGER_USERS").split(",") if u.strip()})),
         )
 
 
@@ -413,78 +426,40 @@ def _ignored(reason: str) -> tuple[int, dict[str, Any]]:
     return 202, {"status": "ignored", "reason": reason}
 
 
-def handle_github_webhook(store: TrackerStore, settings: PrReviewSettings,
-                          headers: Mapping[str, str],
-                          raw: bytes) -> tuple[int, dict[str, Any]]:
-    """Validate and enqueue a GitHub webhook delivery."""
-    if len(raw) > settings.webhook_max_bytes:
-        return 413, {"detail": f"webhook body exceeds {settings.webhook_max_bytes} bytes"}
-    try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return 400, {"detail": "webhook body must be valid JSON"}
-    if not isinstance(payload, Mapping):
-        return 400, {"detail": "webhook body must be a JSON object"}
-    lowered = {str(key).lower(): str(value) for key, value in headers.items()}
-    delivery_id = _text(lowered.get("x-github-delivery"))
-    if not delivery_id:
-        return 400, {"detail": "X-GitHub-Delivery header is required"}
-    event = _text(lowered.get("x-github-event")).lower()
-    repository = payload.get("repository")
-    full_name = _text(_dig(repository, "full_name"))
-    try:
-        repo_remote = normalize_repo_remote(full_name) if full_name else ""
-    except ValueError:
-        repo_remote = ""
-    if not repo_remote:
-        logger.warning(
-            "GitHub PR webhook rejected: unknown_repo (full_name length=%d)",
-            len(full_name))
-        return 401, {"detail": "invalid webhook signature"}
-    config = store.get_pr_review_config_by_repo(repo_remote)
-    if config is None:
-        logger.warning(
-            "GitHub PR webhook rejected for %s: unknown_repo", repo_remote)
-        return 401, {"detail": "invalid webhook signature"}
-    secret = resolve_webhook_secret(config)
-    if not secret.value or secret.locked:
-        reason = "locked" if secret.locked else "missing"
-        logger.warning(
-            "GitHub PR webhook rejected for %s: webhook secret %s", repo_remote, reason)
-        return 401, {"detail": "invalid webhook signature"}
-    signature = lowered.get("x-hub-signature-256")
-    if not verify_github_signature(secret.value, raw, signature):
-        reason = "missing" if not (signature or "").strip() else "malformed or invalid"
-        logger.warning(
-            "GitHub PR webhook rejected for %s: signature %s", repo_remote, reason)
-        return 401, {"detail": "invalid webhook signature"}
-    project = store.get_project(str(config.get("project_key") or ""))
-    if project is None:
-        return _ignored("unknown_project")
-    if project.get("archived"):
-        return _ignored("archived_project")
-    if event == "ping":
-        return 200, {"status": "pong"}
-    if event != "pull_request":
-        return _ignored("unsupported_event")
-    action = _text(payload.get("action")).lower()
-    raw_pull = payload.get("pull_request")
-    pull: Mapping[str, Any] = raw_pull if isinstance(raw_pull, Mapping) else {}
-    number = _safe_int(payload.get("number"))
-    if action == "closed":
-        if number is not None and number > 0:
-            store.supersede_pr_review_jobs(repo_remote, number)
-        return _ignored("closed")
-    if not bool(config.get("enabled")):
-        return _ignored("disabled")
-    configured_actions = config.get("trigger_actions")
-    try:
-        allowed_actions = (clean_trigger_actions(configured_actions)
-                           if isinstance(configured_actions, list) else DEFAULT_ACTIONS)
-    except ValueError:
-        return _ignored("unsupported_action")
-    if action not in allowed_actions:
-        return _ignored("unsupported_action")
+def _comment_matches_trigger(body: Any, trigger: str) -> bool:
+    """True when the comment body is the trigger phrase, or starts with it."""
+    phrase = (trigger or "").strip().lower()
+    if not phrase:
+        return False
+    text = (body or "").strip().lower()
+    if not text:
+        return False
+    return text == phrase or text.startswith(phrase + " ")
+
+
+def _commenter_allowed(settings: PrReviewSettings,
+                       comment: Mapping[str, Any]) -> bool:
+    """Gate who may enqueue a review with a comment trigger.
+
+    An explicit ``TRACKER_PR_REVIEW_TRIGGER_USERS`` allowlist wins; ``"*"``
+    allows any logged-in commenter. Without an allowlist, only commenters whose
+    ``author_association`` is OWNER, COLLABORATOR or MEMBER may trigger.
+    """
+    users = settings.review_trigger_users
+    if "*" in users:
+        return True
+    login = _text(_dig(comment, "user", "login")).strip().lower()
+    if users:
+        return bool(login) and login in users
+    association = _text(comment.get("author_association")).upper()
+    return association in DEFAULT_REVIEW_TRIGGER_ASSOCIATIONS
+
+
+def _enqueue_pr_job(store: TrackerStore, settings: PrReviewSettings,
+                    config: Mapping[str, Any], delivery_id: str,
+                    repo_remote: str, pull: Mapping[str, Any],
+                    number: int | None, action: str) -> tuple[int, dict[str, Any]]:
+    """Shared tail: validate a pull request and enqueue its review job."""
     head_sha = _text(_dig(pull, "head", "sha"))
     if number is None or number <= 0 or not 7 <= len(head_sha) <= 64:
         return 400, {"detail": "pull request number or head sha is invalid"}
@@ -536,6 +511,128 @@ def handle_github_webhook(store: TrackerStore, settings: PrReviewSettings,
     if outcome in {"queued", "requeued"}:
         return 202, {"status": "queued", "job_id": job["id"]}
     return 200, {"status": "duplicate", "reason": outcome, "job_id": job["id"]}
+
+
+def _handle_issue_comment(
+        store: TrackerStore, settings: PrReviewSettings,
+        config: Mapping[str, Any], delivery_id: str, repo_remote: str,
+        payload: Mapping[str, Any],
+        client_factory: ClientFactory) -> tuple[int, dict[str, Any]]:
+    """Enqueue a review when a comment on a pull request matches the trigger."""
+    action = _text(payload.get("action")).lower()
+    if action not in _COMMENT_TRIGGER_ACTIONS:
+        return _ignored("unsupported_action")
+    if not bool(config.get("enabled")):
+        return _ignored("disabled")
+    comment = payload.get("comment")
+    comment = comment if isinstance(comment, Mapping) else {}
+    if not _comment_matches_trigger(comment.get("body"), settings.review_trigger):
+        return _ignored("no_trigger")
+    if not _commenter_allowed(settings, comment):
+        return _ignored("trigger_forbidden")
+    issue = payload.get("issue")
+    issue = issue if isinstance(issue, Mapping) else {}
+    number = _safe_int(issue.get("number"))
+    # issue_comment events also fire for plain issues; only PR issues have this.
+    if "pull_request" not in issue or number is None or number <= 0:
+        return _ignored("not_a_pull_request")
+    token = resolve_github_token(config)
+    if not token.value or token.locked:
+        return _ignored("github_unavailable")
+    with client_factory(settings.github_timeout_seconds) as http:
+        github = GitHubClient(http, token.value, settings.github_api_url)
+        try:
+            pull = github.get_pr(repo_remote, number)
+        except PrReviewFailure as exc:
+            logger.warning(
+                "GitHub comment trigger for %s#%d ignored: %s",
+                repo_remote, number, exc.code)
+            return _ignored("github_unavailable")
+    return _enqueue_pr_job(
+        store, settings, config, delivery_id, repo_remote, pull, number,
+        "comment")
+
+
+def handle_github_webhook(store: TrackerStore, settings: PrReviewSettings,
+                          headers: Mapping[str, str],
+                          raw: bytes,
+                          *, client_factory: ClientFactory | None = None,
+                          ) -> tuple[int, dict[str, Any]]:
+    """Validate and enqueue a GitHub webhook delivery."""
+    if len(raw) > settings.webhook_max_bytes:
+        return 413, {"detail": f"webhook body exceeds {settings.webhook_max_bytes} bytes"}
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return 400, {"detail": "webhook body must be valid JSON"}
+    if not isinstance(payload, Mapping):
+        return 400, {"detail": "webhook body must be a JSON object"}
+    lowered = {str(key).lower(): str(value) for key, value in headers.items()}
+    delivery_id = _text(lowered.get("x-github-delivery"))
+    if not delivery_id:
+        return 400, {"detail": "X-GitHub-Delivery header is required"}
+    event = _text(lowered.get("x-github-event")).lower()
+    repository = payload.get("repository")
+    full_name = _text(_dig(repository, "full_name"))
+    try:
+        repo_remote = normalize_repo_remote(full_name) if full_name else ""
+    except ValueError:
+        repo_remote = ""
+    if not repo_remote:
+        logger.warning(
+            "GitHub PR webhook rejected: unknown_repo (full_name length=%d)",
+            len(full_name))
+        return 401, {"detail": "invalid webhook signature"}
+    config = store.get_pr_review_config_by_repo(repo_remote)
+    if config is None:
+        logger.warning(
+            "GitHub PR webhook rejected for %s: unknown_repo", repo_remote)
+        return 401, {"detail": "invalid webhook signature"}
+    secret = resolve_webhook_secret(config)
+    if not secret.value or secret.locked:
+        reason = "locked" if secret.locked else "missing"
+        logger.warning(
+            "GitHub PR webhook rejected for %s: webhook secret %s", repo_remote, reason)
+        return 401, {"detail": "invalid webhook signature"}
+    signature = lowered.get("x-hub-signature-256")
+    if not verify_github_signature(secret.value, raw, signature):
+        reason = "missing" if not (signature or "").strip() else "malformed or invalid"
+        logger.warning(
+            "GitHub PR webhook rejected for %s: signature %s", repo_remote, reason)
+        return 401, {"detail": "invalid webhook signature"}
+    project = store.get_project(str(config.get("project_key") or ""))
+    if project is None:
+        return _ignored("unknown_project")
+    if project.get("archived"):
+        return _ignored("archived_project")
+    if event == "ping":
+        return 200, {"status": "pong"}
+    if event == "issue_comment":
+        return _handle_issue_comment(
+            store, settings, config, delivery_id, repo_remote, payload,
+            client_factory or _default_client_factory)
+    if event != "pull_request":
+        return _ignored("unsupported_event")
+    action = _text(payload.get("action")).lower()
+    raw_pull = payload.get("pull_request")
+    pull: Mapping[str, Any] = raw_pull if isinstance(raw_pull, Mapping) else {}
+    number = _safe_int(payload.get("number"))
+    if action == "closed":
+        if number is not None and number > 0:
+            store.supersede_pr_review_jobs(repo_remote, number)
+        return _ignored("closed")
+    if not bool(config.get("enabled")):
+        return _ignored("disabled")
+    configured_actions = config.get("trigger_actions")
+    try:
+        allowed_actions = (clean_trigger_actions(configured_actions)
+                           if isinstance(configured_actions, list) else DEFAULT_ACTIONS)
+    except ValueError:
+        return _ignored("unsupported_action")
+    if action not in allowed_actions:
+        return _ignored("unsupported_action")
+    return _enqueue_pr_job(
+        store, settings, config, delivery_id, repo_remote, pull, number, action)
 
 
 process_github_webhook = handle_github_webhook
@@ -1046,9 +1143,16 @@ def parse_review_content(content: str) -> dict[str, Any]:
     return {"summary": summary, "comments": comments}
 
 
+def _review_footer(model: Any) -> str:
+    """Trailing ``Reviewed by <model>`` strip, HTML-escaped and empty if unknown."""
+    name = _clean_model_text(model)
+    return f"---\n<sub>Reviewed by {html.escape(name)}</sub>" if name else ""
+
+
 def render_review_body(parsed: Mapping[str, Any], job_id: str,
-                       max_chars: int) -> str:
+                       max_chars: int, model: Any = None) -> str:
     marker = REVIEW_MARKER_TEMPLATE.format(job_id=job_id)
+    footer = _review_footer(model)
     summary = _clean_model_text(parsed.get("summary")) or "Automated PR review."
     lines = [html.escape(summary)]
     raw_comments = parsed.get("comments")
@@ -1068,14 +1172,19 @@ def render_review_body(parsed: Mapping[str, Any], job_id: str,
         lines.append(
             f"- [{html.escape(severity)}] {html.escape(where)}: {html.escape(body)}")
     content = _MARKER_LIKE_RE.sub("", "\n\n".join(lines)).strip()
+    tail = f"{footer}\n\n{marker}" if footer else marker
     limit = max(1, min(int(max_chars), MAX_REVIEW_BODY_CHARS))
-    allowed = limit - len(marker) - 2
+    allowed = limit - len(tail) - 2
     if allowed <= 0:
         return marker
+    if not content:
+        return tail
     if len(content) > allowed:
         content = content[:allowed].rstrip()
         content = _PARTIAL_ENTITY_RE.sub("", content).rstrip()
-    return f"{content}\n\n{marker}" if content else marker
+        if not content:
+            return tail
+    return f"{content}\n\n{tail}"
 
 
 def _metrics_result(router_result: Mapping[str, Any], status: str,
@@ -1181,7 +1290,9 @@ def run_pipeline(store: TrackerStore, settings: PrReviewSettings,
         router_result = call_router(
             router_client, settings, requested_model, messages, meta)
         parsed = parse_review_content(router_result["content"])
-        review_body = render_review_body(parsed, job_id, settings.max_review_chars)
+        review_body = render_review_body(
+            parsed, job_id, settings.max_review_chars,
+            router_result.get("served_model"))
         fresh = github.get_pr(repo_remote, pr_number)
         fresh_state = _live_pr_state(fresh, job)
         if fresh_state != "open":
