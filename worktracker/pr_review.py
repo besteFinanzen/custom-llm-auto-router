@@ -157,7 +157,11 @@ class PrReviewSettings:
     max_attempts: int = 3
     backoff_seconds: float = 30.0
     max_backoff_seconds: float = 3600.0
-    llm_timeout_seconds: float = 120.0
+    # Router generations escalate to up to MAX_REVIEW_MAX_TOKENS on big diffs;
+    # a free-tier reasoning model at 16k-32k tokens takes minutes, so the
+    # default request timeout must be generous (review jobs run in the
+    # background, they do not block interactive requests).
+    llm_timeout_seconds: float = 600.0
     github_timeout_seconds: float = 20.0
     max_files: int = 100
     max_patch_chars: int = 120000
@@ -203,7 +207,7 @@ class PrReviewSettings:
             max_backoff_seconds=max(0.0, _env_float(
                 "TRACKER_PR_REVIEW_MAX_BACKOFF_SECONDS", 3600.0)),
             llm_timeout_seconds=max(1.0, _env_float(
-                "TRACKER_PR_REVIEW_LLM_TIMEOUT_SECONDS", 120.0)),
+                "TRACKER_PR_REVIEW_LLM_TIMEOUT_SECONDS", 600.0)),
             github_timeout_seconds=max(1.0, _env_float(
                 "TRACKER_PR_REVIEW_GITHUB_TIMEOUT_SECONDS", 20.0)),
             max_files=max(1, _env_int("TRACKER_PR_REVIEW_MAX_FILES", 100)),

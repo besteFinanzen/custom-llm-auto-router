@@ -573,7 +573,7 @@ for changes and retries.
 | `TRACKER_PR_REVIEW_BACKOFF_SECONDS` | `30` |
 | `TRACKER_PR_REVIEW_MAX_BACKOFF_SECONDS` | `3600` |
 | `TRACKER_PR_REVIEW_SHUTDOWN_GRACE_SECONDS` | `10` (worker waits this long for tracked store-executor threads; on grace expiry/caller cancellation it stops waiting, cancels pending job tasks and reports not drained; detached work continues) |
-| `TRACKER_PR_REVIEW_LLM_TIMEOUT_SECONDS` | `120` |
+| `TRACKER_PR_REVIEW_LLM_TIMEOUT_SECONDS` | `600` — router generation timeout. Budgets escalate to 32768 tokens on big diffs, which free-tier reasoning models take minutes to produce; keep this generous (review jobs run in the background). |
 | `TRACKER_PR_REVIEW_GITHUB_TIMEOUT_SECONDS` | `20` |
 | `TRACKER_PR_REVIEW_MAX_FILES` | `100` |
 | `TRACKER_PR_REVIEW_MAX_PATCH_CHARS` | `120000` |
