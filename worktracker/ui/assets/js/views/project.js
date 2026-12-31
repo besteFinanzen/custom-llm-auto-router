@@ -715,15 +715,20 @@ export function renderReviewConfig(project, config) {
   });
 }
 
-export function renderReviewJobCells(job) {
-  const parts = githubRepoParts(job.repo_remote);
-  const prNumber = job.pr_number;
+export function reviewPrUrl(repoRemote, prNumber) {
+  const parts = githubRepoParts(repoRemote);
   const hasPr = prNumber != null && prNumber !== "";
-  const prText = hasPr ? `#${prNumber}` : "—";
-  const prUrl = parts && hasPr
+  return parts && hasPr
     ? `https://github.com/${encodeURIComponent(parts.owner)}/${encodeURIComponent(parts.repo)}`
       + `/pull/${encodeURIComponent(String(prNumber))}`
     : "";
+}
+
+export function renderReviewJobCells(job) {
+  const prNumber = job.pr_number;
+  const hasPr = prNumber != null && prNumber !== "";
+  const prText = hasPr ? `#${prNumber}` : "—";
+  const prUrl = reviewPrUrl(job.repo_remote, prNumber);
   const prCell = prUrl
     ? `<a class="link mono" href="${attr(prUrl)}" target="_blank"
         rel="noopener noreferrer">${esc(prText)}</a>`
@@ -798,7 +803,10 @@ function renderReviewJobsCard(jobs, jobsError = "") {
       { label: "Status" }, { label: "Attempts", num: true }, { label: "Model" },
       { label: "Usage" }, { label: "Created" }, { label: "Error" }, { label: "" },
     ],
-    rows: list.map(renderReviewJobCells),
+    rows: list.map((job) => ({
+      cells: renderReviewJobCells(job),
+      href: reviewPrUrl(job.repo_remote, job.pr_number),
+    })),
     compact: true,
     empty: empty({
       title: "No PR review jobs yet",
@@ -868,6 +876,12 @@ function wireReview(host, key, project, initialConfig, initialJobs, initialJobsE
   };
 
   const bindJobs = () => {
+    root.querySelectorAll("#review-jobs tbody tr[data-href]").forEach((row) => {
+      row.addEventListener("click", (event) => {
+        if (event.target.closest("button, a, input, select")) return;
+        window.open(row.dataset.href, "_blank", "noopener,noreferrer");
+      });
+    });
     root.querySelectorAll("[data-retry]").forEach((button) => {
       button.addEventListener("click", async (event) => {
         event.stopPropagation();
