@@ -9,6 +9,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const JS_DIR = path.join(HERE, "../../worktracker/ui/assets/js");
 const lib = await import(pathToFileURL(path.join(JS_DIR, "lib.js")).href);
 const ui = await import(pathToFileURL(path.join(JS_DIR, "ui.js")).href);
+const projectView = await import(pathToFileURL(
+  path.join(JS_DIR, "views/project.js")).href);
 
 const IMG_PAYLOAD = '<img src=x onerror="alert(1)">';
 const PROJECT_PAYLOAD = '<img src=x onerror="alert(1)">';
@@ -224,8 +226,43 @@ test("stat and table escape labels, tooltips and row metadata", () => {
   });
   assert.match(built.html, /<th class="num ">&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;<\/th>/);
   assert.match(built.html, /<td class="num "\s+data-label="&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;">feat\/&lt;b&gt;/);
+  assert.match(built.html, /class="click"\s+data-href="\/p\?key=/);
   assert.match(built.html, /data-key="openai\/&lt;script&gt;alert\(2\)&lt;\/script&gt;"/);
   assert.doesNotMatch(built.html, /<img src=x|<script>alert\(2\)<\/script>/);
+});
+
+test("reviewPrUrl links each stored repo_remote format to its GitHub PR", () => {
+  assert.equal(projectView.reviewPrUrl("github.com/acme/widgets", 12),
+    "https://github.com/acme/widgets/pull/12");
+  assert.equal(projectView.reviewPrUrl("git@github.com:acme/widgets.git", 7),
+    "https://github.com/acme/widgets/pull/7");
+  assert.equal(projectView.reviewPrUrl("https://github.com/acme/widgets", 3),
+    "https://github.com/acme/widgets/pull/3");
+  assert.equal(projectView.reviewPrUrl("", 1), "");
+  assert.equal(projectView.reviewPrUrl("github.com/acme/widgets", null), "");
+  assert.equal(projectView.reviewPrUrl("github.com/acme/widgets", ""), "");
+  assert.equal(projectView.reviewPrUrl("gitlab.example.com/acme/widgets", 4), "");
+});
+
+test("renderReviewJobCells renders the PR cell as an external link with escaped text", () => {
+  const anchor = projectView.renderReviewJobCells({
+    repo_remote: "github.com/acme/widgets", pr_number: 42,
+  })[0];
+  assert.match(anchor, /<a class="link mono" href="https:\/\/github\.com\/acme\/widgets\/pull\/42"/);
+  assert.match(anchor, /target="_blank"\s+rel="noopener noreferrer">#42<\/a>/);
+
+  const missing = projectView.renderReviewJobCells({
+    repo_remote: "", pr_number: 1,
+  })[0];
+  assert.equal(missing, '<span class="mono">#1</span>');
+
+  const hostile = projectView.renderReviewJobCells({
+    repo_remote: "github.com/acme/widgets",
+    pr_number: '<img src=x onerror="alert(1)">',
+  })[0];
+  assert.doesNotMatch(hostile, /<img/);
+  assert.match(hostile, /href="https:\/\/github\.com\/acme\/widgets\/pull\/%3Cimg/);
+  assert.match(hostile, />#&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;<\/a>/);
 });
 
 test("select escapes catalog values and provider labels", () => {
