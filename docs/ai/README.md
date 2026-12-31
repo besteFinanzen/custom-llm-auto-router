@@ -61,18 +61,35 @@ detailed map.
 - **Split mode**: `APP_MODE=router` mirrors usage to
   `<TRACKER_REMOTE_URL>/worktracker/api/usage` and checks
   `<TRACKER_REMOTE_URL>/worktracker/api/budget/check`.
-- **PR review**: repository lookup is case-insensitive, and base branches are
-  case-sensitive `fnmatchcase` globs. Webhook deliveries are HMAC-SHA256 verified
-  (`X-Hub-Signature-256`, uniform `401` for unknown/unparseable repositories,
-  secret failures and bad signatures) and body-capped; PR review secrets are
-  write-only, encrypted with the master key, and overridden by
+- **PR review**: repository lookup is case-insensitive (owner/repo segments
+  capped at 100 characters), and base branches are case-sensitive `fnmatchcase`
+  globs. Webhook deliveries are HMAC-SHA256 verified (`X-Hub-Signature-256`,
+  uniform `401` for unknown/unparseable/oversized repositories, secret failures
+  and bad signatures; malformed/oversized names are logged by length only and
+  unknown valid repositories as bounded normalized names) and
+  body-capped; PR review secrets are write-only, encrypted with the master key,
+  and overridden by
   `TRACKER_PR_REVIEW_GITHUB_TOKEN`/`TRACKER_PR_REVIEW_WEBHOOK_SECRET` (clearing
-  removes only the stored database copy). The worker posts `COMMENT` reviews
-  only, uses the hidden job marker for idempotency, never stores prompts, diffs
-  or review bodies, truncates without splitting HTML entities, and retryable
-  rate limits honor `Retry-After` / `x-ratelimit-reset`. Terminal finishes clear
-  prior attempt errors; requeue/retry resets per-attempt job metrics without
-  touching immutable `usage_events`. Split-mode tracker needs
+  removes only the stored database copy). Stored GitHub token envelopes are
+  always bound to `https://api.github.com`; `TRACKER_PR_REVIEW_GITHUB_API_URL`
+  only redirects API calls, so GitHub Enterprise at another origin needs the env
+  token override (which bypasses stored-envelope decryption). The worker posts
+  `COMMENT` reviews only, uses the hidden job marker for idempotency, never
+  stores prompts, diffs or review bodies, truncates without splitting HTML
+  entities, and retryable rate limits honor `Retry-After` /
+  `x-ratelimit-reset`. Terminal finishes clear prior attempt errors;
+  requeue/retry resets per-attempt job metrics without touching immutable
+  `usage_events`. Retry returns `409` for archived projects, missing/disabled
+  config or non-failed jobs. Cancelled running jobs keep lease renewal alive in
+  their detached thread and release the claim best-effort when it finishes (a
+  no-op if terminal). Shutdown tracks all store-executor threads (stale recovery,
+  lease renewal, claimed jobs and claim releases) and waits up to the grace
+  period; on grace expiry or caller cancellation it stops waiting, cancels
+  pending job tasks and reports not drained while detached threads and renewals
+  continue. Lifespans still close the independent usage tracker and HTTP client
+  on cancellation, close the tracker store only when drained and re-raise
+  cancellation, with stale-lease recovery as the safety net. Split-mode tracker
+  needs
   `TRACKER_PR_REVIEW_ROUTER_URL`/`TRACKER_PR_REVIEW_ROUTER_TOKEN`; router mode
   never starts the worker.
 - **Skill gate**: `clean` activates, `quarantined` needs an audited reason,

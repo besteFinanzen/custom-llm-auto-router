@@ -1509,12 +1509,24 @@ def create_app(config_dir: pathlib.Path | None = None,
         for task in (scheduler_task, alert_task):
             if task:
                 task.cancel()
-        await stop_pr_review_worker(pr_review_task)
-        if rt.worktracker:
-            rt.worktracker.close()
-        if rt.tracker:
-            rt.tracker.close()
-        await rt.client.aclose()
+        drained = False
+        try:
+            drained = await stop_pr_review_worker(pr_review_task)
+        finally:
+            try:
+                if drained:
+                    if rt.worktracker:
+                        rt.worktracker.close()
+                else:
+                    logging.getLogger("uvicorn.error").warning(
+                        "PR review worker did not drain within the shutdown grace period; "
+                        "leaving the worktracker store open for its background thread")
+            finally:
+                try:
+                    if rt.tracker:
+                        rt.tracker.close()
+                finally:
+                    await rt.client.aclose()
 
     app = FastAPI(title="NikTrack", version="2.0.0", lifespan=lifespan)
     install_security_headers(app)
