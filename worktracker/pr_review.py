@@ -73,7 +73,13 @@ DEFAULT_SHUTDOWN_GRACE_SECONDS = 10.0
 # otherwise the completion hits the cap (finish=length) with empty content.
 # "low" is the smallest level deepseek-style gateways accept, so it is safe to
 # pass through even when the catalog has no effort metadata for the model.
-DEFAULT_REVIEW_MAX_TOKENS = 4096
+# max_tokens is an output *cap*, not a target, so a larger default does not slow
+# down short completions; when a completion is still truncated on the cap
+# (finish=length, typically reasoning that outgrew the budget on a big diff),
+# call_router transparently retries with escalating budgets up to
+# MAX_REVIEW_MAX_TOKENS before giving up.
+DEFAULT_REVIEW_MAX_TOKENS = 8192
+MAX_REVIEW_MAX_TOKENS = 32768
 DEFAULT_REVIEW_REASONING_EFFORT = "low"
 # Comment trigger: a PR comment whose body matches this (trimmed, case-folded,
 # optionally followed by more text) enqueues a review for the PR's current head.
@@ -89,6 +95,9 @@ _MARKER_LIKE_RE = re.compile(
 _PARTIAL_ENTITY_RE = re.compile(r"&[A-Za-z0-9#]{0,6}$")
 _MARKER_TOKEN_RE = re.compile(r"(?i)worktracker-pr-review(?::[A-Za-z0-9_-]+)?")
 _FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*(.*?)\s*```\s*$", re.DOTALL)
+# Best-effort raw-text lookup of choices[0].finish_reason, used when a router
+# body is truncated mid-JSON and therefore unparseable with response.json().
+_FINISH_REASON_RE = re.compile(r'"finish_reason"\s*:\s*"?([A-Za-z_]+)"?,?')
 # Free-tier upstreams sometimes stamp a response with an injected-instruction
 # notice before the actual answer; strip a leading one so the JSON still parses.
 _UPSTREAM_NOTICE_RE = re.compile(
@@ -1059,6 +1068,27 @@ def _parse_router_response(response: httpx.Response,
     }
 
 
+def _finish_reason(response: httpx.Response) -> str | None:
+    """Best-effort ``choices[0].finish_reason`` from a router response, even one
+    whose body is truncated mid-JSON and therefore unparseable with json()."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if isinstance(data, Mapping):
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices:
+            first = choices[0]
+            if isinstance(first, Mapping):
+                reason = first.get("finish_reason")
+                if isinstance(reason, str) and reason:
+                    return reason
+    match = _FINISH_REASON_RE.search(response.text or "")
+    if match:
+        return match.group(1)
+    return None
+
+
 def call_router(client: httpx.Client, settings: PrReviewSettings, model: str,
                 messages: list[dict[str, str]],
                 meta: Mapping[str, Any]) -> dict[str, Any]:
@@ -1068,30 +1098,61 @@ def call_router(client: httpx.Client, settings: PrReviewSettings, model: str,
         "Content-Type": "application/json",
         **attribution_headers(meta),
     }
-    body: dict[str, Any] = {
-        "model": model,
-        "messages": messages,
-        "stream": False,
-        "temperature": 0.1,
-        "max_tokens": settings.max_tokens,
-        "x_oc": {key: value for key, value in meta.items()
-                 if value not in (None, "")},
-    }
-    if settings.reasoning_effort:
-        body["reasoning_effort"] = settings.reasoning_effort
-    body["x_oc"]["no_git"] = not bool(meta.get("branch"))
-    try:
-        response = client.post(
-            f"{settings.router_url}/v1/chat/completions", headers=headers, json=body)
-    except httpx.TimeoutException as exc:
-        raise PrReviewFailure("router_timeout", "router request timed out",
-                              retryable=True) from exc
-    except httpx.HTTPError as exc:
-        raise PrReviewFailure("router_unavailable", "router connection failed",
-                              retryable=True) from exc
-    if response.status_code >= 400:
-        raise _router_error(response)
-    return _parse_router_response(response, model)
+
+    def request_body(max_tokens: int) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "stream": False,
+            "temperature": 0.1,
+            "max_tokens": max_tokens,
+            "x_oc": {key: value for key, value in meta.items()
+                     if value not in (None, "")},
+        }
+        if settings.reasoning_effort:
+            body["reasoning_effort"] = settings.reasoning_effort
+        body["x_oc"]["no_git"] = not bool(meta.get("branch"))
+        return body
+
+    budgets = [settings.max_tokens]
+    while budgets[-1] * 2 <= MAX_REVIEW_MAX_TOKENS and len(budgets) < 3:
+        budgets.append(budgets[-1] * 2)
+
+    last_error: PrReviewFailure | None = None
+    for budget in budgets:
+        try:
+            response = client.post(
+                f"{settings.router_url}/v1/chat/completions",
+                headers=headers, json=request_body(budget))
+        except httpx.TimeoutException as exc:
+            raise PrReviewFailure("router_timeout", "router request timed out",
+                                  retryable=True) from exc
+        except httpx.HTTPError as exc:
+            raise PrReviewFailure("router_unavailable", "router connection failed",
+                                  retryable=True) from exc
+        if response.status_code >= 400:
+            raise _router_error(response)
+        try:
+            return _parse_router_response(response, model)
+        except PrReviewFailure as exc:
+            last_error = exc
+            # Only a budget truncation is worth retrying: the model ran out of
+            # room (usually chain-of-thought on a large diff). Escalate the cap
+            # and ask again; anything else (garbage JSON at a clean stop) is a
+            # real model/shape failure and must not be re-requested.
+            if exc.code != "router_bad_response" or _finish_reason(response) != "length":
+                raise
+            logger.warning(
+                "Router completion for %s truncated at max_tokens=%s "
+                "(finish=length); escalating to %s", model, budget,
+                budgets[min(budgets.index(budget) + 1, len(budgets) - 1)])
+    assert last_error is not None
+    # Escalation exhausted: the diff is big enough that even the cap did not fit.
+    # Mark the failure retryable so the worker re-runs the whole job with backoff
+    # (a later attempt may catch a shorter chain-of-thought) up to max_attempts.
+    raise PrReviewFailure(
+        last_error.code, last_error.message, retryable=True,
+        retry_after_seconds=last_error.retry_after_seconds)
 
 
 def _clean_model_text(value: Any) -> str:

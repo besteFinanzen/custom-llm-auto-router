@@ -217,6 +217,7 @@ class _Handler:
                  reviews: list[dict] | None = None,
                  files: list[dict] | None = None,
                  router_payload: dict | None = None,
+                 router_sequence: list[dict] | None = None,
                  router_status: int = 200,
                  github_status: int | None = None,
                  github_headers: dict[str, str] | None = None,
@@ -227,6 +228,7 @@ class _Handler:
             {"filename": "a.py", "status": "modified", "additions": 1,
              "deletions": 0, "patch": "+print('diff-line')"}]
         self.router_payload = router_payload
+        self.router_sequence = list(router_sequence or [])
         self.router_status = router_status
         self.github_status = github_status
         self.github_headers = github_headers
@@ -252,11 +254,15 @@ class _Handler:
             self.state["router"] += 1
             if self.router_status >= 400:
                 return httpx.Response(self.router_status, json={"message": "router down"})
+            if self.router_sequence:
+                payload = self.router_sequence.pop(0)
+            else:
+                payload = self.router_payload or self._default_router_payload()
             return httpx.Response(
                 200,
                 headers={"x-router-model": "served/model",
                          "x-router-cost-usd": "0.01"},
-                json=self.router_payload or self._default_router_payload())
+                json=payload)
         self.state["github"] += 1
         if self.github_status is not None:
             return httpx.Response(
@@ -381,7 +387,7 @@ def test_pg_full_webhook_worker_flow_attribution_and_no_prompt_storage(
     assert router_body["model"] == "high"
     assert router_body["stream"] is False
     assert router_body["temperature"] == 0.1
-    assert router_body["max_tokens"] == 4096
+    assert router_body["max_tokens"] == 8192
     assert router_body["reasoning_effort"] == "low"
     assert router_req.headers["x-oc-kind"] == "primary"
     assert router_req.headers["x-oc-session"] == f"pr-review-{job_id}"
@@ -422,6 +428,38 @@ def test_pg_full_webhook_worker_flow_attribution_and_no_prompt_storage(
     assert TOKEN not in stored and WEBHOOK_SECRET not in stored
     stored_config = json.dumps(store.get_pr_review_config(PROJECT), default=str)
     assert TOKEN not in stored_config and WEBHOOK_SECRET not in stored_config
+
+
+def test_pg_router_length_truncation_escalates_and_posts(
+        store, master_key, tmp_path):
+    _write_jobs(tmp_path)
+    _configure(store)
+    settings = _pr_settings(tmp_path)
+
+    truncated = {
+        "choices": [{"message": {"content": ""}, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 8192, "cost": 0.0},
+    }
+    handler = _Handler(router_sequence=[truncated])
+    code, body = _enqueue_webhook(store, settings, delivery="del-escalate")
+    assert code == 202
+    job_id = body["job_id"]
+    assert _run_worker(store, settings, handler) == 1
+
+    row = _job_row(store, job_id)
+    assert row["status"] == "succeeded"
+    assert int(handler.state["router"]) == 2
+
+    router_calls = [r for r in handler.calls if r.url.host == "router"]
+    budgets = [json.loads(r.content)["max_tokens"] for r in router_calls]
+    assert budgets == [8192, 16384]
+
+    review_post = next(r for r in handler.calls
+                       if r.method == "POST" and r.url.path.endswith("/reviews"))
+    payload = json.loads(review_post.content)
+    assert "Looks fine" in payload["body"]
+    assert "Reviewed by served/model" in payload["body"]
+    assert payload["body"].endswith(f"<!-- worktracker-pr-review:{job_id} -->")
 
 
 def test_pg_model_selection_payload_caps_and_review_body_limit(

@@ -506,7 +506,13 @@ For each claimed job the worker:
    `TRACKER_PR_REVIEW_MAX_PATCH_CHARS` (remaining files are listed as omitted);
 4. calls `POST {router_url}/v1/chat/completions` with the selected model/preset
    (or the job profile's `base_preset`) and a strict-JSON review prompt
-   (`temperature: 0.1`, `max_tokens: 4096`, `reasoning_effort: low`).
+   (`temperature: 0.1`, `max_tokens: 8192`, `reasoning_effort: low`).
+   `max_tokens` is an output cap, not a target: short completions stop early, so
+   small reviews are not slowed down. If a completion is truncated on the cap
+   (`finish=length`, typically chain-of-thought on a large diff), the worker
+   retries the request with escalating budgets (x2, x4, capped at 32768) before
+   failing; a failure after escalation is marked retryable so the job is
+   re-attempted with backoff.
    Attribution is sent both as
    `x-oc-*` headers and an `x_oc` body object: kind `primary`, session
    `pr-review-{job_id}`, device `worktracker`, tool `worktracker-pr-review`,
@@ -572,7 +578,7 @@ for changes and retries.
 | `TRACKER_PR_REVIEW_MAX_FILES` | `100` |
 | `TRACKER_PR_REVIEW_MAX_PATCH_CHARS` | `120000` |
 | `TRACKER_PR_REVIEW_MAX_REVIEW_CHARS` | `4000` (hard cap 65536) |
-| `TRACKER_PR_REVIEW_MAX_TOKENS` | `4096` (minimum 256) — output budget for the review request; needs room for chain-of-thought on reasoning models |
+| `TRACKER_PR_REVIEW_MAX_TOKENS` | `8192` (minimum 256) — output budget for the review request; needs room for chain-of-thought on reasoning models. When a completion is truncated on this cap (`finish=length`), the worker retries with escalating budgets (x2, x4, capped at 32768) before failing |
 | `TRACKER_PR_REVIEW_REASONING_EFFORT` | `low` — sent as `reasoning_effort` so free reasoning models keep thinking short; `low` is the smallest level deepseek-style gateways accept, non-reasoning models drop it, unknown models pass it through |
 | `TRACKER_PR_REVIEW_TRIGGER` | `/review` — comment body (trimmed, case-insensitive, optionally followed by more text) that enqueues a review for the PR's current head via the `issue_comment` webhook |
 | `TRACKER_PR_REVIEW_TRIGGER_USERS` | empty — comma-separated GitHub logins allowed to trigger reviews by comment; `*` allows anyone; empty restricts to `OWNER`/`COLLABORATOR`/`MEMBER` commenters |

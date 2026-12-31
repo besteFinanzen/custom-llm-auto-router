@@ -1118,7 +1118,7 @@ def test_router_call_success_metrics_headers_and_errors(tmp_path):
     body = json.loads(request.content)
     assert body["model"] == "high"
     assert body["stream"] is False and body["temperature"] == 0.1
-    assert body["max_tokens"] == 4096
+    assert body["max_tokens"] == 8192
     assert body["reasoning_effort"] == "low"
     assert body["x_oc"]["job"] == "review" and body["x_oc"]["no_git"] is False
     assert "PR body must never reach the model" not in json.dumps(body)
@@ -1232,6 +1232,115 @@ def test_parse_router_response_empty_content_detail(tmp_path):
         call_router(http, _settings(tmp_path), "high", messages, meta)
     assert exc.value.code == "router_bad_response"
     assert "reasoning_content='thinking hard..." in exc.value.message
+
+
+def _escalating_job():
+    return {"id": str(uuid.uuid4()), "project_key": PROJECT, "repo_remote": REPO,
+            "pr_number": 42, "head_sha": "a" * 40, "head_ref": "feature",
+            "base_ref": "main"}
+
+
+def test_call_router_escalates_budget_on_length_truncation(tmp_path):
+    job = _escalating_job()
+    meta = build_attribution(job, {"root_path": "/repo/demo"}, "review")
+    messages = build_review_messages(
+        job, [{"filename": "a.py", "patch": "+x"}], [])
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        if len(captured) == 1:
+            # Reasoning model burned the whole budget on chain-of-thought.
+            return httpx.Response(
+                200, headers={"x-router-model": "deepseek/coreweave-flash"},
+                json={"choices": [{"message": {"content": ""},
+                                   "finish_reason": "length"}]})
+        return httpx.Response(
+            200, headers={"x-router-model": "deepseek/coreweave-flash"},
+            json={"model": "high", "choices": [
+                {"message": {"content": '{"summary":"ok","comments":[]}'},
+                 "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2}})
+
+    result = call_router(_client_factory(handler)(10), _settings(tmp_path),
+                         "high", messages, meta)
+    assert len(captured) == 2
+    budgets = [json.loads(req.content)["max_tokens"] for req in captured]
+    assert budgets == [8192, 16384]
+    assert result["content"].startswith('{"summary":"ok"')
+
+
+def test_call_router_escalation_exhaustion_is_retryable(tmp_path):
+    job = _escalating_job()
+    meta = build_attribution(job, {"root_path": "/repo/demo"}, "review")
+    messages = build_review_messages(
+        job, [{"filename": "a.py", "patch": "+x"}], [])
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200, headers={"x-router-model": "deepseek/coreweave-flash"},
+            json={"choices": [{"message": {"content": " "},
+                               "finish_reason": "length"}]})
+
+    with (_client_factory(handler)(10) as http,
+          pytest.raises(PrReviewFailure) as exc):
+        call_router(http, _settings(tmp_path), "high", messages, meta)
+    assert exc.value.code == "router_bad_response"
+    assert exc.value.retryable is True
+    assert "finish=length" in exc.value.message
+    budgets = [json.loads(req.content)["max_tokens"] for req in captured]
+    assert budgets == [8192, 16384, 32768]
+
+
+def test_call_router_does_not_escalate_on_clean_stop(tmp_path):
+    job = _escalating_job()
+    meta = build_attribution(job, {"root_path": "/repo/demo"}, "review")
+    messages = build_review_messages(
+        job, [{"filename": "a.py", "patch": "+x"}], [])
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": ""},
+                                    "finish_reason": "stop"}]})
+
+    with (_client_factory(handler)(10) as http,
+          pytest.raises(PrReviewFailure) as exc):
+        call_router(http, _settings(tmp_path), "high", messages, meta)
+    assert exc.value.code == "router_bad_response"
+    assert exc.value.retryable is False
+    assert len(captured) == 1
+
+
+def test_call_router_escalates_when_truncated_mid_json(tmp_path):
+    job = _escalating_job()
+    meta = build_attribution(job, {"root_path": "/repo/demo"}, "review")
+    messages = build_review_messages(
+        job, [{"filename": "a.py", "patch": "+x"}], [])
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        if len(captured) == 1:
+            # Output cut mid-JSON: the body itself is unparseable, but the raw
+            # finish_reason still shows the truncation.
+            return httpx.Response(
+                200, text='{"choices":[{"finish_reason":"length",'
+                          '"message":{"content":"trunc')
+        return httpx.Response(
+            200, json={"model": "high", "choices": [
+                {"message": {"content": '{"summary":"mid","comments":[]}'},
+                 "finish_reason": "stop"}]})
+
+    result = call_router(_client_factory(handler)(10), _settings(tmp_path),
+                         "high", messages, meta)
+    assert len(captured) == 2
+    budgets = [json.loads(req.content)["max_tokens"] for req in captured]
+    assert budgets == [8192, 16384]
+    assert result["content"].startswith('{"summary":"mid"')
 
 
 def test_parse_review_content_and_render_body():
