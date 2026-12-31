@@ -380,7 +380,7 @@ def test_pg_full_webhook_worker_flow_attribution_and_no_prompt_storage(
     assert router_body["stream"] is False
     assert router_body["temperature"] == 0.1
     assert router_body["max_tokens"] == 4096
-    assert router_body["reasoning_effort"] == "minimal"
+    assert router_body["reasoning_effort"] == "low"
     assert router_req.headers["x-oc-kind"] == "primary"
     assert router_req.headers["x-oc-session"] == f"pr-review-{job_id}"
     assert router_req.headers["x-oc-project"] == PROJECT
