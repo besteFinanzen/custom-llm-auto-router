@@ -141,6 +141,29 @@ def test_api_utilities_and_wakatime_ingest(app, api, store):
     assert summaries.status_code == 200 and len(summaries.json()["data"]) == 1
 
 
+def test_wakatime_ingestion_accepts_hook_scope(app, api, store):
+    """WakaTime-compatible ingestion is a hook-style write: the heartbeat and
+    status-bar routes accept hook tokens (the documented 'editor or hook token'
+    setup), while read-heavy routes still require read or better."""
+    hook = {"authorization": "Bearer hook"}
+    assert api.get("/api/v1/users/current", headers=hook).status_code == 200
+    assert api.get("/api/v1/users/current/status_bar/today", headers=hook).status_code == 200
+    hb = {"entity": "src/a.py", "project": "path:/repo/demo",
+          "time": dt.datetime.now(dt.timezone.utc).timestamp(),
+          "user_agent": "wakatime/1.0", "machine_name": "workstation"}
+    assert api.post("/api/v1/heartbeats", headers=hook, json=hb).status_code == 200
+    official = "/api/v1/users/current/heartbeats"
+    assert api.post(official, headers=hook, json=hb).json()["data"]["id"]
+    assert api.post(official + ".bulk", headers=hook, json=[hb, hb]).status_code == 200
+    # Read-heavy WakaTime routes stay out of hook scope.
+    assert api.get("/api/v1/users/current/summaries", headers=hook).status_code == 403
+    assert api.get("/api/v1/users/current/durations", headers=hook).status_code == 403
+    assert api.get("/api/v1/projects", headers=hook).status_code == 403
+
+    # A hook token must still not reach the internal editor-only ingress.
+    assert api.post("/worktracker/api/heartbeats", headers=hook, json=hb).status_code == 403
+
+
 def test_public_masked_and_legacy_project_routes(api, store):
     h = {"authorization": "Bearer admin"}
     result = api.post("/worktracker/api/projects", headers=h,

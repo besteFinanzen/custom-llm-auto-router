@@ -276,7 +276,10 @@ The plugin spawns the official `wakatime-cli` with only file/entity arguments;
 the config file is what selects the server, and an `editor` or `hook` token is
 enough. Heartbeats carry entity path, project, branch, language, category,
 `is_write` and AI line changes — no file contents or prompts. The official VS
-Code WakaTime extension uses the same URL and token.
+Code WakaTime extension uses the same URL and token. A `hook` token may ingest
+heartbeats and read the status-bar endpoint, but the read-heavy routes
+(`/users/current/summaries`, `/users/current/durations`, `/projects`) still
+need a `read`-scoped token or better.
 
 Verify with
 `curl -H "Authorization: Bearer <token>" https://<tracker>/api/v1/users/current`

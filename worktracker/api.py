@@ -204,8 +204,13 @@ class Auth:
 
     admin > editor > hook > read; ``router`` is inference-only and can never
     read tracker data.  Hook tokens may write hook endpoints but do not imply
-    read access.  Open mode requires ``TRACKER_ALLOW_OPEN=1`` and is refused by
-    routes with ``require_configured`` set (all administrative mutations).
+    read access.  WakaTime-compatible ingestion is a hook-style write: the
+    heartbeat routes and the ``/api/v1/users/current`` bootstrap accept
+    ``hook`` tokens, so the documented "editor or hook token" WakaTime setup
+    works; heavier read routes (summaries, durations, projects) still require
+    ``read`` or better.  Open mode requires ``TRACKER_ALLOW_OPEN=1`` and is
+    refused by routes with ``require_configured`` set (all administrative
+    mutations).
 
     ``_ALLOWED[token_scope]`` is the set of required scopes that token scope
     satisfies.  ``admin`` satisfies everything and is short-circuited.
@@ -2504,7 +2509,7 @@ def _ingest_heartbeats(store: TrackerStore, payload: Any) -> list[list[Any]]:
     return out
 
 
-@waka.get("/users/current", dependencies=[Depends(Auth("read"))])
+@waka.get("/users/current", dependencies=[Depends(Auth("read", "hook"))])
 async def waka_user(request: Request):
     now = utcnow().isoformat()
     return {"data": {
@@ -2519,8 +2524,8 @@ async def waka_user(request: Request):
 
 # The official wakatime-cli (used by the VS Code extension) posts to
 # /users/current/heartbeats[.bulk]; keep both spellings on the same handlers.
-@waka.post("/heartbeats", dependencies=[Depends(Auth("editor"))])
-@waka.post("/users/current/heartbeats", dependencies=[Depends(Auth("editor"))])
+@waka.post("/heartbeats", dependencies=[Depends(Auth("editor", "hook"))])
+@waka.post("/users/current/heartbeats", dependencies=[Depends(Auth("editor", "hook"))])
 async def waka_heartbeats(request: Request):
     payload = await _json(request)
     try:
@@ -2530,8 +2535,8 @@ async def waka_heartbeats(request: Request):
     return {"responses": responses, "data": {"id": responses[0][0] if responses else None}}
 
 
-@waka.post("/heartbeats.bulk", dependencies=[Depends(Auth("editor"))])
-@waka.post("/users/current/heartbeats.bulk", dependencies=[Depends(Auth("editor"))])
+@waka.post("/heartbeats.bulk", dependencies=[Depends(Auth("editor", "hook"))])
+@waka.post("/users/current/heartbeats.bulk", dependencies=[Depends(Auth("editor", "hook"))])
 async def waka_heartbeats_bulk(request: Request):
     payload = await _json(request)
     if not isinstance(payload, list):
@@ -2543,7 +2548,7 @@ async def waka_heartbeats_bulk(request: Request):
     return {"responses": responses}
 
 
-@waka.get("/users/current/status_bar/today", dependencies=[Depends(Auth("read"))])
+@waka.get("/users/current/status_bar/today", dependencies=[Depends(Auth("read", "hook"))])
 async def waka_status_bar(request: Request):
     store = _store(request)
     summary = await _run(store.today_summary)
