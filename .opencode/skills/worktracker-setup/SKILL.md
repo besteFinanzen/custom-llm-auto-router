@@ -43,9 +43,11 @@ The helper:
 1. Detects the git root and the existing OpenCode config.
 2. Checks `/healthz` and `/v1/models` when the tracker is reachable.
 3. Installs the `router-tags` plugin and adds it to the OpenCode `plugins`
-   entry. The dynamic plugin registers the `router` provider and mirrors the
-   gateway's `/v1/models` inventory at runtime, so the config only gets a
-   minimal provider block (no stale model list).
+   entry with `baseURL` and `options.apiKey` (a `{file:...}`/`{env:...}` reference
+   so `/v1/models` discovery is authenticated). The dynamic plugin registers
+   the `router` provider and mirrors the gateway's `/v1/models` inventory at
+   runtime, so the config only gets a minimal provider block (no stale model
+   list).
 4. Writes the five preset models only when the plugin is unavailable, when the
    plugin source has no `discovery.ts`, or when `--no-plugin` is used.
 5. Copies the plugin only from a local checkout or an explicit
@@ -81,13 +83,16 @@ print token values. The hook token is stored in `.git/worktracker.env` mode
 0600 by the installer; the router token is stored only in the location the user
 selected.
 
-The OpenCode provider can read a file reference such as
-`{file:~/.config/opencode/router-token}`. The dynamic plugin cannot: it reads
-its key from the environment name in its `apiKeyEnv` option
-(`OPENCODE_ROUTER_TOKEN` by default). Export the same token before starting
-OpenCode, and set `OPENCODE_ROUTER_URL` plus `OPENCODE_ROUTER_HOOK_TOKEN` for
-presence and commit reporting. The summary prints these follow-up steps and
-never includes the secret value.
+Both the OpenCode provider and the dynamic plugin accept a `{file:...}` or
+`{env:...}` reference (OpenCode resolves it before handing options to plugins).
+`onboard.py` writes the same reference to `providers.router.settings.apiKey` and
+to the plugin's `options.apiKey` (used by `/v1/models` discovery) unless
+`--api-key-env` is given, which sets `apiKeyEnv` and `{env:NAME}` instead. Literal
+keys are stripped from plugin options on re-runs; `{file:...}` and `{env:...}`
+references are preserved. Set `OPENCODE_ROUTER_URL` plus
+`OPENCODE_ROUTER_HOOK_TOKEN` for presence and commit reporting; do not export
+`OPENCODE_ROUTER_TOKEN` for discovery when hook scope differs, because tracking
+prefers `OPENCODE_ROUTER_TOKEN` over `OPENCODE_ROUTER_HOOK_TOKEN`.
 
 ## Plugin-first config
 

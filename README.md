@@ -393,7 +393,8 @@ them from heartbeat gaps, and the Projects page shows all-time active time when
 the selected range contains none.
 
 The gateway's `/v1/*` endpoints require a bearer key (the OpenCode plugin reads
-it from `OPENCODE_ROUTER_TOKEN`). Set `ROUTER_API_KEY` (or `ROUTER_API_KEYS`) in
+`options.apiKey` — including `{file:...}` — or `apiKeyEnv`, default
+`OPENCODE_ROUTER_TOKEN`). Set `ROUTER_API_KEY` (or `ROUTER_API_KEYS`) in
 `.env`, or generate router-scoped keys in the UI under API Keys. If no key is
 configured, `/v1` fails closed unless `ROUTER_ALLOW_OPEN=1` (local development
 only).

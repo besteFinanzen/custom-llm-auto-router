@@ -56,7 +56,7 @@ The dynamic plugin entry carries its own options:
     "package": "./plugins/router-tags",
     "options": {
       "baseURL": "https://tracker.example.com",
-      "apiKeyEnv": "OPENCODE_ROUTER_TOKEN"
+      "apiKey": "{file:~/.config/opencode/router-token}"
     }
   }
 ]
@@ -138,12 +138,16 @@ a provider marked `yes` or `unknown` and returns
 **Settings → Providers**. Treating `unknown` as disallowed is deliberate: only
 an explicit claim that prompts are not used for training passes.
 
-The gateway requires a bearer key on `/v1/*`. The provider block can use a
-mode-0600 file reference such as `{file:~/.config/opencode/router-token}`. The
-plugin reads its key from the environment name in `apiKeyEnv`
-(`OPENCODE_ROUTER_TOKEN` by default), so export the same token before starting
-OpenCode. OpenCode sends it as `Authorization: Bearer <key>` on every request,
-so no VPN, tunnel, or per-session setup is needed.
+The gateway requires a bearer key on `/v1/*`. Both the provider block and the
+plugin's `options.apiKey` (used for `/v1/models` discovery) accept a mode-0600
+file reference such as `{file:~/.config/opencode/router-token}`, which OpenCode
+resolves before passing options to the plugin. Alternatively set `apiKeyEnv`
+(also honoured by discovery when `apiKey` is absent) and export that variable
+before starting OpenCode — prefer a dedicated name if your hook token has a
+different scope, since tracking prefers `OPENCODE_ROUTER_TOKEN` over
+`OPENCODE_ROUTER_HOOK_TOKEN`. `onboard.py` configures `options.apiKey`
+automatically. OpenCode sends it as `Authorization: Bearer <key>` on every
+request, so no VPN, tunnel, or per-session setup is needed.
 
 For presence and commit reporting the plugin also reads
 `OPENCODE_ROUTER_URL` and `OPENCODE_ROUTER_HOOK_TOKEN` from OpenCode's

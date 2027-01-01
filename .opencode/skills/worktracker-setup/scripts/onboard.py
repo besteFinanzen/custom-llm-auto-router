@@ -517,7 +517,7 @@ def _plugin_entry_value(
 ) -> Any:
     """Return the config entry for the plugin.
 
-    The dynamic provider needs ``baseURL`` (and optionally ``apiKeyEnv``) in the
+    The dynamic provider needs ``baseURL`` (and ``apiKey``/``apiKeyEnv``) in the
     plugin options.  Older plugin sources are loaded as a plain string entry.
     """
     if plugin_options is None:
@@ -525,10 +525,17 @@ def _plugin_entry_value(
     options: dict[str, Any] = {}
     if isinstance(existing, Mapping) and isinstance(existing.get("options"), Mapping):
         options.update(copy.deepcopy(dict(existing["options"])))
-    # A literal key must not survive in a committed config; the provider reads
-    # the key through apiKeyEnv or its own {file:...} reference instead.
-    options.pop("apiKey", None)
+    # A literal key must not survive in a committed config, but {file:...} and
+    # {env:...} references are non-secret and must survive re-runs: /v1/models
+    # discovery reads options.apiKey, not providers.router.settings.apiKey.
+    existing_key = options.get("apiKey")
+    if not (isinstance(existing_key, str) and existing_key.startswith(("{file:", "{env:"))):
+        options.pop("apiKey", None)
     options.update(copy.deepcopy(dict(plugin_options)))
+    # An explicit apiKeyEnv must win over a previously stored apiKey reference,
+    # because the plugin checks options.apiKey first.
+    if "apiKeyEnv" in plugin_options and "apiKey" not in plugin_options:
+        options.pop("apiKey", None)
     return {"package": plugin_entry, "options": options}
 
 
@@ -1553,6 +1560,10 @@ def setup(args: argparse.Namespace) -> int:
             plugin_options = {"baseURL": base_url, "providerID": "router"}
             if args.api_key_env:
                 plugin_options["apiKeyEnv"] = args.api_key_env
+            if credentials["api_key_value"]:
+                # /v1/models discovery authenticates with plugin options.apiKey,
+                # not providers.router.settings.apiKey; give it the same reference.
+                plugin_options["apiKey"] = credentials["api_key_value"]
 
         summary["auth"] = {
             "router": "present" if credentials["router_token"] else "absent",
@@ -1752,17 +1763,9 @@ def setup(args: argparse.Namespace) -> int:
             next_steps.append(
                 f"export {args.api_key_env}=... before starting OpenCode; the provider and plugin read it"
             )
-        elif credentials["router_token"]:
-            env_name = "OPENCODE_ROUTER_TOKEN"
-            token_source = (
-                f"from {credentials['token_file']} "
-                if args.dry_run or credentials["token_file"].exists()
-                else "from your secret manager "
-            )
-            next_steps.append(
-                f"export {env_name} {token_source}(or set it in OpenCode's environment) "
-                "so the plugin can authenticate /v1/models"
-            )
+        # With a token file, plugin options.apiKey already carries the {file:...}
+        # reference for /v1/models discovery. Do not recommend exporting
+        # OPENCODE_ROUTER_TOKEN: tracking prefers it over OPENCODE_ROUTER_HOOK_TOKEN.
         if (not args.no_config and include_plugin) or credentials["hook_token"]:
             next_steps.append(
                 "set OPENCODE_ROUTER_URL and OPENCODE_ROUTER_HOOK_TOKEN in OpenCode's environment for "
@@ -1923,6 +1926,61 @@ def self_test() -> int:
         assert "wt_literal" not in sanitized
         assert "apiKey" not in sanitized_options
         assert sanitized_options["refreshSeconds"] == 60
+        checks += 1
+
+        ref_plugin = """{
+  "plugins": [
+    {"package": "./plugins/router-tags", "options": {"apiKey": "{file:/tmp/opencode/router-token}"}}
+  ]
+}"""
+        ref_kept, ref_kept_changed = merge_opencode_config(
+            ref_plugin,
+            router,
+            "https://router.example.com",
+            "{file:/tmp/opencode/router-token}",
+            "./plugins/router-tags",
+            temp,
+            include_provider=False,
+            include_fallback_models=False,
+            plugin_options={"baseURL": "https://router.example.com"},
+        )
+        assert ref_kept_changed
+        assert (
+            to_python(parse_jsonc(ref_kept))["plugins"][0]["options"]["apiKey"]
+            == "{file:/tmp/opencode/router-token}"
+        )
+        ref_env, _ = merge_opencode_config(
+            ref_plugin,
+            router,
+            "https://router.example.com",
+            "{env:OPENCODE_ROUTER_TOKEN}",
+            "./plugins/router-tags",
+            temp,
+            include_provider=False,
+            include_fallback_models=False,
+            plugin_options={
+                "baseURL": "https://router.example.com",
+                "apiKeyEnv": "OPENCODE_ROUTER_TOKEN",
+                "apiKey": "{env:OPENCODE_ROUTER_TOKEN}",
+            },
+        )
+        ref_env_options = to_python(parse_jsonc(ref_env))["plugins"][0]["options"]
+        assert ref_env_options["apiKey"] == "{env:OPENCODE_ROUTER_TOKEN}"
+        ref_env_override, _ = merge_opencode_config(
+            ref_plugin,
+            router,
+            "https://router.example.com",
+            None,
+            "./plugins/router-tags",
+            temp,
+            include_provider=False,
+            include_fallback_models=False,
+            plugin_options={
+                "baseURL": "https://router.example.com",
+                "apiKeyEnv": "OPENCODE_ROUTER_TOKEN",
+            },
+        )
+        assert "apiKey" not in to_python(parse_jsonc(ref_env_override))["plugins"][0]["options"]
         checks += 1
 
         fallback, fallback_changed = merge_opencode_config(

@@ -1018,8 +1018,13 @@ The gateway's `/v1/*` endpoints (`chat/completions`, `models`, `status`, `spend`
 `Authorization: Bearer <key>` when `ROUTER_API_KEY` (or `ROUTER_API_KEYS`) is
 configured, or when at least one router-scoped API key exists in the database.
 If no key is configured anywhere, `/v1` fails closed unless
-`ROUTER_ALLOW_OPEN=1` (local development only). The OpenCode plugin reads the key
-from `OPENCODE_ROUTER_TOKEN`; no VPN, tunnel, or per-session setup is needed.
+`ROUTER_ALLOW_OPEN=1` (local development only). The OpenCode plugin reads its key
+from `options.apiKey` (a literal or `{file:...}` reference) or the environment
+variable named by `apiKeyEnv` (`OPENCODE_ROUTER_TOKEN` by default); `onboard.py`
+writes `options.apiKey` pointing at the token file automatically. Avoid exporting
+`OPENCODE_ROUTER_TOKEN` when your tracker hook token has a different scope, since
+tracking prefers `OPENCODE_ROUTER_TOKEN` over `OPENCODE_ROUTER_HOOK_TOKEN`. No VPN,
+tunnel, or per-session setup is needed.
 
 Key scopes for `/v1` routes: `router` unlocks `chat/completions` + `models`;
 `read`/`editor`/`admin` unlock `models` + `status` + `spend` + `history`;

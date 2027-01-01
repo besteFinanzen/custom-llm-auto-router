@@ -8,11 +8,12 @@
 //   1. Copy the plugin:
 //        mkdir -p ~/.config/opencode/plugins
 //        cp -r plugins/router-tags ~/.config/opencode/plugins/router-tags
-//   2. Export the router-scoped API key (never commit it):
-//        export OPENCODE_ROUTER_TOKEN='wt_<8hex-prefix>_<32-byte-secret>'
+//   2. Save the router-scoped API key in a mode-0600 file (never commit it):
+//        install -m 600 /dev/null ~/.config/opencode/router-token
+//        $EDITOR ~/.config/opencode/router-token
 //   3. Start OpenCode. Models appear as router/low, router/medium, router/high,
-//      router/orchestrator and router/coder, plus any canonical models the
-//      gateway advertises. Set `includeAliases` to true for provider aliases.
+//      router/orchestrator and router/coder, plus canonical models and presets
+//      from the gateway. Set `includeAliases` to true for provider aliases.
 //
 // If you cannot install the plugin, see the static provider fallback in
 // README.md.
@@ -32,9 +33,10 @@
         // `<providerID>/<preset>`, e.g. `router/high`.
         "providerID": "router",
 
-        // Read the bearer key from this environment variable. The literal
-        // `apiKey` option is also supported, but keep secrets out of this file.
-        "apiKeyEnv": "OPENCODE_ROUTER_TOKEN",
+        // Bearer key for /v1/models discovery; {file:...} is resolved by OpenCode.
+        // Alternative: "apiKeyEnv": "MY_ROUTER_TOKEN" (export it before starting
+        // OpenCode; avoid OPENCODE_ROUTER_TOKEN if it would shadow your hook token).
+        "apiKey": "{file:~/.config/opencode/router-token}",
 
         // Include provider-specific alias models from `/v1/models`.
         "includeAliases": false,
