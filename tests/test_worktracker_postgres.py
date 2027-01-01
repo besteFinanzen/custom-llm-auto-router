@@ -530,24 +530,50 @@ def test_project_registry_redacts_paths_and_remote_aliases(postgres_url):
         db.resolve_project(
             "path:/repo/demo", root="/repo/demo",
             remote="https://user:pass@github.com/acme/demo.git?token=leak")
+        db.resolve_project("path:/repo/second", root="/repo/second")
         registry = db.project_registry()
-        assert len(registry) == 1
-        project = registry[0]
+        assert len(registry) == 2
+        projects = {project["key"]: project for project in registry}
+        assert set(projects) == {"path:/repo/demo", "path:/repo/second"}
+        project = projects["path:/repo/demo"]
         assert project["root_path"] == "[redacted]"
         # The registry projection never includes the remote at all.
         assert "repo_remote" not in project
-        # Path- and remote-kind aliases are redacted; the opaque project key stays.
+        # Path- and remote-kind aliases are redacted; project keys stay distinct.
         assert project["aliases"].count("[redacted]") == 2
+        assert project["aliases"].count("path:/repo/demo") == 1
+        assert projects["path:/repo/second"]["aliases"].count("path:/repo/second") == 1
         assert "user:pass" not in repr(project)
 
         detail = db.project_detail("path:/repo/demo")
         assert detail is not None
+        assert detail["project"]["key"] == "path:/repo/demo"
         assert detail["project"]["root_path"] == "[redacted]"
         assert detail["project"]["repo_remote"] == "[redacted]"
 
         aliases = db.project_aliases("path:/repo/demo")
         hidden = {row["value"] for row in aliases if row["kind"] in {"root", "remote"}}
         assert hidden == {"[redacted]"}
+        assert "path:/repo/demo" in {row["value"] for row in aliases if row["kind"] == "key"}
+
+        # Existing path-keyed projects remain distinguishable in read views.
+        listed = {row["key"]: row for row in db.list_projects()}
+        assert set(listed) == {"path:/repo/demo", "path:/repo/second"}
+        assert listed["path:/repo/demo"]["root_path"] == "[redacted]"
+
+        db.record_usage_event(_usage("77777777-7777-7777-7777-777777777777",
+                                     project_id="path:/repo/demo"))
+        usage = db.usage_events("path:/repo/demo")
+        assert [row["project_id"] for row in usage] == ["path:/repo/demo"]
+        db.record_heartbeat({
+            "time": dt.datetime.now(dt.timezone.utc).timestamp(),
+            "project": "path:/repo/demo", "project_root": "/repo/demo",
+            "entity": "/repo/demo/app.py", "machine_name": "laptop",
+            "user_agent": "wakatime/1.0", "duration_s": 60,
+        })
+        heartbeats = db.heartbeats(project_key="path:/repo/demo")
+        assert [row["project_key"] for row in heartbeats] == ["path:/repo/demo"]
+        assert heartbeats[0]["entity"] == "[redacted]"
     finally:
         db.clear()
         db.close()

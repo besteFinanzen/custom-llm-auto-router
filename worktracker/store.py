@@ -132,9 +132,12 @@ _ALIAS_PATH_KINDS = frozenset({"root", "remote"})
 def redact_paths(value: Any, enabled: bool = True) -> Any:
     """Recursively replace local paths/remotes with a constant placeholder.
 
-    Share links use a strict allowlist instead, but the authenticated read APIs
-    can return project and usage rows directly.  Keeping the redaction here (in
-    the store) covers both the standalone tracker app and the embedded router.
+    ``path:/...`` values are stable project identifiers, so they are kept even
+    though they encode a local path; otherwise every local project would appear
+    under the same ``[redacted]`` key.  Share links use a strict allowlist
+    instead, but the authenticated read APIs can return project and usage rows
+    directly.  Keeping the redaction here (in the store) covers both the
+    standalone tracker app and the embedded router.
     """
     if not enabled:
         return value
@@ -152,7 +155,10 @@ def redact_paths(value: Any, enabled: bool = True) -> Any:
     if isinstance(value, (list, tuple)):
         return [redact_paths(item, enabled) for item in value]
     if isinstance(value, str) and enabled:
-        if value.startswith(("path:", "/", "~/")):
+        # ``path:/...`` strings are project keys (stable identifiers), not
+        # filesystem paths. Keeping them intact prevents every local project
+        # from collapsing into the same redacted key.
+        if value.startswith(("/", "~/")):
             return REDACTED
         if len(value) > 2 and value[1] == ":" and value[2] in ("\\", "/"):
             return REDACTED
@@ -164,8 +170,8 @@ def _redact_alias(alias: Any) -> Any:
             and alias.get("value") not in (None, "")):
         return {**alias, "value": REDACTED}
     if isinstance(alias, str):
-        # ``project_registry`` already redacts root/remote-kind aliases and
-        # deliberately keeps the opaque ``path:/...`` project key.
+        # ``project_registry`` already redacts root/remote-kind aliases;
+        # key/merged aliases remain identifiers (including ``path:/...`` keys).
         if alias.startswith(("/", "~/")):
             return REDACTED
         if len(alias) > 2 and alias[1] == ":" and alias[2] in ("\\", "/"):
