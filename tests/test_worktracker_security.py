@@ -81,10 +81,12 @@ def test_redact_paths_replaces_path_fields_recursively():
         "nested": [{"root_path": "/srv/app", "session_directory": "/tmp/s",
                     "worktree": "/repo/wt", "repo_root": "/repo/demo",
                     "repo_remote": "https://user:pass@example.com/o/r.git",
-                    "safe": "kept"}],
+                    "project_key": "path:/repo/demo", "safe": "kept"}],
         "aliases": [{"kind": "root", "value": "/repo/demo"},
                     {"kind": "remote", "value": "example.com/o/r"},
-                    {"kind": "key", "value": "kept-key"}],
+                    {"kind": "key", "value": "kept-key"},
+                    {"kind": "key", "value": "path:/repo/demo"},
+                    {"kind": "merged", "value": "path:/repo/old"}],
     }
     redacted = redact_paths(payload)
     for field in ("project_root",):
@@ -93,15 +95,18 @@ def test_redact_paths_replaces_path_fields_recursively():
     for field in ("root_path", "session_directory", "worktree", "repo_root",
                   "repo_remote"):
         assert nested[field] == REDACTED
+    assert nested["project_key"] == "path:/repo/demo"
     assert nested["safe"] == "kept"
     assert redacted["aliases"][0]["value"] == REDACTED
     assert redacted["aliases"][1]["value"] == REDACTED
     assert redacted["aliases"][2]["value"] == "kept-key"
-    assert redact_paths("path:/home/me/repo") == REDACTED
+    assert redacted["aliases"][3]["value"] == "path:/repo/demo"
+    assert redacted["aliases"][4]["value"] == "path:/repo/old"
+    # ``path:`` strings are project keys, not filesystem paths.
+    assert redact_paths("path:/home/me/repo") == "path:/home/me/repo"
     assert redact_paths("/home/me/repo") == REDACTED
     assert redact_paths("C:\\Users\\me") == REDACTED
     assert redact_paths("github.com/org/repo") == "github.com/org/repo"
-    assert redacted["aliases"][2]["value"] == "kept-key"
     assert redact_paths(payload, False) == payload
 
 
