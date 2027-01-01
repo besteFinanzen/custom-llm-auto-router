@@ -152,6 +152,15 @@ test("PR review view helpers parse repositories and branches", async () => {
     "/p?key=team%2Falpha&tab=review&range=30d");
 });
 
+test("project key labels keep path context to distinguish same-named projects", async () => {
+  const lib = await import(pathToFileURL(path.join(JS_DIR, "lib.js")).href);
+  assert.equal(lib.shortKey("path:/home/me/StudioProjects/portfolio-website"),
+    "StudioProjects/portfolio-website");
+  assert.equal(lib.shortKey("path:/repo/demo"), "repo/demo");
+  assert.equal(lib.shortKey("path:/repo/demo", 1), "demo");
+  assert.equal(lib.shortKey("github.com/me/demo"), "github.com/me/demo");
+});
+
 test("PR review secret fields stay write-only and expose source state", async () => {
   const view = await import(pathToFileURL(path.join(JS_DIR, "views/project.js")).href);
   const env = view.reviewSecretState({

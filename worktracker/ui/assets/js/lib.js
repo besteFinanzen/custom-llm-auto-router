@@ -270,9 +270,12 @@ export function sumOf(items, key) {
   return (items || []).reduce((total, item) => total + Number(item[key] || 0), 0);
 }
 
-export function shortKey(key) {
+export function shortKey(key, segments = 2) {
   const text = String(key || "");
-  if (text.startsWith("path:")) return text.slice(5).split("/").filter(Boolean).pop() || text;
+  if (text.startsWith("path:")) {
+    const parts = text.slice(5).split("/").filter(Boolean);
+    return parts.slice(-segments).join("/") || text;
+  }
   return text;
 }
 

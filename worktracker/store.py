@@ -833,6 +833,12 @@ class TrackerStore:
                     return require(self._conn.execute(
                         "SELECT * FROM tracker_projects WHERE key = %s",
                         (alias["project_key"],)).fetchone())
+            if key == REDACTED:
+                raise ValueError("project key '[redacted]' is reserved")
+            if redact_paths(key, True) == REDACTED:
+                raise ValueError(
+                    "project key would be hidden by path redaction; "
+                    "use a stable key such as path:/abs/path")
             name = display_name or (key.rsplit("/", 1)[-1] if "/" in key else key)
             if key.startswith("path:") or not name:
                 name = (root or key).rstrip("/").rsplit("/", 1)[-1] or "project"
