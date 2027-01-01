@@ -43,7 +43,7 @@ function newProjectDialog(reload) {
 function mergeProjectsDialog(projects, reload) {
   const options = projects.map((project) => ({
     value: project.key,
-    label: `${project.display_name || project.key} · ${usd(project.cost)}`,
+    label: `${project.display_name || project.key} · ${shortKey(project.key)} · ${usd(project.cost)}`,
   }));
   const dialog = modal({
     title: "Merge projects",

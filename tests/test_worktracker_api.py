@@ -171,6 +171,10 @@ def test_public_masked_and_legacy_project_routes(api, store):
     assert result.status_code == 200
     assert api.post("/worktracker/api/projects", headers=h, content="[]").status_code == 400
     assert api.post("/worktracker/api/projects", headers=h,
+                    json={"key": "[redacted]"}).status_code == 400
+    assert api.post("/worktracker/api/projects", headers=h,
+                    json={"key": "/repo/demo"}).status_code == 400
+    assert api.post("/worktracker/api/projects", headers=h,
                         json={"key": "colored", "display_name": "Color", "color": "#ff0000"}).status_code == 200
     assert api.post("/worktracker/api/projects/merge", headers=h, json={}).status_code == 400
     assert api.get("/worktracker/api/projects?days=5", headers=h).status_code == 200

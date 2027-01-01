@@ -325,6 +325,19 @@ def test_project_registry_is_empty_without_projects(store):
     assert store.project_registry() == []
 
 
+def test_resolve_project_rejects_reserved_and_raw_path_keys(store):
+    with pytest.raises(ValueError, match="reserved"):
+        store.resolve_project("[redacted]")
+    with pytest.raises(ValueError, match="path redaction"):
+        store.resolve_project("/repo/demo")
+    assert store.list_projects() == []
+
+    # Existing projects keep resolving through an alias after a merge/repair.
+    store.resolve_project("path:/repo/demo")
+    store.add_alias("path:/repo/demo", "key", "[redacted]")
+    assert store.resolve_project("[redacted]")["key"] == "path:/repo/demo"
+
+
 @pytest.fixture
 def api(postgres_url, tmp_path):
     settings = _settings(postgres_url)
